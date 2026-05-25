@@ -39,7 +39,12 @@ import me.yricky.oh.abcd.code.AddressLineColumn
 import me.yricky.oh.abcd.code.Code
 import me.yricky.oh.abcd.code.SetFile
 import me.yricky.oh.abcd.code.TryBlock
-import me.yricky.oh.abcd.decompiler.ToJs
+import me.yricky.oh.abcd.decompiler.v2.DecompileException
+import me.yricky.oh.abcd.decompiler.v2.DecompileMode
+import me.yricky.oh.abcd.decompiler.v2.DecompileOptions
+import me.yricky.oh.abcd.decompiler.v2.DecompileResult
+import me.yricky.oh.abcd.decompiler.v2.DecompileScope
+import me.yricky.oh.abcd.decompiler.v2.DefaultDecompiler
 import me.yricky.oh.abcd.isa.*
 import me.yricky.oh.abcd.isa.util.BaseInstParser
 import me.yricky.oh.abcd.isa.util.BaseInstParser.ANNO_ASM_NAME
@@ -62,6 +67,12 @@ class CodeView(val code: Code,override val hap:HapSession):AttachHapPage() {
     class AsmViewInfo(
         val res: ResIndexBuf?,
         val asm:List<Pair<Asm.AsmItem, AnnotatedString>>
+    )
+
+    private class DecompileViewState(
+        val text: String,
+        val result: DecompileResult?,
+        val error: Throwable?
     )
 
     override val navString: String = "${hap.hapView?.navString ?: ""}${asNavString("ASM", code.method.defineStr(true))}"
@@ -439,68 +450,7 @@ class CodeView(val code: Code,override val hap:HapSession):AttachHapPage() {
             }, composeSelectContent { _: Boolean ->
                 Image(Icons.javaScript(), null, Modifier.fillMaxSize())
             } to composeContent {
-                Box(
-                    Modifier.fillMaxSize().padding(end = 8.dp, bottom = 8.dp, top = 4.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .border(2.dp, MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp))
-                        .padding(8.dp)
-                ) {
-                    MultiNodeSelectionContainer {
-                        val range = multiNodeSelectionState.rememberSelectionChange()
-                        val dcmpTexts = remember {
-                            listOf(kotlin.runCatching { ToJs(code.asm).toJS() }.getOrElse { "${it.message}\n${it.stackTraceToString()}" })
-                        }
-                        //处理文本选择等操作
-                        LaunchedEffect(null){
-                            textActionFlow.collectLatest { when(it){
-                                is TextAction.Copy -> {
-                                    clipboardManager.setText(buildAnnotatedString {
-                                        dcmpTexts.forEachIndexed { index, asmStr ->
-                                            it.range.rangeOf(index,asmStr)?.let {  r ->
-                                                append(asmStr.subSequence(r.start,r.endExclusive))
-                                                append('\n')
-                                            }
-                                        }
-                                    })
-                                }
-                                is TextAction.SelectAll -> {
-                                    multiNodeSelectionState.selectedFrom = MultiNodeSelectionState.SelectionBound.Zero
-                                    multiNodeSelectionState.selectedTo = MultiNodeSelectionState.SelectionBound.from(dcmpTexts.size,dcmpTexts.lastOrNull()?.length ?: 0)
-                                }
-                                else -> {  }
-                            } }
-                        }
-                        LazyColumnWithScrollBar {
-                            itemsIndexed(dcmpTexts) { index, str ->
-                                Row {
-                                    val layoutResult = remember { mutableStateOf<TextLayoutResult?>(null) }
-                                    val selectColor = LocalTextSelectionColors.current.backgroundColor
-                                    val thisRange = range?.rangeOf(index, str)
-                                    Column(Modifier.fillMaxSize()) {
-                                        Text(
-                                            text = remember(thisRange) {
-                                                val sp = mutableListOf<AnnotatedString.Range<SpanStyle>>()
-                                                if(thisRange != null){
-                                                    sp.add(AnnotatedString.Range(
-                                                        SpanStyle(background = selectColor),
-                                                        thisRange.start,
-                                                        thisRange.endExclusive,
-                                                    ))
-                                                }
-                                                AnnotatedString(str, sp, emptyList(),)
-                                            },
-                                            style = codeStyle,
-                                            modifier = Modifier
-                                                .withMultiNodeSelection({ layoutResult.value }, index)
-                                                .fillMaxWidth(),
-                                            onTextLayout = { layoutResult.value = it },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                DecompileTab(Modifier.fillMaxSize(), clipboardManager)
             }, composeSelectContent { _: Boolean ->
                 Image(Icons.listFiles(), null, Modifier.fillMaxSize().alpha(0.5f), colorFilter = grayColorFilter)
             } to composeContent {
@@ -546,6 +496,205 @@ class CodeView(val code: Code,override val hap:HapSession):AttachHapPage() {
                 }
             }
         ))
+    }
+
+    @Composable
+    private fun DecompileTab(
+        modifier: Modifier = Modifier,
+        clipboardManager: androidx.compose.ui.platform.ClipboardManager
+    ) {
+        var scope by remember { mutableStateOf(DecompileScope.METHOD) }
+        var mode by remember { mutableStateOf(DecompileMode.READABLE) }
+        val clazz = code.method.clazz
+        val availableScopes = remember(clazz) {
+            buildList {
+                add(DecompileScope.METHOD)
+                if (clazz != null) add(DecompileScope.CLASS)
+                if (clazz?.moduleInfo != null) add(DecompileScope.MODULE)
+            }
+        }
+        if (scope !in availableScopes) {
+            scope = DecompileScope.METHOD
+        }
+        val viewState = remember(scope, mode, code) {
+            val options = DecompileOptions(
+                scope = scope,
+                mode = mode,
+                includeDebugArtifacts = true
+            )
+            kotlin.runCatching {
+                val decompiler = DefaultDecompiler()
+                when (scope) {
+                    DecompileScope.METHOD -> decompiler.decompileMethod(code.method, options)
+                    DecompileScope.CLASS -> decompiler.decompileClass(clazz!!, options)
+                    DecompileScope.MODULE -> decompiler.decompileModule(clazz!!, options)
+                }
+            }.fold(
+                onSuccess = { DecompileViewState(it.text, it, null) },
+                onFailure = { DecompileViewState(formatDecompileFailure(it), null, it) }
+            )
+        }
+        Column(modifier.padding(end = 8.dp, bottom = 8.dp, top = 4.dp)) {
+            Row(
+                modifier = Modifier.padding(bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                availableScopes.forEach {
+                    if (scope == it) {
+                        Button(onClick = { scope = it }, modifier = Modifier.padding(end = 4.dp)) {
+                            Text(it.name.lowercase())
+                        }
+                    } else {
+                        OutlinedButton(onClick = { scope = it }, modifier = Modifier.padding(end = 4.dp)) {
+                            Text(it.name.lowercase())
+                        }
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                DecompileMode.values().forEach {
+                    if (mode == it) {
+                        Button(onClick = { mode = it }, modifier = Modifier.padding(end = 4.dp)) {
+                            Text(it.name.lowercase())
+                        }
+                    } else {
+                        OutlinedButton(onClick = { mode = it }, modifier = Modifier.padding(end = 4.dp)) {
+                            Text(it.name.lowercase())
+                        }
+                    }
+                }
+            }
+            DecompileTextPanel(
+                Modifier.fillMaxWidth().weight(1f),
+                viewState,
+                clipboardManager
+            )
+        }
+    }
+
+    private fun formatDecompileFailure(error: Throwable): String {
+        return buildString {
+            appendLine("Decompiler failed")
+            appendLine()
+            if (error is DecompileException) {
+                appendLine("category: ${error.category}")
+                appendLine("location: ${error.location}")
+                appendLine("detail: ${error.detail}")
+                appendLine()
+                error.artifacts.asm?.let {
+                    appendLine("asm:")
+                    appendLine(it)
+                    appendLine()
+                }
+                error.artifacts.cfg?.let {
+                    appendLine("cfg:")
+                    appendLine(it)
+                    appendLine()
+                }
+                error.artifacts.ir?.let {
+                    appendLine("ir:")
+                    appendLine(it)
+                    appendLine()
+                }
+            } else {
+                appendLine(error.message ?: error::class.qualifiedName.orEmpty())
+                appendLine()
+            }
+            appendLine(error.stackTraceToString())
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun DecompileTextPanel(
+        modifier: Modifier,
+        viewState: DecompileViewState,
+        clipboardManager: androidx.compose.ui.platform.ClipboardManager
+    ) {
+        Box(
+            modifier
+                .clip(RoundedCornerShape(8.dp))
+                .border(2.dp, MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp))
+                .padding(8.dp)
+        ) {
+            MultiNodeSelectionContainer {
+                val range = multiNodeSelectionState.rememberSelectionChange()
+                val dcmpTexts = remember(viewState.text) {
+                    viewState.text.lines().ifEmpty { listOf("") }
+                }
+                var hovered: TextAction.Hover? by remember { mutableStateOf(null) }
+                LaunchedEffect(viewState) {
+                    textActionFlow.collectLatest { when(it){
+                        is TextAction.Copy -> {
+                            clipboardManager.setText(buildAnnotatedString {
+                                dcmpTexts.forEachIndexed { index, line ->
+                                    it.range.rangeOf(index,line)?.let {  r ->
+                                        append(line.subSequence(r.start,r.endExclusive))
+                                        append('\n')
+                                    }
+                                }
+                            })
+                        }
+                        is TextAction.SelectAll -> {
+                            multiNodeSelectionState.selectedFrom = MultiNodeSelectionState.SelectionBound.Zero
+                            multiNodeSelectionState.selectedTo = MultiNodeSelectionState.SelectionBound.from(dcmpTexts.size,dcmpTexts.lastOrNull()?.length ?: 0)
+                        }
+                        is TextAction.Hover -> {
+                            hovered = it.takeIf { !it.location.invalid() }
+                        }
+                        else -> {  }
+                    } }
+                }
+                TooltipArea(tooltip = {
+                    val mapping = hovered?.let {
+                        viewState.result?.mappingAt(it.location.index + 1, it.location.offset)
+                    }
+                    if (mapping != null) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Column(Modifier.padding(8.dp)) {
+                                Text("method: ${mapping.location.methodName}", style = codeStyle)
+                                Text("offset: 0x${mapping.location.bytecodeOffset?.toString(16)}", style = codeStyle)
+                                Text("ins: ${mapping.location.asmName}", style = codeStyle)
+                            }
+                        }
+                    }
+                }, tooltipPlacement = TooltipPlacement.CursorPoint(
+                    offset = DpOffset(16.dp, 16.dp)
+                )) {
+                    LazyColumnWithScrollBar {
+                        itemsIndexed(dcmpTexts) { index, str ->
+                            Row {
+                                val layoutResult = remember { mutableStateOf<TextLayoutResult?>(null) }
+                                val selectColor = LocalTextSelectionColors.current.backgroundColor
+                                val thisRange = range?.rangeOf(index, str)
+                                Column(Modifier.fillMaxSize()) {
+                                    Text(
+                                        text = remember(str, thisRange, selectColor) {
+                                            val sp = mutableListOf<AnnotatedString.Range<SpanStyle>>()
+                                            if(thisRange != null){
+                                                sp.add(AnnotatedString.Range(
+                                                    SpanStyle(background = selectColor),
+                                                    thisRange.start,
+                                                    thisRange.endExclusive,
+                                                ))
+                                            }
+                                            AnnotatedString(str, sp, emptyList(),)
+                                        },
+                                        style = codeStyle,
+                                        modifier = Modifier
+                                            .withMultiNodeSelection({ layoutResult.value }, index)
+                                            .fillMaxWidth(),
+                                        onTextLayout = { layoutResult.value = it },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun handleClickWithCtrl(asmViewInfo: AsmViewInfo, location: MultiNodeSelectionState.SelectionBound){
@@ -609,5 +758,3 @@ class CodeView(val code: Code,override val hap:HapSession):AttachHapPage() {
         }
     }
 }
-
-

@@ -23,6 +23,7 @@ fun IrOp.Expression.replaceReg(reg: FunSimCtx.RegId, replaceTo: FunSimCtx.RegId)
         is IrOp.LoadReg -> if (reg == regId) IrOp.LoadReg(replaceTo) else this
         is IrOp.NewClass -> if (parent == reg) IrOp.NewClass(constructor, fields, replaceTo) else this
         is IrOp.NewInst -> TODO()
+        is IrOp.SuperCall -> this
         is IrOp.ObjField.Index -> if (obj == reg) IrOp.ObjField.Index(reg, index) else this
         is IrOp.ObjField.Name -> if (obj == reg) IrOp.ObjField.Name(reg, name) else this
         is IrOp.ObjField.Value -> TODO()

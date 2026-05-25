@@ -207,14 +207,20 @@ val SelectionRange.endExclusive get() = second
 
 fun SelectionRange.rangeOf(index:Int,str:CharSequence):PackedIntRange? = if (start.index > index || endExclusive.index < index) null else {
     if(start.index == index && endExclusive.index == index){
-        PackedIntRange(min(start.offset,endExclusive.offset), max(start.offset,endExclusive.offset).coerceAtMost(str.length))
+        packedLineRange(min(start.offset,endExclusive.offset), max(start.offset,endExclusive.offset), str.length)
     } else if(start.index == index){
-        PackedIntRange(start.offset,str.length)
+        packedLineRange(start.offset, str.length, str.length)
     } else if(endExclusive.index == index){
-        PackedIntRange(0,endExclusive.offset.coerceAtMost(str.length))
+        packedLineRange(0, endExclusive.offset, str.length)
     } else {
         PackedIntRange(0,str.length)
     }
+}
+
+private fun packedLineRange(start: Int, endExclusive: Int, lineLength: Int): PackedIntRange {
+    val clampedStart = start.coerceIn(0, lineLength)
+    val clampedEnd = endExclusive.coerceIn(0, lineLength)
+    return PackedIntRange(min(clampedStart, clampedEnd), max(clampedStart, clampedEnd))
 }
 
 

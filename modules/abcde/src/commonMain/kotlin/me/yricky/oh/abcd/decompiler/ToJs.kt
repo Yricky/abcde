@@ -1,6 +1,9 @@
 package me.yricky.oh.abcd.decompiler
 
 import me.yricky.oh.abcd.cfm.argsStr
+import me.yricky.oh.abcd.decompiler.v2.DecompileMode
+import me.yricky.oh.abcd.decompiler.v2.DecompileOptions
+import me.yricky.oh.abcd.decompiler.v2.DefaultDecompiler
 import me.yricky.oh.abcd.decompiler.behaviour.FunSimCtx
 import me.yricky.oh.abcd.decompiler.behaviour.JSValue
 import me.yricky.oh.abcd.decompiler.behaviour.IrOp
@@ -16,14 +19,10 @@ class ToJs(val asm: Asm) {
     class UnImplementedError(val item:Asm.AsmItem):Throwable("对字节码${item.asmName}的解析尚未实现")
 
     fun toJS(enableOptimize: Boolean = true):String{
-        val fc = FunctionDecompilerContext(enableOptimize)
-        val sb = StringBuilder()
-        sb.append("function ").append(asm.code.method.name).append(asm.code.method.argsStr()).append("{\n")
-        sb.append(fc.toJS(CodeSegment.genLinear(asm),1))
-        sb.append("}")
-        return ("${fc.imports.joinToString(separator = ";\n") { it.toString() }}\n" +
-                "${fc.nsImports.joinToString(separator = ";\n") { it.toString() }}\n" +
-                "\n${sb}").trim()
+        return DefaultDecompiler().decompileMethod(
+            asm.code.method,
+            DecompileOptions(mode = if (enableOptimize) DecompileMode.READABLE else DecompileMode.SEMANTIC)
+        ).text
     }
 
     private fun FunctionDecompilerContext.toJS(op:IrOp):String{
@@ -45,6 +44,11 @@ class ToJs(val asm: Asm) {
                     IrOp.Throw.Acc -> "throw ${toJS(FunSimCtx.RegId.ACC)};"
                     is IrOp.Throw.Error -> "throw Error(${op.msg});"
                     is IrOp.DeleteProp -> "delete ${toJS(op.obj)}[${toJS(op.prop)}];"
+                    is IrOp.StoreModuleVar -> "__module_${op.slot} = ${toJS(FunSimCtx.RegId.ACC)};"
+                    is IrOp.StoreArraySpread -> "${toJS(FunSimCtx.RegId.ACC)} = __abc_store_array_spread(${toJS(op.array)}, ${toJS(op.index)}, ${toJS(FunSimCtx.RegId.ACC)});"
+                    is IrOp.StoreSuperByName -> "__abc_store_super_by_name(\"${op.name}\", ${toJS(op.receiver)}, ${toJS(FunSimCtx.RegId.ACC)});"
+                    is IrOp.CheckSuperCall -> "__abc_check_super_call(${toJS(FunSimCtx.RegId.ACC)}, ${op.kind});"
+                    is IrOp.RuntimeStatement -> "${op.name}(${op.args.joinToString { toJS(it) }});"
                 }
             }
 
@@ -78,10 +82,13 @@ class ToJs(val asm: Asm) {
             is IrOp.CallAcc -> "${ exp.overrideThis?.let { toJS(it) } ?: "this" }.${toJS(FunSimCtx.RegId.ACC)}(${exp.args.joinToString { toJS(it) }})"
             is IrOp.DynamicImport -> "import(${toJS(exp.regId)})"
             is IrOp.JustImm -> toJS(exp.value)
+            is IrOp.LoadModuleVar -> "__module_${exp.slot}"
             is IrOp.LoadExternalModule -> "${exp.ext.also { imports.add(it) }.localName}"
             is IrOp.LoadReg -> toJS(exp.regId)
-            is IrOp.NewClass -> TODO("解析NewClass操作尚未实现")
+            is IrOp.NewClass -> "__abc_define_class(\"${exp.constructor.method.name}\", ${toJS(exp.parent)})"
             is IrOp.NewInst -> "new ${toJS(exp.clazz)}(${exp.constructorArgs.joinToString { toJS(it) }})"
+            is IrOp.RuntimeCall -> "${exp.name}(${exp.args.joinToString { toJS(it) }})"
+            is IrOp.SuperCall -> "__abc_super_call(${exp.args.joinToString { toJS(it) }})"
             is IrOp.ObjField.Index -> "${toJS(exp.obj)}[${exp.index}]"
             is IrOp.ObjField.Name -> "${toJS(exp.obj)}.${exp.name}"
             is IrOp.ObjField.Value -> "${toJS(exp.obj)}[${toJS(exp.value)}]"
@@ -131,6 +138,7 @@ class ToJs(val asm: Asm) {
                 "${it.key}:${toJS(it.value)}"
             }
             is JSValue.Str -> "\"${jsValue.value}\""
+            is JSValue.InternalLiteral -> "__abc_literal(\"${jsValue.kind}\", \"${jsValue.value}\")"
             JSValue.Symbol.Iterator -> "Symbol.iterator"
             JSValue.Symbol.SymbolObj -> "Symbol"
             JSValue.True -> "true"
