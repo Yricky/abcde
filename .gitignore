@@ -3,6 +3,7 @@ build/
 !gradle/wrapper/gradle-wrapper.jar
 !**/src/main/**/build/
 !**/src/test/**/build/
+docs/docs
 
 ### IntelliJ IDEA ###
 .idea/modules.xml
