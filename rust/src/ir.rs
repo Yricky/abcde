@@ -1,0 +1,143 @@
+//! Owned source IR: no source-text expressions, independent of Oxc arena lifetimes.
+use serde::Serialize;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum Expr {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Name(String),
+    This,
+    Unary {
+        op: String,
+        value: Box<Expr>,
+    },
+    Update {
+        op: String,
+        value: Box<Expr>,
+    },
+    Binary {
+        op: String,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Property {
+        object: Box<Expr>,
+        key: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    New {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Closure {
+        params: Vec<String>,
+        body: Vec<Statement>,
+        arrow: bool,
+    },
+    Array(Vec<Expr>),
+    Object(Vec<(String, Expr)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Statement {
+    pub offsets: Vec<u32>,
+    pub kind: Stmt,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum Stmt {
+    Let {
+        name: String,
+        value: Option<Expr>,
+    },
+    Assign {
+        target: Expr,
+        value: Expr,
+    },
+    Expr(Expr),
+    Return(Option<Expr>),
+    Throw(Expr),
+    If {
+        condition: Expr,
+        then_body: Vec<Statement>,
+        else_body: Vec<Statement>,
+    },
+    While {
+        condition: Expr,
+        body: Vec<Statement>,
+    },
+    Switch {
+        value: Expr,
+        cases: Vec<(f64, Vec<Statement>)>,
+    },
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<Statement>,
+}
+
+/// A real ES module import. None denotes a namespace import; Some("default")
+/// denotes the default export. The local alias is separate from the export name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Import {
+    pub source: String,
+    pub imported: Option<String>,
+    pub local: String,
+}
+
+impl Statement {
+    pub fn at(offset: u32, kind: Stmt) -> Self {
+        Self {
+            offsets: vec![offset],
+            kind,
+        }
+    }
+    pub fn synthetic(kind: Stmt) -> Self {
+        Self {
+            offsets: vec![],
+            kind,
+        }
+    }
+}
+
+impl Expr {
+    pub fn name(name: impl Into<String>) -> Self {
+        Self::Name(name.into())
+    }
+    pub fn binary(op: &str, left: Self, right: Self) -> Self {
+        Self::Binary {
+            op: op.into(),
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+    pub fn unary(op: &str, value: Self) -> Self {
+        Self::Unary {
+            op: op.into(),
+            value: Box::new(value),
+        }
+    }
+    pub fn property(object: Self, key: Self) -> Self {
+        Self::Property {
+            object: Box::new(object),
+            key: Box::new(key),
+        }
+    }
+    pub fn call(callee: Self, args: Vec<Self>) -> Self {
+        Self::Call {
+            callee: Box::new(callee),
+            args,
+        }
+    }
+}

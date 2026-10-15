@@ -1,0 +1,850 @@
+//! Direct owned IR -> Oxc AST -> JavaScript. Parsing is only used to validate output.
+use anyhow::{Context, Result, bail, ensure};
+use oxc::{
+    allocator::{Allocator, Vec as ArenaVec},
+    ast::{AstBuilder, NONE, ast::*},
+    codegen::Codegen,
+    parser::Parser,
+    semantic::SemanticBuilder,
+    span::{SPAN, SourceType},
+    syntax::{
+        identifier::is_identifier_name,
+        keyword::is_reserved_keyword,
+        number::NumberBase,
+        operator::{
+            AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
+        },
+    },
+};
+
+use crate::ir::{self, Expr, Stmt};
+
+/// Build AST nodes directly. Empty spans deliberately do not pretend bytecode offsets
+/// are JavaScript source positions; source origins remain on the owned IR statements.
+pub fn emit(function: &ir::Function) -> Result<String> {
+    emit_with_imports(function, &[])
+}
+
+pub fn emit_with_imports(function: &ir::Function, imports: &[ir::Import]) -> Result<String> {
+    let allocator = Allocator::default();
+    let emitter = Emitter {
+        ast: AstBuilder::new(&allocator),
+    };
+    let mut program = emitter.program(function)?;
+    let mut body = emitter.ast.vec_with_capacity(imports.len() + 1);
+    for import in imports {
+        body.push(emitter.import(import)?);
+    }
+    body.extend(program.body);
+    program.body = body;
+    let source = Codegen::new().build(&program).code;
+    validate(&source).context("generated JavaScript failed Oxc validation")?;
+    Ok(source)
+}
+
+/// Module requests are emitted first in their original evaluation order, including
+/// requests used only for side effects. Export specifiers preserve live bindings.
+pub fn emit_module(
+    body: &[ir::Statement],
+    imports: &[ir::Import],
+    metadata: &crate::metadata::ModuleRecord,
+) -> Result<String> {
+    let allocator = Allocator::default();
+    let emitter = Emitter {
+        ast: AstBuilder::new(&allocator),
+    };
+    let a = emitter.ast;
+    let mut statements = a.vec();
+    for request in &metadata.module_requests {
+        statements.push(
+            a.module_declaration_import_declaration(
+                SPAN,
+                None,
+                a.string_literal(SPAN, a.str(request), None),
+                None,
+                NONE,
+                ImportOrExportKind::Value,
+            )
+            .into(),
+        );
+    }
+    for import in imports {
+        statements.push(emitter.import(import)?);
+    }
+    statements.extend(emitter.statements(body)?);
+    for export in &metadata.local_exports {
+        let name = crate::module::slot_name(export.slot);
+        statements.push(
+            a.module_declaration_export_named_declaration(
+                SPAN,
+                None,
+                a.vec1(a.export_specifier(
+                    SPAN,
+                    emitter.export_name(&name),
+                    emitter.export_name(&export.export_name),
+                    ImportOrExportKind::Value,
+                )),
+                None,
+                ImportOrExportKind::Value,
+                NONE,
+            )
+            .into(),
+        );
+    }
+    for export in &metadata.indirect_exports {
+        statements.push(
+            a.module_declaration_export_named_declaration(
+                SPAN,
+                None,
+                a.vec1(a.export_specifier(
+                    SPAN,
+                    emitter.export_name(&export.import_name),
+                    emitter.export_name(&export.export_name),
+                    ImportOrExportKind::Value,
+                )),
+                Some(a.string_literal(SPAN, a.str(&export.module_request), None)),
+                ImportOrExportKind::Value,
+                NONE,
+            )
+            .into(),
+        );
+    }
+    for export in &metadata.star_exports {
+        statements.push(
+            a.module_declaration_export_all_declaration(
+                SPAN,
+                None,
+                a.string_literal(SPAN, a.str(&export.module_request), None),
+                NONE,
+                ImportOrExportKind::Value,
+            )
+            .into(),
+        );
+    }
+    let program = a.program(
+        SPAN,
+        SourceType::mjs(),
+        "",
+        a.vec(),
+        None,
+        a.vec(),
+        statements,
+    );
+    let source = Codegen::new().build(&program).code;
+    validate(&source).context("generated module failed Oxc validation")?;
+    Ok(source)
+}
+
+/// Syntax validation includes Oxc's semantic early-error checks (e.g. duplicate
+/// lexical declarations and invalid break/continue), beyond the parser alone.
+pub fn validate(source: &str) -> Result<()> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    ensure!(
+        !parsed.panicked && parsed.diagnostics.is_empty(),
+        "JavaScript parse error: {:?}",
+        parsed.diagnostics
+    );
+    let checked = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    ensure!(
+        checked.diagnostics.is_empty(),
+        "JavaScript semantic error: {:?}",
+        checked.diagnostics
+    );
+    Ok(())
+}
+
+struct Emitter<'a> {
+    ast: AstBuilder<'a>,
+}
+
+impl<'a> Emitter<'a> {
+    fn export_name(&self, name: &str) -> ModuleExportName<'a> {
+        if is_identifier_name(name) {
+            self.ast
+                .module_export_name_identifier_name(SPAN, self.ast.ident(name))
+        } else {
+            self.ast
+                .module_export_name_string_literal(SPAN, self.ast.str(name), None)
+        }
+    }
+    fn import(&self, import: &ir::Import) -> Result<Statement<'a>> {
+        let a = self.ast;
+        self.check_name(&import.local)?;
+        let local = a.binding_identifier(SPAN, a.ident(&import.local));
+        let specifier = match import.imported.as_deref() {
+            None => a.import_declaration_specifier_import_namespace_specifier(SPAN, local),
+            Some("default") => a.import_declaration_specifier_import_default_specifier(SPAN, local),
+            Some(name) => {
+                let name = if is_identifier_name(name) {
+                    a.module_export_name_identifier_name(SPAN, a.ident(name))
+                } else {
+                    a.module_export_name_string_literal(SPAN, a.str(name), None)
+                };
+                a.import_declaration_specifier_import_specifier(
+                    SPAN,
+                    name,
+                    local,
+                    ImportOrExportKind::Value,
+                )
+            }
+        };
+        Ok(a.module_declaration_import_declaration(
+            SPAN,
+            Some(a.vec1(specifier)),
+            a.string_literal(SPAN, a.str(&import.source), None),
+            None,
+            NONE,
+            ImportOrExportKind::Value,
+        )
+        .into())
+    }
+    fn check_name(&self, name: &str) -> Result<()> {
+        ensure!(
+            is_identifier_name(name) && !is_reserved_keyword(name),
+            "invalid JavaScript identifier: {name:?}"
+        );
+        Ok(())
+    }
+
+    fn binding(&self, name: &str) -> Result<BindingPattern<'a>> {
+        self.check_name(name)?;
+        Ok(self
+            .ast
+            .binding_pattern_binding_identifier(SPAN, self.ast.ident(name)))
+    }
+
+    fn parameters(&self, names: &[String]) -> Result<FormalParameters<'a>> {
+        let a = self.ast;
+        let mut parameters = a.vec_with_capacity(names.len());
+        for name in names {
+            parameters.push(a.formal_parameter(
+                SPAN,
+                a.vec(),
+                self.binding(name)?,
+                NONE,
+                NONE,
+                false,
+                None,
+                false,
+                false,
+            ));
+        }
+        Ok(a.formal_parameters(SPAN, FormalParameterKind::FormalParameter, parameters, NONE))
+    }
+
+    fn program(&self, function: &ir::Function) -> Result<Program<'a>> {
+        let a = self.ast;
+        self.check_name(&function.name)?;
+        let params = self.parameters(&function.params)?;
+        let body = a.function_body(
+            SPAN,
+            a.vec1(a.use_strict_directive()),
+            self.statements(&function.body)?,
+        );
+        let declaration = a.declaration_function(
+            SPAN,
+            FunctionType::FunctionDeclaration,
+            Some(a.binding_identifier(SPAN, a.ident(&function.name))),
+            false,
+            false,
+            false,
+            NONE,
+            NONE,
+            params,
+            NONE,
+            Some(body),
+        );
+        Ok(a.program(
+            SPAN,
+            SourceType::mjs(),
+            "",
+            a.vec(),
+            None,
+            a.vec(),
+            a.vec1(declaration.into()),
+        ))
+    }
+
+    fn statements(&self, statements: &[ir::Statement]) -> Result<ArenaVec<'a, Statement<'a>>> {
+        let mut body = self.ast.vec_with_capacity(statements.len());
+        for statement in statements {
+            body.push(
+                self.statement(&statement.kind)
+                    .with_context(|| format!("statement origins {:?}", statement.offsets))?,
+            );
+        }
+        Ok(body)
+    }
+
+    fn block(&self, body: &[ir::Statement]) -> Result<Statement<'a>> {
+        Ok(self.ast.statement_block(SPAN, self.statements(body)?))
+    }
+
+    fn statement(&self, statement: &Stmt) -> Result<Statement<'a>> {
+        let a = self.ast;
+        Ok(match statement {
+            Stmt::Let { name, value } => {
+                let declaration = a.variable_declarator(
+                    SPAN,
+                    VariableDeclarationKind::Let,
+                    self.binding(name)?,
+                    NONE,
+                    value.as_ref().map(|v| self.expr(v)).transpose()?,
+                    false,
+                );
+                a.declaration_variable(
+                    SPAN,
+                    VariableDeclarationKind::Let,
+                    a.vec1(declaration),
+                    false,
+                )
+                .into()
+            }
+            Stmt::Assign { target, value } => a.statement_expression(
+                SPAN,
+                a.expression_assignment(
+                    SPAN,
+                    AssignmentOperator::Assign,
+                    self.target(target)?.into(),
+                    self.expr(value)?,
+                ),
+            ),
+            Stmt::Expr(value) => a.statement_expression(SPAN, self.expr(value)?),
+            Stmt::Return(value) => {
+                a.statement_return(SPAN, value.as_ref().map(|v| self.expr(v)).transpose()?)
+            }
+            Stmt::Throw(value) => a.statement_throw(SPAN, self.expr(value)?),
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => a.statement_if(
+                SPAN,
+                self.expr(condition)?,
+                self.block(then_body)?,
+                if else_body.is_empty() {
+                    None
+                } else {
+                    Some(self.block(else_body)?)
+                },
+            ),
+            Stmt::While { condition, body } => {
+                a.statement_while(SPAN, self.expr(condition)?, self.block(body)?)
+            }
+            Stmt::Switch { value, cases } => {
+                let mut ast_cases = a.vec_with_capacity(cases.len());
+                for (test, body) in cases {
+                    ast_cases.push(a.switch_case(
+                        SPAN,
+                        Some(self.number(*test)),
+                        self.statements(body)?,
+                    ));
+                }
+                a.statement_switch(SPAN, self.expr(value)?, ast_cases)
+            }
+            Stmt::Break => a.statement_break(SPAN, None),
+            Stmt::Continue => a.statement_continue(SPAN, None),
+        })
+    }
+
+    fn target(&self, value: &Expr) -> Result<SimpleAssignmentTarget<'a>> {
+        let a = self.ast;
+        Ok(match value {
+            Expr::Name(name) => {
+                self.check_name(name)?;
+                a.simple_assignment_target_assignment_target_identifier(SPAN, a.ident(name))
+            }
+            Expr::Property { object, key } => a
+                .member_expression_computed(SPAN, self.expr(object)?, self.expr(key)?, false)
+                .into(),
+            _ => bail!("assignment/update target must be a name or property"),
+        })
+    }
+
+    fn number(&self, value: f64) -> Expression<'a> {
+        let a = self.ast;
+        if value.is_nan() {
+            return a.expression_binary(SPAN, a.number_0(), BinaryOperator::Division, a.number_0());
+        }
+        if value.is_sign_negative() {
+            return a.expression_unary(SPAN, UnaryOperator::UnaryNegation, self.number(-value));
+        }
+        if value.is_infinite() {
+            return a.expression_binary(
+                SPAN,
+                self.number(1.0),
+                BinaryOperator::Division,
+                a.number_0(),
+            );
+        }
+        a.expression_numeric_literal(SPAN, value, None, NumberBase::Decimal)
+    }
+
+    fn arguments(&self, args: &[Expr]) -> Result<ArenaVec<'a, Argument<'a>>> {
+        let mut arguments = self.ast.vec_with_capacity(args.len());
+        for arg in args {
+            arguments.push(self.expr(arg)?.into());
+        }
+        Ok(arguments)
+    }
+
+    fn expr(&self, expr: &Expr) -> Result<Expression<'a>> {
+        let a = self.ast;
+        Ok(match expr {
+            Expr::Undefined => a.void_0(SPAN),
+            Expr::Null => a.expression_null_literal(SPAN),
+            Expr::Bool(value) => a.expression_boolean_literal(SPAN, *value),
+            Expr::Number(value) => self.number(*value),
+            Expr::String(value) => a.expression_string_literal(SPAN, a.str(value), None),
+            Expr::Name(name) => {
+                self.check_name(name)?;
+                a.expression_identifier(SPAN, a.ident(name))
+            }
+            Expr::This => a.expression_this(SPAN),
+            Expr::Unary { op, value } => a.expression_unary(
+                SPAN,
+                match op.as_str() {
+                    "typeof" => UnaryOperator::Typeof,
+                    "!" => UnaryOperator::LogicalNot,
+                    "~" => UnaryOperator::BitwiseNot,
+                    "+" => UnaryOperator::UnaryPlus,
+                    "-" => UnaryOperator::UnaryNegation,
+                    "void" => UnaryOperator::Void,
+                    _ => bail!("unsupported unary operator {op:?}"),
+                },
+                self.expr(value)?,
+            ),
+            Expr::Update { op, value } => a.expression_update(
+                SPAN,
+                match op.as_str() {
+                    "++" => UpdateOperator::Increment,
+                    "--" => UpdateOperator::Decrement,
+                    _ => bail!("unsupported update operator {op:?}"),
+                },
+                true,
+                self.target(value)?,
+            ),
+            Expr::Binary { op, left, right } => {
+                let left = self.expr(left)?;
+                let right = self.expr(right)?;
+                match op.as_str() {
+                    "&&" => a.expression_logical(SPAN, left, LogicalOperator::And, right),
+                    "||" => a.expression_logical(SPAN, left, LogicalOperator::Or, right),
+                    "??" => a.expression_logical(SPAN, left, LogicalOperator::Coalesce, right),
+                    _ => a.expression_binary(SPAN, left, binary_operator(op)?, right),
+                }
+            }
+            Expr::Property { object, key } => a
+                .member_expression_computed(SPAN, self.expr(object)?, self.expr(key)?, false)
+                .into(),
+            Expr::Call { callee, args } => {
+                a.expression_call(SPAN, self.expr(callee)?, NONE, self.arguments(args)?, false)
+            }
+            Expr::New { callee, args } => {
+                a.expression_new(SPAN, self.expr(callee)?, NONE, self.arguments(args)?)
+            }
+            Expr::Closure {
+                params,
+                body,
+                arrow,
+            } => {
+                let params = self.parameters(params)?;
+                // Both forms inherit strict mode from the enclosing function.
+                let body = a.function_body(SPAN, a.vec(), self.statements(body)?);
+                if *arrow {
+                    a.expression_arrow_function(SPAN, false, false, NONE, params, NONE, body)
+                } else {
+                    a.expression_function(
+                        SPAN,
+                        FunctionType::FunctionExpression,
+                        None,
+                        false,
+                        false,
+                        false,
+                        NONE,
+                        NONE,
+                        params,
+                        NONE,
+                        Some(body),
+                    )
+                }
+            }
+            Expr::Array(values) => {
+                let mut elements = a.vec_with_capacity(values.len());
+                for value in values {
+                    elements.push(self.expr(value)?.into());
+                }
+                a.expression_array(SPAN, elements)
+            }
+            Expr::Object(values) => {
+                let mut properties = a.vec_with_capacity(values.len());
+                for (key, value) in values {
+                    // Computed keys also prevent __proto__ from changing the prototype.
+                    let key = a.expression_string_literal(SPAN, a.str(key), None).into();
+                    properties.push(a.object_property_kind_object_property(
+                        SPAN,
+                        PropertyKind::Init,
+                        key,
+                        self.expr(value)?,
+                        false,
+                        false,
+                        true,
+                    ));
+                }
+                a.expression_object(SPAN, properties)
+            }
+        })
+    }
+}
+
+fn binary_operator(op: &str) -> Result<BinaryOperator> {
+    Ok(match op {
+        "==" => BinaryOperator::Equality,
+        "!=" => BinaryOperator::Inequality,
+        "===" => BinaryOperator::StrictEquality,
+        "!==" => BinaryOperator::StrictInequality,
+        "<" => BinaryOperator::LessThan,
+        "<=" => BinaryOperator::LessEqualThan,
+        ">" => BinaryOperator::GreaterThan,
+        ">=" => BinaryOperator::GreaterEqualThan,
+        "+" => BinaryOperator::Addition,
+        "-" => BinaryOperator::Subtraction,
+        "*" => BinaryOperator::Multiplication,
+        "/" => BinaryOperator::Division,
+        "%" => BinaryOperator::Remainder,
+        "**" => BinaryOperator::Exponential,
+        "<<" => BinaryOperator::ShiftLeft,
+        ">>" => BinaryOperator::ShiftRight,
+        ">>>" => BinaryOperator::ShiftRightZeroFill,
+        "|" => BinaryOperator::BitwiseOR,
+        "^" => BinaryOperator::BitwiseXOR,
+        "&" => BinaryOperator::BitwiseAnd,
+        "in" => BinaryOperator::In,
+        "instanceof" => BinaryOperator::Instanceof,
+        _ => bail!("unsupported binary operator {op:?}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn function(body: Vec<Stmt>) -> ir::Function {
+        ir::Function {
+            name: "example".into(),
+            params: vec!["a".into(), "b".into(), "c".into()],
+            body: body.into_iter().map(ir::Statement::synthetic).collect(),
+        }
+    }
+
+    fn returns(expr: Expr) -> String {
+        emit(&function(vec![Stmt::Return(Some(expr))])).unwrap()
+    }
+
+    #[test]
+    fn closure_forms_build_anonymous_ast_and_nested_returns() {
+        for arrow in [false, true] {
+            let closure = Expr::Closure {
+                params: vec!["value".into()],
+                body: vec![ir::Statement::synthetic(Stmt::Return(Some(
+                    Expr::Closure {
+                        params: vec![],
+                        body: vec![ir::Statement::synthetic(Stmt::Return(Some(Expr::name(
+                            "value",
+                        ))))],
+                        arrow: !arrow,
+                    },
+                )))],
+                arrow,
+            };
+            let allocator = Allocator::default();
+            let emitter = Emitter {
+                ast: AstBuilder::new(&allocator),
+            };
+            let expression = emitter.expr(&closure).unwrap();
+            let (params, body) = match &expression {
+                Expression::FunctionExpression(function) => {
+                    assert!(!arrow);
+                    assert!(function.id.is_none());
+                    assert!(!function.generator && !function.r#async);
+                    (&function.params, function.body.as_ref().unwrap())
+                }
+                Expression::ArrowFunctionExpression(function) => {
+                    assert!(arrow);
+                    assert!(!function.expression && !function.r#async);
+                    (&function.params, &function.body)
+                }
+                _ => panic!("closure expression expected"),
+            };
+            assert_eq!(params.items.len(), 1);
+            assert!(body.directives.is_empty());
+            let Statement::ReturnStatement(returned) = &body.statements[0] else {
+                panic!("nested return expected")
+            };
+            match returned.argument.as_ref().unwrap() {
+                Expression::FunctionExpression(nested) => {
+                    assert!(arrow);
+                    assert!(nested.id.is_none());
+                    assert!(matches!(
+                        nested.body.as_ref().unwrap().statements[0],
+                        Statement::ReturnStatement(_)
+                    ));
+                }
+                Expression::ArrowFunctionExpression(nested) => {
+                    assert!(!arrow);
+                    assert!(!nested.expression);
+                    assert!(matches!(
+                        nested.body.statements[0],
+                        Statement::ReturnStatement(_)
+                    ));
+                }
+                _ => panic!("returned closure expected"),
+            }
+            let source = returns(closure);
+            validate(&source).unwrap();
+            assert_eq!(source.matches("use strict").count(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn closure_parameters_obey_enclosing_strict_mode() {
+        for arrow in [false, true] {
+            for params in [
+                vec!["x", "x"],
+                vec!["eval"],
+                vec!["arguments"],
+                vec!["this"],
+                vec!["a-b"],
+                vec!["x); evil(); ("],
+            ] {
+                let result = emit(&function(vec![Stmt::Return(Some(Expr::Closure {
+                    params: params.iter().map(|name| (*name).into()).collect(),
+                    body: vec![],
+                    arrow,
+                }))]));
+                assert!(result.is_err(), "arrow={arrow}, params={params:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_operator_tree_and_parentheses() {
+        let source = returns(Expr::binary(
+            "*",
+            Expr::binary("+", Expr::name("a"), Expr::name("b")),
+            Expr::binary("-", Expr::name("b"), Expr::name("c")),
+        ));
+        assert!(source.contains("(a + b) * (b - c)"), "{source}");
+        let source = returns(Expr::binary(
+            "-",
+            Expr::name("a"),
+            Expr::binary("-", Expr::name("b"), Expr::name("c")),
+        ));
+        assert!(source.contains("a - (b - c)"), "{source}");
+        let source = returns(Expr::binary(
+            "**",
+            Expr::unary("-", Expr::name("a")),
+            Expr::Number(2.0),
+        ));
+        assert!(source.contains("(-a) ** 2"), "{source}");
+        let source = returns(Expr::binary(
+            "??",
+            Expr::name("a"),
+            Expr::binary("||", Expr::name("b"), Expr::name("c")),
+        ));
+        assert!(source.contains("a ?? (b || c)"), "{source}");
+    }
+
+    #[test]
+    fn escaped_strings_round_trip_in_ast() {
+        let value = "quote\" slash\\ newline\n nul\0 emoji😀 separators\u{2028}\u{2029}";
+        let source = returns(Expr::String(value.into()));
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &source, SourceType::mjs()).parse();
+        let Statement::FunctionDeclaration(function) = &parsed.program.body[0] else {
+            panic!("function expected")
+        };
+        let Statement::ReturnStatement(statement) = &function.body.as_ref().unwrap().statements[0]
+        else {
+            panic!("return expected")
+        };
+        let Expression::StringLiteral(string) = statement.argument.as_ref().unwrap() else {
+            panic!("string expected")
+        };
+        assert_eq!(string.value.as_str(), value);
+        assert_eq!(function.params.items.len(), 3);
+        assert!(function.this_param.is_none());
+        assert_eq!(function.body.as_ref().unwrap().directives.len(), 1);
+    }
+
+    #[test]
+    fn receiver_and_side_effecting_property_stay_in_call_ast() {
+        let receiver = Expr::call(Expr::name("makeReceiver"), vec![]);
+        let source = returns(Expr::call(
+            Expr::property(receiver, Expr::String("method-with-dash".into())),
+            vec![Expr::call(Expr::name("effect"), vec![])],
+        ));
+        assert_eq!(source.matches("makeReceiver()").count(), 1, "{source}");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &source, SourceType::mjs()).parse();
+        let Statement::FunctionDeclaration(function) = &parsed.program.body[0] else {
+            panic!("function expected")
+        };
+        let Statement::ReturnStatement(statement) = &function.body.as_ref().unwrap().statements[0]
+        else {
+            panic!("return expected")
+        };
+        let Expression::CallExpression(call) = statement.argument.as_ref().unwrap() else {
+            panic!("call expected")
+        };
+        let Expression::ComputedMemberExpression(member) = &call.callee else {
+            panic!("member callee retains receiver")
+        };
+        assert!(matches!(member.object, Expression::CallExpression(_)));
+        assert!(matches!(call.arguments[0], Argument::CallExpression(_)));
+    }
+
+    #[test]
+    fn all_statement_forms_and_control_flow_validate() {
+        use ir::Statement as S;
+        let source = emit(&function(vec![
+            Stmt::Let {
+                name: "state".into(),
+                value: Some(Expr::Number(0.0)),
+            },
+            Stmt::Let {
+                name: "result".into(),
+                value: None,
+            },
+            Stmt::While {
+                condition: Expr::Bool(true),
+                body: vec![
+                    S::synthetic(Stmt::Switch {
+                        value: Expr::name("state"),
+                        cases: vec![
+                            (
+                                0.0,
+                                vec![
+                                    S::synthetic(Stmt::Assign {
+                                        target: Expr::name("state"),
+                                        value: Expr::Number(1.0),
+                                    }),
+                                    S::synthetic(Stmt::Continue),
+                                ],
+                            ),
+                            (1.0, vec![S::synthetic(Stmt::Break)]),
+                        ],
+                    }),
+                    S::synthetic(Stmt::If {
+                        condition: Expr::name("a"),
+                        then_body: vec![S::synthetic(Stmt::Throw(Expr::String("failed".into())))],
+                        else_body: vec![S::synthetic(Stmt::Break)],
+                    }),
+                ],
+            },
+            Stmt::Expr(Expr::Update {
+                op: "++".into(),
+                value: Box::new(Expr::name("state")),
+            }),
+            Stmt::Assign {
+                target: Expr::property(Expr::name("a"), Expr::String("x".into())),
+                value: Expr::This,
+            },
+            Stmt::Return(None),
+        ]))
+        .unwrap();
+        assert!(source.contains("switch (state)"), "{source}");
+        assert!(source.contains("case 0:"), "{source}");
+        assert!(source.contains("continue;"), "{source}");
+        assert!(source.contains("++state"), "{source}");
+    }
+
+    #[test]
+    fn object_array_new_and_nonfinite_numbers_are_safe_nodes() {
+        let source = returns(Expr::Object(vec![(
+            "__proto__".into(),
+            Expr::Array(vec![
+                Expr::Undefined,
+                Expr::Null,
+                Expr::Bool(false),
+                Expr::Number(-0.0),
+                Expr::Number(f64::NAN),
+                Expr::Number(f64::INFINITY),
+                Expr::Number(f64::NEG_INFINITY),
+                Expr::New {
+                    callee: Box::new(Expr::name("a")),
+                    args: vec![Expr::This],
+                },
+            ]),
+        )]));
+        assert!(source.contains("[\"__proto__\"]:"), "{source}");
+        assert!(source.contains("void 0"), "{source}");
+        assert!(source.contains("-0"), "{source}");
+        assert!(source.contains("0 / 0"), "{source}");
+        assert!(source.contains("1 / 0"), "{source}");
+        assert!(
+            !source.contains("NaN") && !source.contains("Infinity"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_ir_instead_of_source_injection() {
+        for name in ["", "this", "a-b", "x); evil(); (", "for", "😀"] {
+            assert!(
+                emit(&function(vec![Stmt::Return(Some(Expr::name(name)))])).is_err(),
+                "{name:?}"
+            );
+        }
+        assert!(
+            emit(&function(vec![Stmt::Assign {
+                target: Expr::Number(3.0),
+                value: Expr::Null
+            }]))
+            .is_err()
+        );
+        assert!(
+            emit(&function(vec![Stmt::Expr(Expr::Update {
+                op: "++".into(),
+                value: Box::new(Expr::Null)
+            })]))
+            .is_err()
+        );
+        assert!(
+            emit(&function(vec![Stmt::Expr(Expr::unary(
+                "unknown",
+                Expr::Null
+            ))]))
+            .is_err()
+        );
+        assert!(
+            emit(&function(vec![Stmt::Return(Some(Expr::binary(
+                "unknown",
+                Expr::Null,
+                Expr::Null
+            )))]))
+            .is_err()
+        );
+        let mut duplicate = function(vec![]);
+        duplicate.params = vec!["x".into(), "x".into()];
+        assert!(emit(&duplicate).is_err());
+        let mut hidden_this = function(vec![]);
+        hidden_this.params = vec!["this".into()];
+        assert!(emit(&hidden_this).is_err());
+        let mut bad_name = function(vec![]);
+        bad_name.name = "a-b".into();
+        assert!(emit(&bad_name).is_err());
+    }
+
+    #[test]
+    fn validation_includes_semantic_early_errors() {
+        assert!(validate("function f() { let x; let x; }").is_err());
+        assert!(validate("function f() { break; }").is_err());
+        assert!(validate("function f() { continue; }").is_err());
+        assert!(validate("function f( { ").is_err());
+        assert!(validate("function f() { return unknownGlobal; }").is_ok());
+    }
+}

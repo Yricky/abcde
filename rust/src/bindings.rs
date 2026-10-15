@@ -1,0 +1,207 @@
+//! Convert verified serialized bindings and literal buffers to source IR.
+use crate::{
+    abc::{Abc, Method},
+    ir::{Expr, Import, Statement, Stmt},
+    isa::{Instruction, OperandKind},
+    metadata::{Literal, ModuleRecord},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BindingOrigin {
+    pub owner_method: u32,
+    pub instruction_offset: u32,
+    pub module_slot: u32,
+    pub original_local_name: Option<String>,
+    pub import: Import,
+}
+
+#[derive(Default)]
+pub struct Recovery {
+    pub overrides: BTreeMap<u32, Vec<Statement>>,
+    pub imports: Vec<Import>,
+    pub origins: Vec<BindingOrigin>,
+    pub literal_buffers: usize,
+}
+
+pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
+    let mut result = Recovery::default();
+    let mut module: Option<ModuleRecord> = None;
+    let mut buffers = BTreeMap::new();
+    for (instruction_index, i) in instructions.iter().enumerate() {
+        let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+        let expression = match name {
+            "createobjectwithbuffer" | "createarraywithbuffer" => {
+                let operand = i
+                    .operands
+                    .iter()
+                    .find(|o| o.kind == OperandKind::LiteralId)
+                    .context("literal buffer ID")?;
+                let offset = abc.resolve_id(method, u32::try_from(operand.value)?)?;
+                let key = (offset, name == "createobjectwithbuffer");
+                if let std::collections::btree_map::Entry::Vacant(entry) = buffers.entry(key) {
+                    let values = abc
+                        .literals(offset)
+                        .with_context(|| format!("invalid_literal_buffer at 0x{:x}", i.offset))?;
+                    let value = if key.1 {
+                        object(&values)?
+                    } else {
+                        array(&values)?
+                    };
+                    entry.insert(value);
+                }
+                result.literal_buffers += 1;
+                buffers[&key].clone()
+            }
+            "ldexternalmodulevar" | "getmodulenamespace" => {
+                if module.is_none() {
+                    module = Some(
+                        abc.module_record(&method.class_name)?
+                            .context("missing_module_record: binding cannot be resolved")?,
+                    );
+                }
+                let module = module.as_ref().unwrap();
+                let slot = u32::try_from(i.operand(0)?)?;
+                let (import, original_name) = if name == "ldexternalmodulevar" {
+                    let entry = module
+                        .imports
+                        .get(slot as usize)
+                        .context("invalid_external_module_slot")?;
+                    ensure!(
+                        !entry.namespace,
+                        "invalid_external_module_slot: namespace entries are not external-value slots"
+                    );
+                    ensure!(
+                        checked_before_effect(instructions, instruction_index)?,
+                        "unproven_import_tdz: external load at 0x{:x} is not checked before an observable operation",
+                        i.offset
+                    );
+                    (
+                        Import {
+                            source: entry.module_request.clone(),
+                            imported: Some(entry.import_name.clone()),
+                            local: format!("__abc_import_{slot}"),
+                        },
+                        Some(entry.local_name.clone()),
+                    )
+                } else {
+                    let source = module
+                        .module_requests
+                        .get(slot as usize)
+                        .context("invalid_module_request_slot")?;
+                    ensure!(
+                        abc.is_esm_request(source)?,
+                        "unverified_namespace_module: dependency must be a known ES module in this ABC"
+                    );
+                    (
+                        Import {
+                            source: source.clone(),
+                            imported: None,
+                            local: format!("__abc_namespace_{slot}"),
+                        },
+                        module
+                            .imports
+                            .iter()
+                            .find(|e| e.namespace && u32::from(e.module_request_index) == slot)
+                            .map(|e| e.local_name.clone()),
+                    )
+                };
+                if !result.imports.iter().any(|e| e.local == import.local) {
+                    result.imports.push(import.clone());
+                }
+                let expression = Expr::name(&import.local);
+                result.origins.push(BindingOrigin {
+                    owner_method: method.offset,
+                    instruction_offset: i.offset,
+                    module_slot: slot,
+                    original_local_name: original_name,
+                    import,
+                });
+                expression
+            }
+            _ => continue,
+        };
+        result.overrides.insert(
+            i.offset,
+            vec![Statement::at(
+                i.offset,
+                Stmt::Assign {
+                    target: Expr::name("__abc_acc"),
+                    value: expression,
+                },
+            )],
+        );
+    }
+    Ok(result)
+}
+
+/// Ark may load Hole and only throw at the subsequent explicit check. An ES
+/// import read throws immediately, so permit moving that throw only across
+/// effect-free register copies, never across calls, branches, stores or returns.
+pub(crate) fn checked_before_effect(instructions: &[Instruction], index: usize) -> Result<bool> {
+    let mut aliases = std::collections::BTreeSet::new();
+    for next in &instructions[index + 1..] {
+        match next.name.as_str() {
+            "throw.undefinedifholewithname" => return Ok(true),
+            "throw.undefinedifhole" => return Ok(aliases.contains(&next.operand(0)?)),
+            "nop" => {}
+            "sta" => {
+                aliases.insert(next.operand(0)?);
+            }
+            "mov" => {
+                if aliases.contains(&next.operand(1)?) {
+                    aliases.insert(next.operand(0)?);
+                } else {
+                    aliases.remove(&next.operand(0)?);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn scalar(value: &Literal, object: bool) -> Result<Expr> {
+    Ok(match value {
+        Literal::Bool(value) => Expr::Bool(*value),
+        Literal::String(value) => Expr::String(value.clone()),
+        Literal::Integer(value) => {
+            let raw = *value as u32;
+            ensure!(
+                !object || raw <= i32::MAX as u32,
+                "ambiguous_object_integer: high-bit INTEGER differs between runtime versions"
+            );
+            Expr::Number(f64::from(raw))
+        }
+        Literal::Double(value) => Expr::Number(*value),
+        Literal::Null(_) => Expr::Null,
+        _ => bail!("unsupported_literal_value: {value:?}"),
+    })
+}
+
+fn object(values: &[Literal]) -> Result<Expr> {
+    ensure!(
+        values.len().is_multiple_of(2),
+        "invalid_object_buffer: expected key/value pairs"
+    );
+    let mut properties = Vec::with_capacity(values.len() / 2);
+    for pair in values.chunks_exact(2) {
+        // Ark separates numeric elements from named properties; scalar string keys
+        // reproduce ordinary own-data-property creation, including __proto__.
+        let Literal::String(key) = &pair[0] else {
+            bail!("unsupported_object_key: scalar string key required");
+        };
+        properties.push((key.clone(), scalar(&pair[1], true)?));
+    }
+    Ok(Expr::Object(properties))
+}
+fn array(values: &[Literal]) -> Result<Expr> {
+    Ok(Expr::Array(
+        values
+            .iter()
+            .map(|value| scalar(value, false))
+            .collect::<Result<_>>()?,
+    ))
+}
