@@ -27,6 +27,19 @@ pub struct Recovery {
 }
 
 pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
+    let layout = crate::exception::ExceptionLayout::new(
+        method.code.as_ref().context("no code")?,
+        instructions,
+    )?;
+    recover_with_layout(abc, method, instructions, &layout)
+}
+
+pub(crate) fn recover_with_layout(
+    abc: &Abc,
+    method: &Method,
+    instructions: &[Instruction],
+    layout: &crate::exception::ExceptionLayout,
+) -> Result<Recovery> {
     let mut result = Recovery::default();
     let mut module: Option<ModuleRecord> = None;
     let mut buffers = BTreeMap::new();
@@ -74,7 +87,8 @@ pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Resu
                         "invalid_external_module_slot: namespace entries are not external-value slots"
                     );
                     ensure!(
-                        checked_before_effect(instructions, instruction_index)?,
+                        checked_before_effect(instructions, instruction_index)?
+                            && exception_tdz_timing(layout, instructions, instruction_index),
                         "unproven_import_tdz: external load at 0x{:x} is not checked before an observable operation",
                         i.offset
                     );
@@ -135,6 +149,24 @@ pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Resu
         );
     }
     Ok(result)
+}
+
+/// Import reads throw on load in JS, while Ark throws on its explicit guard.
+/// Within exception-bearing methods no intervening copy may be observed by a
+/// catch, and both instructions must dispatch to the same handler.
+pub(crate) fn exception_tdz_timing(
+    layout: &crate::exception::ExceptionLayout,
+    instructions: &[Instruction],
+    index: usize,
+) -> bool {
+    if layout.regions.is_empty() {
+        return true;
+    }
+    let Some(guard) = instructions.get(index + 1) else {
+        return false;
+    };
+    guard.name == "throw.undefinedifholewithname"
+        && layout.dispatch(instructions[index].offset) == layout.dispatch(guard.offset)
 }
 
 /// Ark may load Hole and only throw at the subsequent explicit check. An ES

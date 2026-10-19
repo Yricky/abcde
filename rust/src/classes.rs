@@ -1,0 +1,588 @@
+//! Validated ordinary class buffers. Every serialized member must be accounted for.
+use crate::{
+    abc::{Abc, Method},
+    isa::{Instruction, OperandKind},
+    metadata::{Literal, LiteralMethodKind},
+};
+use anyhow::{Context, Result, ensure};
+
+pub(crate) struct Member {
+    pub key: String,
+    pub method: u32,
+    pub length: u32,
+    pub is_static: bool,
+}
+pub(crate) struct Definition {
+    pub constructor: u32,
+    pub length: u32,
+    pub members: Vec<Member>,
+}
+
+pub(crate) fn parse(abc: &Abc, owner: &Method, instruction: &Instruction) -> Result<Definition> {
+    let reference = |kind| -> Result<u32> {
+        let operand = instruction
+            .operands
+            .iter()
+            .find(|o| o.kind == kind)
+            .context("class reference operand")?;
+        abc.resolve_id(owner, u32::try_from(operand.value)?)
+    };
+    let values = abc.literals(reference(OperandKind::LiteralId)?)?;
+    let (last, members) = values
+        .split_last()
+        .context("invalid_class_buffer: empty literal")?;
+    let Literal::Integer(instance_count) = last else {
+        anyhow::bail!("invalid_class_buffer: missing instance member count");
+    };
+    ensure!(
+        members.len().is_multiple_of(3),
+        "invalid_class_buffer: expected key/method/length triples"
+    );
+    let count = usize::try_from(*instance_count)
+        .context("invalid_class_buffer: negative instance count")?;
+    ensure!(
+        count <= members.len() / 3,
+        "invalid_class_buffer: instance count exceeds members"
+    );
+    let mut result = Vec::new();
+    let mut keys = std::collections::BTreeSet::new();
+    for (index, triple) in members.chunks_exact(3).enumerate() {
+        let [
+            Literal::String(key),
+            Literal::Method {
+                offset,
+                kind: LiteralMethodKind::Method,
+            },
+            Literal::MethodAffiliate(length),
+        ] = triple
+        else {
+            anyhow::bail!(
+                "unsupported_class_member: expected string/ordinary method/affiliate triple"
+            );
+        };
+        // The class prototype is a non-configurable own property; an instance
+        // constructor entry would replace the runtime's implicit constructor link.
+        ensure!(
+            !(index >= count && matches!(key.as_str(), "prototype" | "name" | "length")),
+            "unsupported_class_key: static prototype/name/length"
+        );
+        ensure!(
+            !(index < count && key == "constructor"),
+            "unsupported_class_key: instance constructor"
+        );
+        ensure!(
+            keys.insert((index >= count, key.clone())),
+            "unsupported_class_key: duplicate member"
+        );
+        result.push(Member {
+            key: key.clone(),
+            method: *offset,
+            length: u32::from(*length),
+            is_static: index >= count,
+        });
+    }
+    Ok(Definition {
+        constructor: reference(OperandKind::MethodId)?,
+        length: u32::try_from(instruction.operand(3)?)?,
+        members: result,
+    })
+}
+
+/// The role is supplied only by a validated class definition, never inferred from
+/// method names or a standalone FunctionKind field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Role {
+    #[default]
+    Function,
+    Constructor,
+    DerivedConstructor,
+    Method,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Unknown,
+    This(u32),
+    Object,
+    Primitive,
+    Undefined,
+}
+
+pub(crate) struct Recovery {
+    pub instructions: Vec<Instruction>,
+    pub overrides: std::collections::BTreeMap<u32, Vec<crate::ir::Statement>>,
+}
+
+/// Fuse only the compiler's effect-free gap between constructing the superclass
+/// result and checking/binding this. Native super binds this itself; moving that
+/// binding over any observable instruction would change exception timing.
+pub(crate) fn recover(
+    code: &crate::abc::Code,
+    instructions: &[Instruction],
+    graph: &crate::cfg::Graph,
+    role: Role,
+) -> Result<Recovery> {
+    use crate::ir::{Expr, Statement, Stmt};
+    use crate::isa::AccEffect;
+    use std::collections::{BTreeMap, BTreeSet};
+    prove_method_homes(instructions, graph)?;
+    let mut result = Recovery {
+        instructions: instructions.to_vec(),
+        overrides: BTreeMap::new(),
+    };
+    let derived = role == Role::DerivedConstructor;
+    ensure!(
+        !derived || instructions.iter().all(|i| !crate::cfg::is_jump(&i.name)),
+        "unsupported_derived_control_flow: jumps require receiver and return dataflow proof"
+    );
+    let hidden_this = i64::from(code.num_vregs + 2);
+    let mut registers = BTreeMap::new();
+    registers.insert(hidden_this, Value::This(if derived { 0 } else { 1 }));
+    let mut acc = Value::Unknown;
+    let mut epoch = if derived { 0 } else { 1 };
+    let starts: BTreeSet<_> = graph.blocks.iter().map(|b| b.offset).collect();
+    let mut removed = BTreeSet::new();
+    let get =
+        |registers: &BTreeMap<i64, Value>, n| registers.get(&n).copied().unwrap_or(Value::Unknown);
+    let erase = |result: &mut Recovery, index: usize| {
+        result.overrides.insert(instructions[index].offset, vec![]);
+        result.instructions[index].name = "nop".into();
+        result.instructions[index].operands.clear();
+        result.instructions[index].acc = AccEffect::None;
+    };
+    for (index, i) in instructions.iter().enumerate() {
+        if removed.contains(&index) {
+            continue;
+        }
+        let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+        if starts.contains(&i.offset) && index != 0 {
+            if derived {
+                anyhow::bail!(
+                    "unsupported_derived_control_flow: this/return provenance requires straight-line constructor"
+                );
+            }
+            registers.clear();
+            registers.insert(hidden_this, Value::This(1));
+            acc = Value::Unknown;
+        }
+        if derived && (name.starts_with("ldthisby") || name.starts_with("stthisby")) {
+            ensure!(
+                epoch != 0 && get(&registers, hidden_this) == Value::This(epoch),
+                "unsupported_super_protocol: implicit receiver is uninitialized or stale"
+            );
+        }
+        if derived && matches!(name, "callrange" | "callthisrange" | "newobjrange") {
+            let count = i.operand(usize::from(!i.name.starts_with("wide.")))?
+                + i64::from(name == "callthisrange");
+            let start = i.operands.last().context("receiver range")?.value;
+            ensure!(
+                (0..=65536).contains(&count)
+                    && start >= 0
+                    && start + count <= i64::from(code.num_vregs + code.num_args),
+                "register range out of bounds"
+            );
+            for n in start..start + count {
+                ensure!(
+                    get(&registers, n) != Value::This(0),
+                    "unsupported_super_protocol: uninitialized receiver escapes through register range"
+                );
+            }
+        }
+        if name == "supercallthisrange" {
+            ensure!(
+                derived,
+                "unsupported_super_context: constructor call outside derived constructor"
+            );
+            let tail = instructions
+                .get(index + 1..index + 5)
+                .context("unsupported_super_protocol: truncated binding sequence")?;
+            ensure!(
+                tail[0].name == "sta"
+                    && tail[1].name == "lda"
+                    && tail[2].name == "throw.ifsupernotcorrectcall"
+                    && tail[2].operand(0)? == 1
+                    && tail[3].name == "lda"
+                    && tail[3].operand(0)? == tail[0].operand(0)?,
+                "unsupported_super_protocol: expected saved result, this check, restored result"
+            );
+            ensure!(
+                tail.iter().all(|x| !starts.contains(&x.offset)),
+                "unsupported_super_protocol: branch enters binding sequence"
+            );
+            let saved = tail[0].operand(0)?;
+            ensure!(
+                saved < i64::from(code.num_vregs) && saved >= 0,
+                "unsupported_super_protocol: invalid result register"
+            );
+            ensure!(
+                get(&registers, tail[1].operand(0)?) == Value::This(epoch),
+                "unsupported_super_protocol: duplicate check does not test current this binding"
+            );
+            ensure!(
+                saved != tail[1].operand(0)?,
+                "unsupported_super_protocol: saved result overwrites receiver"
+            );
+            let count = i.operand(usize::from(!i.name.starts_with("wide.")))?;
+            let start = i.operands.last().context("super arguments")?.value;
+            ensure!(
+                (0..=65535).contains(&count)
+                    && start >= 0
+                    && start + count <= i64::from(code.num_vregs + code.num_args),
+                "super register range out of bounds"
+            );
+            for n in start..start + count {
+                ensure!(
+                    get(&registers, n) != Value::This(0),
+                    "unsupported_super_protocol: uninitialized receiver passed to super"
+                );
+            }
+            epoch += 1;
+            acc = Value::This(epoch);
+            // Keep the saved result and restored accumulator; remove only the old
+            // receiver read and guard already performed by native super().
+            for at in [index + 2, index + 3] {
+                erase(&mut result, at);
+                removed.insert(at);
+            }
+            continue;
+        }
+        if name.contains("supercall") {
+            anyhow::bail!(
+                "unsupported_super_protocol: unverified forwarding or captured constructor"
+            );
+        }
+        if name == "throw.ifsupernotcorrectcall" {
+            ensure!(
+                derived && i.operand(0)? == 0,
+                "unsupported_super_protocol: unpaired duplicate check or invalid mode"
+            );
+            match acc {
+                Value::This(0) if epoch == 0 => {
+                    result.overrides.insert(
+                        i.offset,
+                        vec![Statement::at(
+                            i.offset,
+                            Stmt::Assign {
+                                target: Expr::name("__abc_acc"),
+                                value: Expr::This,
+                            },
+                        )],
+                    );
+                    result.instructions[index].name = "nop".into();
+                    result.instructions[index].operands.clear();
+                    result.instructions[index].acc = AccEffect::None;
+                    // This path always throws; no successful return can follow.
+                    acc = Value::Object;
+                }
+                Value::This(n) if n == epoch => erase(&mut result, index),
+                Value::Object | Value::Primitive => erase(&mut result, index),
+                _ => anyhow::bail!("unsupported_super_protocol: unchecked receiver provenance"),
+            }
+            continue;
+        }
+        if matches!(
+            name,
+            "ldsuperbyname" | "ldsuperbyvalue" | "stsuperbyname" | "stsuperbyvalue"
+        ) {
+            ensure!(
+                role != Role::Function,
+                "unsupported_super_context: missing class home object"
+            );
+            let receiver = if name == "ldsuperbyname" {
+                acc
+            } else {
+                let position = if name == "stsuperbyname" { 2 } else { 1 };
+                get(&registers, i.operand(position)?)
+            };
+            if name.ends_with("byvalue") {
+                let key = if name == "ldsuperbyvalue" {
+                    acc
+                } else {
+                    get(&registers, i.operand(2)?)
+                };
+                ensure!(
+                    matches!(key, Value::Primitive | Value::Undefined),
+                    "unsupported_super_key: coercion ordering requires a proven primitive key"
+                );
+            }
+            ensure!(
+                receiver == Value::This(epoch) && epoch != 0,
+                "unsupported_super_receiver: receiver is not proven native this"
+            );
+        }
+        match name {
+            "mov" | "sta" => {
+                let value = if name == "mov" {
+                    get(&registers, i.operand(1)?)
+                } else {
+                    acc
+                };
+                let target = i.operand(0)?;
+                if derived && (value == Value::This(0) || target == hidden_this) {
+                    ensure!(
+                        target < i64::from(code.num_vregs) || target == hidden_this,
+                        "unsupported_super_protocol: internal this escapes to argument"
+                    );
+                    ensure!(
+                        value == Value::This(epoch),
+                        "unsupported_super_protocol: stale or arbitrary this assignment"
+                    );
+                    erase(&mut result, index);
+                }
+                registers.insert(target, value);
+            }
+            "lda" | "ldthis" => {
+                let source = if name == "ldthis" {
+                    hidden_this
+                } else {
+                    i.operand(0)?
+                };
+                acc = if derived && source == i64::from(code.num_vregs + 1) {
+                    Value::Object
+                } else {
+                    get(&registers, source)
+                };
+                if derived && acc == Value::This(0) {
+                    ensure!(
+                        epoch == 0
+                            && instructions
+                                .get(index + 1)
+                                .is_some_and(|next| next.name == "throw.ifsupernotcorrectcall"
+                                    && next.operand(0).ok() == Some(0)
+                                    && !starts.contains(&next.offset)),
+                        "unsupported_super_protocol: unguarded or stale uninitialized this read"
+                    );
+                    erase(&mut result, index);
+                }
+            }
+            "createemptyobject"
+            | "createobjectwithbuffer"
+            | "createemptyarray"
+            | "createarraywithbuffer"
+            | "newobjrange"
+            | "defineclasswithbuffer"
+            | "definefunc"
+            | "definemethod" => acc = Value::Object,
+            "ldai" | "fldai" | "lda.str" | "ldnull" | "ldtrue" | "ldfalse" | "ldnan"
+            | "ldinfinity" => acc = Value::Primitive,
+            "ldundefined" => acc = Value::Undefined,
+            "return" if derived => ensure!(
+                matches!(acc, Value::Object | Value::Primitive | Value::This(1..)),
+                "unsupported_derived_return: result may be undefined or an uninitialized receiver"
+            ),
+            "returnundefined" if derived => anyhow::bail!(
+                "unsupported_derived_return: implicit return lacks proven compiler receiver check"
+            ),
+            _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => acc = Value::Unknown,
+            _ => {}
+        }
+        // Reads of uninitialized aliases through arithmetic, arguments, property
+        // operations, or lexical stores cannot expose Ark's internal Hole in JS.
+        if derived && !matches!(name, "mov" | "sta" | "lda" | "ldthis") {
+            for operand in &i.operands {
+                if operand.kind == OperandKind::Register {
+                    ensure!(
+                        get(&registers, operand.value) != Value::This(0),
+                        "unsupported_super_protocol: uninitialized receiver escapes"
+                    );
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// es2panda wraps the final receiver guard in a catch-all which immediately
+/// rethrows the same accumulator. Removing exactly this identity handler keeps
+/// the native ReferenceError and its timing; no user exception region is accepted.
+pub(crate) fn constructor_instructions(
+    code: &crate::abc::Code,
+    instructions: &[Instruction],
+    role: Role,
+) -> Result<Vec<Instruction>> {
+    if code.tries.is_empty() {
+        return Ok(instructions.to_vec());
+    }
+    ensure!(
+        role == Role::DerivedConstructor,
+        "unsupported_exception_region: only derived receiver guard rethrows are recognized"
+    );
+    let handler = instructions
+        .last()
+        .context("unsupported_exception_region: missing rethrow")?;
+    ensure!(
+        handler.name == "throw" && handler.offset + handler.size == code.bytes.len() as u32,
+        "unsupported_exception_region: handler must be a final lone rethrow"
+    );
+    for region in &code.tries {
+        let guard = instructions
+            .iter()
+            .find(|i| i.offset == region.start)
+            .context("unsupported_exception_region: guard boundary")?;
+        ensure!(
+            guard.name == "throw.ifsupernotcorrectcall"
+                && guard.operand(0)? == 0
+                && region.length == guard.size
+                && region.catches.len() == 1,
+            "unsupported_exception_region: try must contain only the receiver guard"
+        );
+        let catch = &region.catches[0];
+        // Serialized index 0 denotes catch-all (CodeDataAccessor subtracts one).
+        ensure!(
+            catch.type_index == 0
+                && catch.handler_pc == handler.offset
+                && catch.code_size == handler.size,
+            "unsupported_exception_region: handler must be catch-all identity rethrow"
+        );
+    }
+    let graph = crate::cfg::Graph::build(instructions)?;
+    let mut pending = vec![0];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) {
+            continue;
+        }
+        ensure!(
+            graph.blocks[index].offset != handler.offset
+                && !instructions[graph.blocks[index].instructions.clone()]
+                    .iter()
+                    .any(|i| i.offset == handler.offset),
+            "unsupported_exception_region: rethrow reachable on normal path"
+        );
+        pending.extend(graph.blocks[index].successors.iter().copied());
+    }
+    // Unreachable branches also remain subject to whole-method validation.
+    for block in &graph.blocks {
+        ensure!(
+            !block
+                .successors
+                .iter()
+                .any(|&next| graph.blocks[next].offset == handler.offset),
+            "unsupported_exception_region: branch or fallthrough enters handler"
+        );
+    }
+    Ok(instructions[..instructions.len() - 1].to_vec())
+}
+
+/// RuntimeDefineMethod casts ACC to ECMAObject. Track only definitely-object local
+/// values; do not assume unknown parameters, lexical slots or getter results are
+/// objects. This proof is independent of class receiver/super provenance above.
+fn prove_method_homes(instructions: &[Instruction], graph: &crate::cfg::Graph) -> Result<()> {
+    use crate::isa::AccEffect;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    if !instructions.iter().any(|i| i.name == "definemethod") {
+        return Ok(());
+    }
+    #[derive(Clone, Default, PartialEq, Eq)]
+    struct Objects {
+        acc: bool,
+        registers: BTreeSet<i64>,
+    }
+    impl Objects {
+        fn join(&mut self, other: &Self) -> bool {
+            let old = self.clone();
+            self.acc &= other.acc;
+            self.registers.retain(|r| other.registers.contains(r));
+            *self != old
+        }
+        fn step(&mut self, i: &Instruction) -> Result<()> {
+            let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            match name {
+                "mov" | "sta" => {
+                    let object = if name == "mov" {
+                        self.registers.contains(&i.operand(1)?)
+                    } else {
+                        self.acc
+                    };
+                    let target = i.operand(0)?;
+                    if object {
+                        self.registers.insert(target);
+                    } else {
+                        self.registers.remove(&target);
+                    }
+                }
+                "lda" => self.acc = self.registers.contains(&i.operand(0)?),
+                "createemptyobject"
+                | "createobjectwithbuffer"
+                | "createemptyarray"
+                | "createarraywithbuffer"
+                | "newobjrange"
+                | "defineclasswithbuffer"
+                | "definefunc"
+                | "definemethod"
+                | "getunmappedargs"
+                | "getmodulenamespace" => self.acc = true,
+                _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => self.acc = false,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+    let block_at: BTreeMap<_, _> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(n, b)| (b.offset, n))
+        .collect();
+    let targets: BTreeMap<_, _> = graph
+        .throw_sites
+        .iter()
+        .filter_map(|site| match site.target {
+            crate::exception::Dispatch::Handler(pc) => Some((site.origin_pc, block_at[&pc])),
+            _ => None,
+        })
+        .collect();
+    let mut entries: Vec<Option<Objects>> = vec![None; graph.blocks.len()];
+    entries[0] = Some(Objects::default());
+    let mut pending = VecDeque::from([0]);
+    let mut queued = BTreeSet::from([0]);
+    let mut visits = 0usize;
+    while let Some(index) = pending.pop_front() {
+        queued.remove(&index);
+        visits += 1;
+        ensure!(visits <= 100_000, "method_home_dataflow_limit");
+        let mut state = entries[index].clone().unwrap();
+        let mut propagate = |next: usize, incoming: &Objects| {
+            let changed = if let Some(entry) = &mut entries[next] {
+                entry.join(incoming)
+            } else {
+                entries[next] = Some(incoming.clone());
+                true
+            };
+            if changed && queued.insert(next) {
+                pending.push_back(next);
+            }
+        };
+        for i in &instructions[graph.blocks[index].instructions.clone()] {
+            if let Some(&next) = targets.get(&i.offset) {
+                // Failed instructions leave local registers at their prestate;
+                // the thrown value becomes ACC and is not necessarily an object.
+                let mut exceptional = state.clone();
+                exceptional.acc = false;
+                propagate(next, &exceptional);
+            }
+            state.step(i)?;
+            ensure!(
+                state.registers.len().saturating_mul(graph.blocks.len()) <= 1_000_000,
+                "method_home_state_memory_budget"
+            );
+        }
+        for &next in &graph.blocks[index].successors {
+            propagate(next, &state);
+        }
+    }
+    for (index, block) in graph.blocks.iter().enumerate() {
+        let Some(mut state) = entries[index].clone() else {
+            continue;
+        };
+        for i in &instructions[block.instructions.clone()] {
+            ensure!(
+                i.name != "definemethod" || state.acc,
+                "unsupported_method_home: ACC is not a proven object at 0x{:x}",
+                i.offset
+            );
+            state.step(i)?;
+        }
+    }
+    Ok(())
+}

@@ -42,6 +42,22 @@ pub fn fixture(
     strings: &[&str],
     exception: bool,
 ) -> Vec<u8> {
+    let tries = if exception {
+        vec![(0, code.len() as u32, 0, 0, code.len() as u32)]
+    } else {
+        vec![]
+    };
+    fixture_with_tries(code, num_vregs, num_args, strings, &tries)
+}
+
+/// Entries are serialized in the supplied (start, length, type, handler, size) order.
+pub fn fixture_with_tries(
+    code: &[u8],
+    num_vregs: u32,
+    num_args: u32,
+    strings: &[&str],
+    tries: &[(u32, u32, u32, u32, u32)],
+) -> Vec<u8> {
     let mut bytes = vec![0; 104 + strings.len() * 4];
     bytes[..8].copy_from_slice(b"PANDA\0\0\0");
     bytes[12..16].copy_from_slice(&[13, 0, 1, 0]);
@@ -58,15 +74,12 @@ pub fn fixture(
     uleb(&mut bytes, num_vregs);
     uleb(&mut bytes, num_args);
     uleb(&mut bytes, code.len() as u32);
-    uleb(&mut bytes, u32::from(exception));
+    uleb(&mut bytes, tries.len() as u32);
     bytes.extend_from_slice(code);
-    if exception {
-        uleb(&mut bytes, 0); // try start
-        uleb(&mut bytes, code.len() as u32);
-        uleb(&mut bytes, 1); // catch count
-        uleb(&mut bytes, 0); // catch all
-        uleb(&mut bytes, 0); // handler PC
-        uleb(&mut bytes, code.len() as u32);
+    for &(start, length, type_index, handler, size) in tries {
+        for value in [start, length, 1, type_index, handler, size] {
+            uleb(&mut bytes, value);
+        }
     }
     let name_offset = string(&mut bytes, "fixture");
     for (index, text) in strings.iter().enumerate() {

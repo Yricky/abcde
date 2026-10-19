@@ -1,4 +1,4 @@
-//! Bytecode CFG; ordinary edges only. Exception-bearing methods are rejected by the pipeline.
+//! Ordinary control-flow edges remain separate from instruction-origin exception edges.
 use crate::isa::Instruction;
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
@@ -14,6 +14,12 @@ pub struct Block {
 #[derive(Clone, Debug, Serialize)]
 pub struct Graph {
     pub blocks: Vec<Block>,
+    pub throw_sites: Vec<ThrowSite>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct ThrowSite {
+    pub origin_pc: u32,
+    pub target: crate::exception::Dispatch,
 }
 
 pub fn is_jump(name: &str) -> bool {
@@ -34,6 +40,25 @@ pub fn jump_target(i: &Instruction) -> Result<u32> {
 
 impl Graph {
     pub fn build(instructions: &[Instruction]) -> Result<Self> {
+        Self::build_with_layout(instructions, &crate::exception::ExceptionLayout::default())
+    }
+    pub fn build_with_layout(
+        instructions: &[Instruction],
+        layout: &crate::exception::ExceptionLayout,
+    ) -> Result<Self> {
+        Self::build_with_effects(instructions, layout, crate::effects::effect)
+    }
+    pub(crate) fn build_for_discovery(
+        instructions: &[Instruction],
+        layout: &crate::exception::ExceptionLayout,
+    ) -> Result<Self> {
+        Self::build_with_effects(instructions, layout, crate::effects::discovery_effect)
+    }
+    fn build_with_effects(
+        instructions: &[Instruction],
+        layout: &crate::exception::ExceptionLayout,
+        effects: fn(&Instruction) -> crate::effects::Effect,
+    ) -> Result<Self> {
         ensure!(!instructions.is_empty(), "empty code");
         let positions: BTreeMap<_, _> = instructions
             .iter()
@@ -41,7 +66,41 @@ impl Graph {
             .map(|(n, i)| (i.offset, n))
             .collect();
         let mut starts = BTreeSet::from([0usize]);
+        let mut throw_sites = Vec::new();
+        for r in &layout.regions {
+            for offset in [r.start, r.end, r.handler] {
+                if let Some(&index) = positions.get(&offset) {
+                    starts.insert(index);
+                }
+            }
+        }
         for (n, i) in instructions.iter().enumerate() {
+            if !layout.regions.is_empty() {
+                let effect = effects(i);
+                let target = layout.dispatch(i.offset);
+                ensure!(
+                    target == crate::exception::Dispatch::Propagate
+                        || effect != crate::effects::Effect::Unproven,
+                    "unsupported_exception_region: unproven protected opcode {} at 0x{:x}",
+                    i.name,
+                    i.offset
+                );
+                // Unknown effects outside a protected interval remain barriers:
+                // a structural success epilogue must never pull them into try.
+                if effect != crate::effects::Effect::Pure {
+                    ensure!(
+                        throw_sites.len() < 4096,
+                        "unsupported_exception_region: throw-site budget"
+                    );
+                    throw_sites.push(ThrowSite {
+                        origin_pc: i.offset,
+                        target,
+                    });
+                    if n + 1 < instructions.len() {
+                        starts.insert(n + 1);
+                    }
+                }
+            }
             if is_jump(&i.name) {
                 let target = jump_target(i)?;
                 let index = positions.get(&target).ok_or_else(|| {
@@ -55,6 +114,7 @@ impl Graph {
             if (is_jump(&i.name) || is_exit(&i.name)) && n + 1 < instructions.len() {
                 starts.insert(n + 1);
             }
+            ensure!(starts.len() <= 4096, "method exceeds 4096 basic blocks");
         }
         let starts: Vec<_> = starts.into_iter().collect();
         ensure!(starts.len() <= 4096, "method exceeds 4096 basic blocks");
@@ -83,7 +143,10 @@ impl Graph {
                 successors,
             });
         }
-        Ok(Self { blocks })
+        Ok(Self {
+            blocks,
+            throw_sites,
+        })
     }
 }
 

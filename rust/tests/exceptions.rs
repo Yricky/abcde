@@ -1,0 +1,329 @@
+//! Serialized ABC exception tables reach the production decoder, CFG, IR and Oxc.
+#[allow(dead_code)]
+mod common;
+use abcde::{
+    Decompiled,
+    abc::{Abc, Catch},
+    exception::{Dispatch, ExceptionLayout},
+    isa::Isa,
+};
+use common::{execute, fixture_with_tries};
+
+type Try = (u32, u32, u32, u32, u32);
+fn recover(
+    code: &[u8],
+    registers: u32,
+    args: u32,
+    strings: &[&str],
+    tries: &[Try],
+) -> anyhow::Result<Decompiled> {
+    let abc = Abc::parse(fixture_with_tries(
+        code,
+        registers,
+        args + 3,
+        strings,
+        tries,
+    ))?;
+    abcde::decompile(&abc, &abc.methods[0], &Isa::load()?)
+}
+fn rejects(code: &[u8], registers: u32, args: u32, tries: &[Try], expected: &str) {
+    let error = recover(code, registers, args, &["value"], tries)
+        .err()
+        .expect("must reject");
+    assert!(
+        format!("{error:#}").contains(expected),
+        "expected {expected}: {error:#}"
+    );
+}
+
+#[test]
+fn explicit_throw_catch_return_preserves_undefined_null_and_offsets() {
+    for (opcode, expected) in [(0, "undefined"), (1, "null")] {
+        let result = recover(
+            &[opcode, 254, 0, 97, 0, 96, 0, 100],
+            1,
+            0,
+            &[],
+            &[(0, 3, 0, 3, 0)],
+        )
+        .unwrap();
+        execute(&result, &format!("assert.equal($FN(),{expected});"));
+        assert!(!result.lowered.state_machine);
+        assert_eq!(result.lowered.exception_origins.len(), 1);
+        assert_eq!(result.lowered.exception_origins[0].throw_offsets, vec![1]);
+        assert!(result.source.contains("catch"));
+        let json = serde_json::to_string(&result.lowered.function).unwrap();
+        assert!(json.contains("\"Try\""));
+        assert!(json.contains("\"finally\":[]"));
+    }
+}
+
+#[test]
+fn getter_failure_retains_register_and_original_exception_identity() {
+    // v0=7; try { v0=arg0.value; return v0 } catch(e) { return arg1(e,v0) }
+    let code = [
+        98, 7, 0, 0, 0, 97, 0, 96, 5, 66, 0, 0, 0, 97, 0, 100, 97, 1, 96, 6, 43, 0, 1, 0, 100,
+    ];
+    let result = recover(&code, 2, 2, &["value"], &[(7, 9, 0, 16, 0)]).unwrap();
+    execute(
+        &result,
+        r#"
+const token={original:true}; let gets=0, catches=0;
+const object={get value(){gets++;throw token}};
+assert.equal($FN(object,(e,v)=>{catches++;assert.equal(e,token);assert.equal(v,7);return 42}),42);
+assert.equal(gets,1); assert.equal(catches,1);
+assert.equal($FN({value:11},()=>{throw Error('catch ran on normal path')}),11);
+"#,
+    );
+    assert!(
+        result
+            .lowered
+            .graph
+            .throw_sites
+            .iter()
+            .any(|s| s.origin_pc == 9 && s.target == Dispatch::Handler(16))
+    );
+}
+
+#[test]
+fn call_mutation_survives_throw_null_without_snapshotting_heap() {
+    let code = [96, 5, 41, 0, 100, 97, 0, 96, 6, 43, 0, 0, 4, 100];
+    let result = recover(&code, 1, 3, &[], &[(0, 5, 0, 5, 0)]).unwrap();
+    execute(
+        &result,
+        r#"
+const shared={value:1};
+assert.equal($FN(shared,()=>{shared.value=9;throw null},(e,obj)=>{assert.equal(e,null);assert.equal(obj,shared);return obj.value}),9);
+assert.equal($FN(shared,()=>17,()=>{throw Error('normal path')}),17);
+"#,
+    );
+}
+
+#[test]
+fn nested_first_match_dispatch_and_catch_rethrow_outer() {
+    // Inner throws arg0; its catch throws arg1; outer returns its exception.
+    let code = [96, 4, 254, 0, 97, 0, 96, 5, 254, 0, 100];
+    let inner_first = [(0, 4, 0, 4, 0), (0, 10, 0, 10, 0)];
+    let result = recover(&code, 1, 2, &[], &inner_first).unwrap();
+    execute(&result, "const a={},b={};assert.equal($FN(a,b),b);");
+    assert_eq!(result.lowered.exception_origins.len(), 2);
+    let outer_first = [inner_first[1], inner_first[0]];
+    let result = recover(&code, 1, 2, &[], &outer_first).unwrap();
+    execute(&result, "const a={},b={};assert.equal($FN(a,b),a);");
+    assert_eq!(result.lowered.exception_origins.len(), 1);
+}
+
+#[test]
+fn protected_conditional_paths_and_pure_success_epilogue() {
+    // false -> catch return null, true -> success value 7.
+    let code = [96, 3, 79, 8, 98, 7, 0, 0, 0, 100, 1, 254, 0, 100];
+    let result = recover(&code, 0, 1, &[], &[(0, 13, 0, 13, 0)]).unwrap();
+    execute(
+        &result,
+        "assert.equal($FN(true),7);assert.equal($FN(false),null);",
+    );
+    // Real compiler pattern: success assignment after protected end, catch skips it.
+    let code = [
+        3, 97, 0, 96, 5, 41, 0, 2, 97, 1, 77, 4, 77, 6, 96, 1, 97, 0, 96, 0, 100,
+    ];
+    let result = recover(&code, 2, 1, &[], &[(3, 7, 0, 12, 0)]).unwrap();
+    execute(
+        &result,
+        "assert.equal($FN(()=>{}),true);assert.equal($FN(()=>{throw 8}),false);",
+    );
+}
+
+#[test]
+fn handler_metadata_size_is_not_control_flow_extent() {
+    let code = [1, 254, 0, 97, 0, 98, 17, 0, 0, 0, 100];
+    for size in [0, 2, 8] {
+        let result = recover(&code, 1, 0, &[], &[(0, 3, 0, 3, size)]).unwrap();
+        execute(&result, "assert.equal($FN(),17);");
+    }
+}
+
+#[test]
+fn rejects_handler_ordinary_entry_and_single_block_backedge() {
+    rejects(
+        &[1, 77, 2, 100],
+        0,
+        0,
+        &[(0, 1, 0, 3, 0)],
+        "handler has ordinary entry",
+    );
+    rejects(
+        &[96, 3, 41, 0, 77, 252, 100],
+        0,
+        1,
+        &[(0, 6, 0, 6, 0)],
+        "cyclic/backward",
+    );
+}
+
+#[test]
+fn handler_environment_joins_use_each_throw_point_and_cleanup() {
+    // Calls before and after allocation reach one catch with different stacks.
+    rejects(
+        &[96, 3, 41, 0, 9, 1, 96, 3, 41, 0, 100, 100],
+        0,
+        1,
+        &[(0, 11, 0, 11, 0)],
+        "incompatible_lexical_stack",
+    );
+    // Both throw sites have the same frame; handler pops it and returns exception.
+    let code = [9, 1, 96, 3, 41, 0, 100, 105, 100];
+    let result = recover(&code, 0, 1, &[], &[(2, 5, 0, 7, 0)]).unwrap();
+    execute(
+        &result,
+        "const e={};assert.equal($FN(()=>{throw e}),e);assert.equal($FN(()=>7),7);",
+    );
+    // A failing call must not promote an uninitialized local slot to a value.
+    let code = [9, 1, 96, 3, 41, 0, 61, 0, 100, 60, 0, 254, 9, 0, 0, 100];
+    rejects(&code, 0, 1, &[(2, 7, 0, 9, 0)], "unresolved_tdz_check");
+}
+
+#[test]
+fn serialized_layout_order_half_open_bounds_and_validation() {
+    let bytes = fixture_with_tries(
+        &[1, 254, 0, 97, 0, 96, 0, 100],
+        1,
+        3,
+        &[],
+        &[(0, 3, 0, 3, 0), (0, 1, 0, 7, 0)],
+    );
+    let mut abc = Abc::parse(bytes).unwrap();
+    let instructions = Isa::load()
+        .unwrap()
+        .decode(&abc.methods[0].code.as_ref().unwrap().bytes)
+        .unwrap();
+    let code = abc.methods[0].code.as_mut().unwrap();
+    let layout = ExceptionLayout::new(code, &instructions).unwrap();
+    assert_eq!(
+        layout.regions.iter().map(|r| r.handler).collect::<Vec<_>>(),
+        vec![3, 7]
+    );
+    assert_eq!(layout.dispatch(0), Dispatch::Handler(3));
+    assert_eq!(layout.dispatch(2), Dispatch::Handler(3));
+    assert_eq!(layout.dispatch(3), Dispatch::Propagate);
+    code.tries.swap(0, 1);
+    assert_eq!(
+        ExceptionLayout::new(code, &instructions)
+            .unwrap()
+            .dispatch(0),
+        Dispatch::Handler(7)
+    );
+    code.tries.truncate(1);
+    code.tries[0].catches.push(Catch {
+        type_index: 0,
+        handler_pc: 3,
+        code_size: 0,
+    });
+    assert!(ExceptionLayout::new(code, &instructions).is_err());
+    for entry in [
+        (0, 0, 0, 3, 0),
+        (2, 1, 0, 3, 0),
+        (0, 2, 0, 3, 0),
+        (0, 3, 1, 3, 0),
+        (0, 3, 0, 2, 0),
+        (0, 3, 0, 3, 1),
+        (0, 3, 0, 8, 0),
+    ] {
+        assert!(
+            recover(&code.bytes, 1, 0, &[], &[entry]).is_err(),
+            "accepted malformed {entry:?}"
+        );
+    }
+    rejects(
+        &[1, 1, 1, 1, 1, 100, 100],
+        0,
+        0,
+        &[(0, 3, 0, 5, 0), (2, 3, 0, 6, 0)],
+        "crossing",
+    );
+}
+
+#[test]
+fn only_throwing_instructions_inside_exact_protected_bounds_are_caught() {
+    let code = [
+        96, 4, 66, 0, 0, 0, 97, 0, 96, 4, 66, 0, 1, 0, 97, 0, 77, 3, 100, 96, 4, 66, 0, 2, 0, 100,
+    ];
+    let result = recover(
+        &code,
+        1,
+        1,
+        &["before", "inside", "after"],
+        &[(8, 8, 0, 18, 1)],
+    )
+    .unwrap();
+    assert_eq!(result.lowered.exception_origins[0].throw_offsets, vec![10]);
+    execute(
+        &result,
+        r#"
+const before={},inside={},after={};
+assert.throws(()=>$FN({get before(){throw before}}),e=>e===before);
+assert.equal($FN({before:1,get inside(){throw inside},get after(){throw Error('after ran')}}),inside);
+assert.throws(()=>$FN({before:1,inside:2,get after(){throw after}}),e=>e===after);
+assert.equal($FN({before:1,inside:2,after:3}),3);
+"#,
+    );
+}
+
+#[test]
+fn implicit_conversion_setter_and_constructor_exceptions_keep_identity() {
+    let addition = recover(
+        &[98, 7, 0, 0, 0, 97, 0, 96, 4, 10, 0, 0, 100, 100],
+        1,
+        1,
+        &[],
+        &[(7, 6, 0, 13, 0)],
+    )
+    .unwrap();
+    execute(
+        &addition,
+        "const token={};let calls=0;assert.equal($FN({valueOf(){calls++;throw token}}),token);assert.equal(calls,1);",
+    );
+    let setter = recover(
+        &[98, 7, 0, 0, 0, 67, 0, 0, 0, 3, 100, 100],
+        0,
+        1,
+        &["value"],
+        &[(0, 11, 0, 11, 0)],
+    )
+    .unwrap();
+    execute(
+        &setter,
+        "const token={};let seen;assert.equal($FN({set value(v){seen=v;throw token}}),token);assert.equal(seen,7);",
+    );
+    let constructor = recover(&[8, 0, 1, 3, 100, 100], 0, 1, &[], &[(0, 5, 0, 5, 0)]).unwrap();
+    execute(
+        &constructor,
+        "const token={};assert.equal($FN(function(){throw token}),token);assert.equal($FN(function(){this.value=7}).value,7);",
+    );
+}
+
+#[test]
+fn rejects_unproven_protected_protocols_dead_regions_and_budget_exhaustion() {
+    rejects(
+        &[174, 100, 100],
+        0,
+        0,
+        &[(0, 2, 0, 2, 0)],
+        "unproven protected opcode",
+    );
+    rejects(
+        &[101, 1, 254, 0, 100],
+        0,
+        0,
+        &[(1, 3, 0, 4, 0)],
+        "unreachable protected region",
+    );
+    let mut code = vec![0; 2002];
+    code.extend([100, 100]);
+    rejects(
+        &code,
+        0,
+        0,
+        &vec![(0, 2003, 0, 2003, 0); 500],
+        "analysis budget",
+    );
+}

@@ -1,7 +1,12 @@
 pub mod abc;
 pub mod bindings;
 pub mod cfg;
+pub mod classes;
+pub mod context;
+pub mod effects;
 pub mod emit;
+pub mod exception;
+pub mod flow;
 pub mod input;
 pub mod ir;
 pub mod isa;

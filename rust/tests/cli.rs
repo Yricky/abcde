@@ -165,6 +165,7 @@ fn disasm_and_decompile_write_real_source_and_ir() {
     assert_eq!(sidecar["output_kind"], "strict_callable_method_body");
     assert_eq!(sidecar["original_source_recovered"], false);
     assert_eq!(sidecar["state_machine"], false);
+    assert_eq!(sidecar["exception_origins"], serde_json::json!([]));
     assert!(!sidecar["cfg"]["blocks"].as_array().unwrap().is_empty());
     assert!(!sidecar["function"]["body"].as_array().unwrap().is_empty());
     let stdout = success(&["decompile", path(&abc), "--method", &offset]);
@@ -197,6 +198,14 @@ fn scan_reports_supported_and_unsupported_entries_with_jsonl_records() {
         assert_eq!(entry["counts"]["methods_scanned"], 1);
         assert_eq!(entry["counts"]["decoded"], 1);
         assert_eq!(entry["counts"]["decode_failed"], 0);
+        assert_eq!(entry["counts"]["emitted_with_exception_regions"], 0);
+        assert_eq!(entry["counts"]["recovered_catch_regions"], 0);
+        assert_eq!(entry["counts"]["emitted_with_derived_classes"], 0);
+        assert_eq!(entry["counts"]["recovered_derived_class_instances"], 0);
+        assert_eq!(entry["counts"]["emitted_with_class_self_captures"], 0);
+        assert_eq!(entry["counts"]["recovered_class_self_bindings"], 0);
+        assert_eq!(entry["counts"]["emitted_with_method_creations"], 0);
+        assert_eq!(entry["counts"]["recovered_method_creations"], 0);
         let records =
             fs::read_to_string(out.join(entry["method_records"].as_str().unwrap())).unwrap();
         let lines: Vec<Value> = records
@@ -339,4 +348,129 @@ fn malformed_abc_entry_does_not_hide_later_valid_entries() {
     assert_eq!(summary["entries"][0]["status"], "parse_failed");
     assert_eq!(summary["entries"][0]["complete"], false);
     assert_eq!(summary["entries"][1]["counts"]["emitted"], 1);
+}
+
+#[test]
+fn scan_reports_recovered_catch_regions_and_owner_offsets() {
+    let temp = Workspace::new();
+    // try { throw arg3 } catch (e) { return e }; handler code_size is metadata.
+    let bytes = common::fixture_with_tries(
+        &[0x60, 4, 0xfe, 0, 0x61, 0, 0x60, 0, 0x64],
+        1,
+        4,
+        &[],
+        &[(0, 4, 0, 4, 5)],
+    );
+    let abc = Abc::parse(bytes.clone()).unwrap();
+    let owner = abc.methods[0].offset;
+    let input = temp.path("catch.abc");
+    fs::write(&input, bytes).unwrap();
+    let out = temp.path("catch-report");
+    success(&["scan", path(&input), "--out", path(&out), "--emit-all"]);
+    let summary = read_json(&out.join("summary.json"));
+    let entry = &summary["entries"][0];
+    assert_eq!(entry["counts"]["emitted"], 1);
+    assert_eq!(entry["counts"]["emitted_with_exception_regions"], 1);
+    assert_eq!(entry["counts"]["recovered_catch_regions"], 1);
+    assert_eq!(entry["counts"]["ast_validation_failed"], 0);
+    let lines = fs::read_to_string(out.join("abc-0/methods.jsonl")).unwrap();
+    let record: Value = serde_json::from_str(lines.trim()).unwrap();
+    let origin = &record["exception_origins"][0];
+    assert_eq!(origin["owner_method"], owner);
+    assert_eq!(origin["start"], 0);
+    assert_eq!(origin["end"], 4);
+    assert_eq!(origin["handler"], 4);
+    assert_eq!(origin["throw_offsets"], serde_json::json!([2]));
+    assert_eq!(record["state_machine"], false);
+    let sidecar = read_json(&out.join(format!("abc-0/method-{owner:x}.ir.json")));
+    assert_eq!(sidecar["exception_origins"], record["exception_origins"]);
+    let source = fs::read_to_string(
+        out.join("abc-0")
+            .join(record["source_file"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert!(source.contains("try {") && source.contains("catch ("));
+}
+
+#[test]
+fn context_index_scans_all_entries_without_claiming_source_coverage() {
+    let temp = Workspace::new();
+    let bytes = fixture(&[101], 0, 3, &[], false);
+    let hap = temp.archive("contexts.hap", &[("a.abc", &bytes), ("b.abc", &bytes)]);
+    let out = temp.path("contexts");
+    let stdout = json(&["index-contexts", path(&hap), "--out", path(&out)]);
+    let summary = read_json(&out.join("summary.json"));
+    assert_eq!(stdout["entries"], summary["entries"]);
+    assert_eq!(summary["output_kind"], "whole_abc_context_index");
+    assert_eq!(summary["original_source_recovered"], false);
+    assert_eq!(
+        summary["input_sha256"],
+        abcde::input::file_digest(&hap).unwrap()
+    );
+    assert_eq!(summary["entries"].as_array().unwrap().len(), 2);
+    for entry in summary["entries"].as_array().unwrap() {
+        assert_eq!(entry["sha256"], abcde::input::digest(&bytes));
+        assert_eq!(entry["counts"]["methods"], 1);
+        assert_eq!(entry["counts"]["records"], 1);
+        assert!(entry["counts"].get("emitted").is_none());
+        for (records, count) in [
+            ("method_records", "methods"),
+            ("record_records", "records"),
+            ("creation_records", "creation_relationships"),
+            ("context_records", "context_instances"),
+            ("diagnostic_records", "diagnostics"),
+        ] {
+            let lines = fs::read_to_string(out.join(entry[records].as_str().unwrap())).unwrap();
+            let rows: Vec<Value> = lines
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len() as u64, entry["counts"][count].as_u64().unwrap());
+        }
+    }
+    let before = fs::read(out.join("summary.json")).unwrap();
+    failure(
+        &["index-contexts", path(&hap), "--out", path(&out)],
+        "already exists",
+    );
+    assert_eq!(fs::read(out.join("summary.json")).unwrap(), before);
+    failure(&["index-contexts", path(&hap), "--limit", "1"], "not valid");
+    failure(&["index-contexts", path(&hap), "--emit-all"], "only valid");
+    failure(
+        &[
+            "context-ir",
+            path(&hap),
+            "--context",
+            "missing",
+            "--out",
+            path(&temp.path("missing.json")),
+        ],
+        "choose --entry",
+    );
+    failure(
+        &[
+            "context-ir",
+            path(&hap),
+            "--entry",
+            "a.abc",
+            "--out",
+            path(&temp.path("missing.json")),
+        ],
+        "missing --context",
+    );
+    assert!(!temp.path("missing.json").exists());
+}
+
+#[test]
+fn context_index_keeps_other_entries_when_one_abc_is_invalid() {
+    let temp = Workspace::new();
+    let bytes = fixture(&[101], 0, 3, &[], false);
+    let hap = temp.archive("partial.hap", &[("a.abc", b"invalid!"), ("b.abc", &bytes)]);
+    let out = temp.path("partial");
+    success(&["index-contexts", path(&hap), "--out", path(&out)]);
+    let summary = read_json(&out.join("summary.json"));
+    assert_eq!(summary["complete"], false);
+    assert_eq!(summary["entries"][0]["status"], "parse_failed");
+    assert_eq!(summary["entries"][1]["status"], "indexed");
+    assert_eq!(summary["entries"][1]["counts"]["methods"], 1);
 }

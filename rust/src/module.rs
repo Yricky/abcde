@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
 pub(crate) struct State {
@@ -35,87 +35,277 @@ pub fn slot_name(slot: u32) -> String {
     format!("__abc_module_{slot}")
 }
 
+/// Normal stores commit initialization only on the successful edge. The two
+/// sets distinguish an ordinary reassignment from a path-dependent first store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Initialization {
+    definite: BTreeSet<u32>,
+    possible: BTreeSet<u32>,
+}
+impl Initialization {
+    fn join(&mut self, other: &Self) -> bool {
+        let old = self.clone();
+        self.definite.retain(|slot| other.definite.contains(slot));
+        self.possible.extend(&other.possible);
+        *self != old
+    }
+    fn store(&mut self, slot: u32) {
+        self.definite.insert(slot);
+        self.possible.insert(slot);
+    }
+}
+
 pub(crate) fn recover(
     method: &Method,
     instructions: &[Instruction],
     graph: &Graph,
     incoming: &State,
+    layout: &crate::exception::ExceptionLayout,
 ) -> Result<Recovery> {
     let root = method.offset == incoming.entry;
-    if root {
-        ensure!(
-            graph.blocks.len() == 1,
-            "unsupported_module_control_flow: initializer must be straight-line"
-        );
-    }
-    let mut state = incoming.clone();
-    let mut result = Recovery::default();
-    for (index, i) in instructions.iter().enumerate() {
-        let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-        if name == "definefunc" {
-            result.children.insert(i.offset, state.clone());
-        }
-        if !matches!(name, "stmodulevar" | "ldlocalmodulevar") {
-            continue;
-        }
-        let slot = u32::try_from(i.operand(0)?)?;
-        ensure!(
-            state.slots.contains(&slot),
-            "invalid_local_module_slot: slot {slot} has no local export binding"
-        );
-        let binding = slot_name(slot);
-        let (statement, operation) = if name == "ldlocalmodulevar" {
-            ensure!(
-                state.initialized.contains(&slot)
-                    || crate::bindings::checked_before_effect(instructions, index)?,
-                "unproven_local_module_tdz: slot {slot} may be Hole without an immediate effect-free guard"
-            );
-            (
-                Stmt::Assign {
-                    target: Expr::name("__abc_acc"),
-                    value: Expr::name(&binding),
-                },
-                "read",
-            )
-        } else if root && state.initialized.insert(slot) {
-            (
-                Stmt::Let {
-                    name: binding.clone(),
-                    value: Some(Expr::name("__abc_acc")),
-                },
-                "initialize",
-            )
-        } else {
-            ensure!(
-                state.initialized.contains(&slot),
-                "unsupported_module_early_write: child may store before root initializes slot {slot}"
-            );
-            (
-                Stmt::Assign {
-                    target: Expr::name(&binding),
-                    value: Expr::name("__abc_acc"),
-                },
-                "write",
-            )
+    ensure!(
+        graph
+            .blocks
+            .len()
+            .saturating_mul(incoming.slots.len().max(1))
+            <= 1_000_000,
+        "module_dataflow_limit: block/slot budget"
+    );
+    let block_at: BTreeMap<_, _> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.offset, index))
+        .collect();
+    let targets: BTreeMap<_, _> = graph
+        .throw_sites
+        .iter()
+        .map(|site| (site.origin_pc, site.target))
+        .collect();
+    let initial = if root {
+        BTreeSet::new()
+    } else {
+        incoming.initialized.clone()
+    };
+    let mut entries = vec![None; graph.blocks.len()];
+    entries[0] = Some(Initialization {
+        definite: initial.clone(),
+        possible: initial,
+    });
+    let mut queue = VecDeque::from([0]);
+    let mut queued = BTreeSet::from([0]);
+    let mut cost = 0usize;
+    while let Some(index) = queue.pop_front() {
+        queued.remove(&index);
+        let mut state = entries[index].clone().unwrap();
+        let mut propagate = |next: usize, state: &Initialization| {
+            let changed = if let Some(entry) = &mut entries[next] {
+                entry.join(state)
+            } else {
+                entries[next] = Some(state.clone());
+                true
+            };
+            if changed && queued.insert(next) {
+                queue.push_back(next);
+            }
         };
-        result
-            .overrides
-            .insert(i.offset, vec![Statement::at(i.offset, statement)]);
-        result.origins.push(SlotOrigin {
-            owner_method: method.offset,
-            instruction_offset: i.offset,
-            slot,
-            binding,
-            operation,
-        });
+        for i in &instructions[graph.blocks[index].instructions.clone()] {
+            cost = cost.saturating_add(state.possible.len().max(1));
+            ensure!(cost <= 4_000_000, "module_dataflow_limit: analysis budget");
+            if let Some(crate::exception::Dispatch::Handler(pc)) = targets.get(&i.offset) {
+                // A throwing RHS does not initialize the later module store.
+                propagate(
+                    *block_at.get(pc).context("module exception handler block")?,
+                    &state,
+                );
+            }
+            if root && i.name.strip_prefix("wide.").unwrap_or(&i.name) == "stmodulevar" {
+                let slot = u32::try_from(i.operand(0)?)?;
+                ensure!(
+                    incoming.slots.contains(&slot),
+                    "invalid_local_module_slot: slot {slot} has no local export binding"
+                );
+                state.store(slot);
+            }
+        }
+        for &next in &graph.blocks[index].successors {
+            propagate(next, &state);
+        }
     }
-    if root {
-        ensure!(
-            state.initialized == state.slots,
-            "uninitialized_module_export: every local export slot needs an unconditional initializer store"
-        );
+    let mut result = Recovery::default();
+    let mut first_sites = BTreeMap::new();
+    let mut snapshot_cost = 0usize;
+    for (block_index, block) in graph.blocks.iter().enumerate() {
+        let Some(mut state) = entries[block_index].clone() else {
+            ensure!(
+                !instructions[block.instructions.clone()]
+                    .iter()
+                    .any(|i| matches!(
+                        i.name.strip_prefix("wide.").unwrap_or(&i.name),
+                        "stmodulevar"
+                            | "ldlocalmodulevar"
+                            | "definefunc"
+                            | "definemethod"
+                            | "defineclasswithbuffer"
+                    )),
+                "unreachable_module_operation: no entry state"
+            );
+            continue;
+        };
+        for index in block.instructions.clone() {
+            let i = &instructions[index];
+            let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            if matches!(
+                name,
+                "definefunc" | "definemethod" | "defineclasswithbuffer"
+            ) {
+                snapshot_cost = snapshot_cost.saturating_add(incoming.slots.len().max(1));
+                ensure!(
+                    snapshot_cost <= 1_000_000,
+                    "module_dataflow_limit: child snapshot budget"
+                );
+                result.children.insert(
+                    i.offset,
+                    State {
+                        entry: incoming.entry,
+                        slots: incoming.slots.clone(),
+                        initialized: state.definite.clone(),
+                    },
+                );
+            }
+            if root && matches!(name, "return" | "returnundefined") {
+                ensure!(
+                    state.definite == incoming.slots,
+                    "uninitialized_module_export: every normal completion needs all local export slots initialized"
+                );
+            }
+            if !matches!(name, "stmodulevar" | "ldlocalmodulevar") {
+                continue;
+            }
+            let slot = u32::try_from(i.operand(0)?)?;
+            ensure!(
+                incoming.slots.contains(&slot),
+                "invalid_local_module_slot: slot {slot} has no local export binding"
+            );
+            let binding = slot_name(slot);
+            let (statement, operation) = if name == "ldlocalmodulevar" {
+                ensure!(
+                    state.definite.contains(&slot)
+                        || (crate::bindings::checked_before_effect(instructions, index)?
+                            && crate::bindings::exception_tdz_timing(layout, instructions, index)),
+                    "unproven_local_module_tdz: slot {slot} may be Hole without an immediate effect-free guard"
+                );
+                (
+                    Stmt::Assign {
+                        target: Expr::name("__abc_acc"),
+                        value: Expr::name(&binding),
+                    },
+                    "read",
+                )
+            } else if state.definite.contains(&slot) {
+                (
+                    Stmt::Assign {
+                        target: Expr::name(&binding),
+                        value: Expr::name("__abc_acc"),
+                    },
+                    "write",
+                )
+            } else {
+                ensure!(
+                    root,
+                    "unsupported_module_early_write: child may store before root initializes slot {slot}"
+                );
+                ensure!(
+                    !state.possible.contains(&slot),
+                    "ambiguous_module_initialization: slot {slot} is initialized on only some incoming paths"
+                );
+                ensure!(
+                    first_sites.insert(slot, i.offset).is_none(),
+                    "multiple_module_initializers: slot {slot} has multiple first-store sites"
+                );
+                state.store(slot);
+                (
+                    Stmt::Let {
+                        name: binding.clone(),
+                        value: Some(Expr::name("__abc_acc")),
+                    },
+                    "initialize",
+                )
+            };
+            result
+                .overrides
+                .insert(i.offset, vec![Statement::at(i.offset, statement)]);
+            result.origins.push(SlotOrigin {
+                owner_method: method.offset,
+                instruction_offset: i.offset,
+                slot,
+                binding,
+                operation,
+            });
+        }
     }
     Ok(result)
+}
+
+/// Module exports require one native lexical declaration in module scope.
+/// Recurse through statement scopes only: returns inside restored functions and
+/// class methods belong to those functions, not to the initializer.
+fn validate_body(body: &[Statement], slots: &BTreeSet<u32>) -> Result<()> {
+    fn visit(
+        body: &[Statement],
+        depth: usize,
+        names: &BTreeSet<String>,
+        found: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        for statement in body {
+            match &statement.kind {
+                Stmt::Return(_) => anyhow::bail!(
+                    "unsupported_module_completion: initializer contains a remaining return"
+                ),
+                Stmt::Let { name, value } if names.contains(name) => {
+                    ensure!(
+                        depth == 0 && value.is_some() && found.insert(name.clone()),
+                        "unsupported_module_export_scope: export initialization must be a unique top-level declaration"
+                    );
+                }
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    visit(then_body, depth + 1, names, found)?;
+                    visit(else_body, depth + 1, names, found)?;
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                } => {
+                    visit(body, depth + 1, names, found)?;
+                    if let Some(catch) = catch {
+                        visit(&catch.body, depth + 1, names, found)?;
+                    }
+                    visit(finally, depth + 1, names, found)?;
+                }
+                Stmt::While { body, .. } => visit(body, depth + 1, names, found)?,
+                Stmt::Switch { cases, .. } => {
+                    for (_, body) in cases {
+                        visit(body, depth + 1, names, found)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let names = slots.iter().map(|&slot| slot_name(slot)).collect();
+    let mut found = BTreeSet::new();
+    visit(body, 0, &names, &mut found)?;
+    ensure!(
+        found == names,
+        "uninitialized_module_export: every local export needs one top-level initializer"
+    );
+    Ok(())
 }
 
 pub struct DecompiledModule {
@@ -127,7 +317,7 @@ pub struct DecompiledModule {
     pub lowered: Lowered,
 }
 
-fn check_record(abc: &Abc, record: &str) -> Result<()> {
+pub(crate) fn check_record(abc: &Abc, record: &str) -> Result<()> {
     ensure!(
         abc.record_field(record, "isCommonjs")? == Some(0)
             && abc.record_field(record, "jsonFileContent")?.is_none(),
@@ -183,12 +373,6 @@ pub fn decompile(abc: &Abc, record_name: &str, isa: &Isa) -> Result<DecompiledMo
         "unsupported_module_parameters: initializer has explicit arguments"
     );
     let instructions = isa.decode(&code.bytes).context("decode_failed")?;
-    ensure!(
-        instructions
-            .last()
-            .is_some_and(|i| i.name == "returnundefined"),
-        "unsupported_module_completion: initializer must end in returnundefined"
-    );
     let state = State {
         entry: entry.offset,
         slots: metadata.local_exports.iter().map(|e| e.slot).collect(),
@@ -215,10 +399,13 @@ pub fn decompile(abc: &Abc, record_name: &str, isa: &Isa) -> Result<DecompiledMo
     }
     let mut body = lowered.function.body.clone();
     ensure!(
-        matches!(body.last().map(|s| &s.kind), Some(Stmt::Return(None))),
-        "unsupported_module_completion: unexpected lowered completion"
+        !lowered.state_machine,
+        "unsupported_module_completion: initializer state machine"
     );
-    body.pop();
+    if matches!(body.last().map(|s| &s.kind), Some(Stmt::Return(None))) {
+        body.pop();
+    }
+    validate_body(&body, &state.slots)?;
     let source = crate::emit::emit_module(&body, &lowered.imports, &metadata)
         .context("ast_validation_failed")?;
     Ok(DecompiledModule {
@@ -229,4 +416,88 @@ pub fn decompile(abc: &Abc, record_name: &str, isa: &Isa) -> Result<DecompiledMo
         body,
         lowered,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn method() -> Method {
+        Method {
+            offset: 1,
+            name: "entry".into(),
+            class_name: "module".into(),
+            index_data: 0,
+            debug_info_offset: None,
+            annotations: vec![],
+            code: None,
+        }
+    }
+    fn state() -> State {
+        State {
+            entry: 1,
+            slots: BTreeSet::from([0]),
+            initialized: BTreeSet::new(),
+        }
+    }
+    #[test]
+    fn child_snapshots_use_creation_path_not_linear_file_order() {
+        // First path initializes x before its child. The other path creates a
+        // child with x still Hole and throws. Source scope validation separately
+        // rejects exporting the branch-local declaration.
+        let instructions = Isa::load()
+            .unwrap()
+            .decode(&[
+                2, 79, 16, 98, 1, 0, 0, 0, 124, 0, 51, 0, 1, 0, 0, 77, 10, 51, 0, 1, 0, 0, 1, 254,
+                0, 101,
+            ])
+            .unwrap();
+        let graph = Graph::build(&instructions).unwrap();
+        let recovery = recover(
+            &method(),
+            &instructions,
+            &graph,
+            &state(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(recovery.children[&10].initialized, BTreeSet::from([0]));
+        assert!(recovery.children[&17].initialized.is_empty());
+    }
+    #[test]
+    fn exception_child_snapshot_precedes_successful_initializer_store() {
+        // A call may throw before the store; its handler-created child must see
+        // the uninitialized state even though the store precedes it in the file.
+        let instructions = Isa::load()
+            .unwrap()
+            .decode(&[0, 41, 0, 124, 0, 77, 10, 51, 0, 1, 0, 0, 1, 254, 0, 101])
+            .unwrap();
+        let layout = crate::exception::ExceptionLayout {
+            regions: vec![crate::exception::Region {
+                start: 1,
+                end: 3,
+                handler: 7,
+                handler_end: 15,
+            }],
+        };
+        let graph = Graph::build_with_layout(&instructions, &layout).unwrap();
+        let recovery = recover(&method(), &instructions, &graph, &state(), &layout).unwrap();
+        assert!(recovery.children[&7].initialized.is_empty());
+        assert_eq!(recovery.origins[0].operation, "initialize");
+    }
+    #[test]
+    fn module_entry_does_not_inherit_child_initialization_assumptions() {
+        let instructions = Isa::load().unwrap().decode(&[0, 124, 0, 101]).unwrap();
+        let graph = Graph::build(&instructions).unwrap();
+        let mut incoming = state();
+        incoming.initialized.insert(0);
+        let recovery = recover(
+            &method(),
+            &instructions,
+            &graph,
+            &incoming,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(recovery.origins[0].operation, "initialize");
+    }
 }

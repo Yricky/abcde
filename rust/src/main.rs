@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
@@ -23,10 +23,14 @@ const USAGE: &str = "abcde — Ark ABC → CFG → source IR → Oxc AST → Jav
   abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json]
   abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all]
   abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all]
+  abcde index-contexts <input> --out <new-report-directory>
+  abcde context-ir <input> --context <explicit-context-id> [--entry name] --out <new-ir-file>
 
+context-ir produces IR with explicit external binding requirements, not standalone JavaScript.
+index-contexts discovers relationships independently of whole-function generation.
 scan processes every ABC entry and every method by default. It records failures explicitly.
 Method output is reconstructed fragments. module/scan-modules recover the supported ESM subset; original TypeScript is not recovered.
---emit-all writes each supported method; otherwise scan retains 20 source/IR samples per ABC.
+--emit-all writes each supported method/module; otherwise scans retain 20 source/IR samples per ABC.
 ";
 
 struct Args {
@@ -53,7 +57,9 @@ impl Args {
                 "decompile",
                 "module",
                 "scan",
-                "scan-modules"
+                "scan-modules",
+                "index-contexts",
+                "context-ir"
             ]
             .contains(&command.as_str()),
             "unknown command {command:?}\n{USAGE}"
@@ -69,7 +75,14 @@ impl Args {
             }
             ensure!(
                 [
-                    "--entry", "--filter", "--limit", "--method", "--record", "--out", "--ir"
+                    "--entry",
+                    "--filter",
+                    "--limit",
+                    "--method",
+                    "--record",
+                    "--out",
+                    "--ir",
+                    "--context"
                 ]
                 .contains(&key.as_str()),
                 "unknown option {key:?}"
@@ -89,6 +102,8 @@ impl Args {
             "decompile" => &["--entry", "--method", "--out", "--ir"],
             "module" => &["--entry", "--record", "--out", "--ir"],
             "scan" | "scan-modules" => &["--out", "--limit"],
+            "index-contexts" => &["--out"],
+            "context-ir" => &["--entry", "--context", "--out"],
             _ => unreachable!(),
         };
         for key in options.keys() {
@@ -162,6 +177,9 @@ fn run() -> Result<()> {
     if matches!(args.command.as_str(), "scan" | "scan-modules") {
         return scan(&args, &isa, &entries);
     }
+    if args.command == "index-contexts" {
+        return index_contexts(&args, &isa, &entries);
+    }
     let entry = if let Some(entry) = args.get("--entry") {
         ensure!(
             entries.iter().any(|e| e == entry),
@@ -175,6 +193,29 @@ fn run() -> Result<()> {
     let bytes = input::read(&args.input, entry)?;
     let hash = input::digest(&bytes);
     let abc = Abc::parse(bytes)?;
+    if args.command == "context-ir" {
+        let id = args.required("--context")?;
+        let out = args.required("--out")?;
+        let index = abcde::context::ContextIndex::build(&abc, &isa)?;
+        let template = index.lower_template(&abc, &isa, id)?;
+        return write_json(
+            Path::new(out),
+            &json!({
+                "schema":1, "engine_version":env!("CARGO_PKG_VERSION"),
+                "output_kind":"contextual_function_ir_template", "standalone_callable":false,
+                "original_source_recovered":false, "entry":entry, "abc_sha256":hash,
+                "context":template.context, "function":template.lowered.function,
+                "function_kind":template.function_kind, "arrow":template.arrow,
+                "runtime_name":template.runtime_name, "runtime_length":template.runtime_length,
+                "required_lexical":template.required_lexical, "required_module":template.required_module,
+                "required_imports":template.lowered.imports, "cfg":template.lowered.graph,
+                "diagnostics":template.lowered.diagnostics,
+                "closures":template.lowered.closures, "classes":template.lowered.classes,
+                "exception_origins":template.lowered.exception_origins,
+                "notes":["IR requires the selected creation context and shared external bindings; this is not standalone JavaScript or complete module source."]
+            }),
+        );
+    }
     if args.command == "inspect" {
         let filtered: Vec<_> = abc
             .methods
@@ -249,7 +290,7 @@ fn sidecar(result: &abcde::Decompiled, method: &Method) -> serde_json::Value {
         "state_machine":result.lowered.state_machine,"diagnostics":result.lowered.diagnostics,
         "elided_dead_hidden_copy_offsets":result.lowered.elided_offsets,
         "imports":result.lowered.imports,"import_origins":result.lowered.import_origins,
-        "property_definitions":result.lowered.property_definitions,"module_origins":result.lowered.module_origins,"closures":result.lowered.closures,"lexical_slots":result.lowered.lexical_slots,"lexical_environments":result.lowered.lexical_environments,"literal_buffers":result.lowered.literal_buffers,
+        "exception_origins":result.lowered.exception_origins,"property_definitions":result.lowered.property_definitions,"module_origins":result.lowered.module_origins,"classes":result.lowered.classes,"closures":result.lowered.closures,"lexical_slots":result.lowered.lexical_slots,"lexical_environments":result.lowered.lexical_environments,"literal_buffers":result.lowered.literal_buffers,
         "elided_lexical_offsets":result.lowered.elided_lexical_offsets,
         "origin_unit":"byte offset relative to method code; synthetic nodes have empty offsets",
         "output_kind":if result.lowered.imports.is_empty(){"strict_callable_method_body"}else{"es_module_method_fragment"},"original_source_recovered":false})
@@ -278,6 +319,128 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn write_jsonl<T: Serialize>(path: &Path, values: &[T]) -> Result<()> {
+    let mut writer = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+    for value in values {
+        serde_json::to_writer(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn index_contexts(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
+    let out = Path::new(args.required("--out")?);
+    ensure!(
+        fs::symlink_metadata(out).is_err(),
+        "report directory already exists: {}",
+        out.display()
+    );
+    fs::create_dir_all(out)?;
+    let started = Instant::now();
+    let input_sha = input::file_digest(&args.input)?;
+    let mut reports = Vec::new();
+    for (entry_number, entry) in entries.iter().enumerate() {
+        eprintln!(
+            "indexing ABC {}/{}: {entry}",
+            entry_number + 1,
+            entries.len()
+        );
+        let bytes = match input::read(&args.input, entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                reports.push(json!({"entry":entry,"complete":false,"status":"read_failed","error":format!("{error:#}")}));
+                continue;
+            }
+        };
+        let sha = input::digest(&bytes);
+        let size = bytes.len();
+        let abc = match Abc::parse(bytes) {
+            Ok(abc) => abc,
+            Err(error) => {
+                reports.push(json!({"entry":entry,"sha256":sha,"size":size,"complete":false,"status":"parse_failed","error":format!("{error:#}")}));
+                continue;
+            }
+        };
+        let index = match abcde::context::ContextIndex::build(&abc, isa) {
+            Ok(index) => index,
+            Err(error) => {
+                reports.push(json!({"entry":entry,"sha256":sha,"size":size,"complete":false,"status":"index_failed","error":format!("{error:#}")}));
+                continue;
+            }
+        };
+        let directory = format!("abc-{entry_number}");
+        let dir = out.join(&directory);
+        fs::create_dir(&dir)?;
+        write_jsonl(&dir.join("methods.jsonl"), &index.methods)?;
+        write_jsonl(&dir.join("records.jsonl"), &index.records)?;
+        write_jsonl(&dir.join("creations.jsonl"), &index.creations)?;
+        write_jsonl(&dir.join("contexts.jsonl"), &index.contexts)?;
+        write_jsonl(&dir.join("diagnostics.jsonl"), &index.diagnostics)?;
+        let unique_methods: BTreeSet<_> = index
+            .contexts
+            .iter()
+            .map(|context| context.method)
+            .collect();
+        let mut roles = BTreeMap::<&str, usize>::new();
+        for context in &index.contexts {
+            *roles.entry(&context.role).or_default() += 1;
+        }
+        let mut creation_opcodes = BTreeMap::<&str, usize>::new();
+        let mut creation_roles = BTreeMap::<&str, usize>::new();
+        let mut targets = BTreeSet::new();
+        for edge in &index.creations {
+            *creation_opcodes.entry(&edge.opcode).or_default() += 1;
+            *creation_roles.entry(&edge.role).or_default() += 1;
+            if edge.valid_local_target {
+                targets.extend(edge.target_method);
+            }
+        }
+        reports.push(json!({
+            "entry":entry,"sha256":sha,"size":size,"version":abc.version,
+            "abc_fingerprint":index.abc_fingerprint,"status":"indexed", "complete":!index.truncated,
+            "truncated":index.truncated, "structural_truncated":index.structural_truncated,
+            "diagnostics_truncated":index.diagnostics_truncated,
+            "counts":{"methods":index.methods.len(),"records":index.records.len(),
+                "creation_relationships":index.creations.len(),"context_instances":index.contexts.len(),
+                "unique_context_methods":unique_methods.len(),"diagnostics":index.diagnostics.len(),"context_roles":roles,
+                "unique_referenced_methods":targets.len(),"creation_opcodes":creation_opcodes,"creation_roles":creation_roles,
+                "decoded_methods":index.methods.iter().filter(|m|m.decoded).count(),
+                "ownership_proven_relationships":index.creations.iter().filter(|edge|edge.ownership_proven).count(),
+                "parsed_module_records":index.records.iter().filter(|record|record.metadata.is_some()).count(),
+                "verified_module_roots":index.records.iter().filter(|record|record.verified_root).count()},
+            "method_records":format!("{directory}/methods.jsonl"),
+            "record_records":format!("{directory}/records.jsonl"),
+            "creation_records":format!("{directory}/creations.jsonl"),
+            "context_records":format!("{directory}/contexts.jsonl"),
+            "diagnostic_records":format!("{directory}/diagnostics.jsonl")
+        }));
+        eprintln!(
+            "{entry}: {} relationships, {} context instances ({} unique methods)",
+            index.creations.len(),
+            index.contexts.len(),
+            unique_methods.len()
+        );
+    }
+    let report = json!({"schema":1,"engine_version":env!("CARGO_PKG_VERSION"),
+        "isa_schema_version":isa.version,"input":args.input,"input_sha256":input_sha,
+        "elapsed_seconds":started.elapsed().as_secs_f64(),"output_kind":"whole_abc_context_index",
+        "original_source_recovered":false,"complete":reports.iter().all(|entry|entry["complete"]==true),
+        "notes":["Structural relationships and certified contexts are separate from whole-function source generation.",
+            "Complete means discovery was not budget-truncated; diagnostics and unknown contexts remain explicit.",
+            "Context instances are creation paths, not additional independently emitted methods.",
+            "Private method, record and binding names are retained in the per-ABC JSONL files."],
+        "entries":reports});
+    write_json(&out.join("summary.json"), &report)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(
+            &json!({"report":out.join("summary.json"),"entries":report["entries"],"complete":report["complete"]})
+        )?
+    );
+    Ok(())
+}
+
 #[derive(Default, Serialize)]
 struct Counts {
     methods_total: usize,
@@ -295,20 +458,32 @@ struct Counts {
     emitted_with_lexical_environments: usize,
     emitted_with_literal_buffers: usize,
     emitted_with_closures: usize,
+    emitted_with_method_creations: usize,
+    recovered_method_creations: usize,
     recovered_nested_functions: usize,
     emitted_with_property_definitions: usize,
+    emitted_with_classes: usize,
+    emitted_with_class_self_captures: usize,
+    recovered_class_self_bindings: usize,
+    recovered_class_instances: usize,
+    emitted_with_derived_classes: usize,
+    recovered_derived_class_instances: usize,
+    emitted_with_exception_regions: usize,
+    recovered_catch_regions: usize,
 }
 
 fn failure_key(message: &str) -> String {
-    if message.starts_with("closure_body at ")
-        && let Some((_, cause)) = message.split_once(": ")
-    {
-        let key = failure_key(cause);
-        return if key.starts_with("closure_body: ") {
-            key
-        } else {
-            format!("closure_body: {key}")
-        };
+    for body in ["closure_body", "class_body"] {
+        if message.starts_with(&format!("{body} at "))
+            && let Some((_, cause)) = message.split_once(": ")
+        {
+            let key = failure_key(cause);
+            return if key.starts_with(&format!("{body}: ")) {
+                key
+            } else {
+                format!("{body}: {key}")
+            };
+        }
     }
     if (message.starts_with("lexical_analysis at ")
         || message.starts_with("lexical_recovery at ")
@@ -409,11 +584,44 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                             }
                             Ok(result) => {
                                 counts.emitted += 1;
+                                counts.emitted_with_exception_regions +=
+                                    usize::from(!result.lowered.exception_origins.is_empty());
+                                counts.recovered_catch_regions +=
+                                    result.lowered.exception_origins.len();
+                                counts.emitted_with_classes +=
+                                    usize::from(!result.lowered.classes.is_empty());
+                                counts.recovered_class_instances += result.lowered.classes.len();
+                                let self_bindings = result
+                                    .lowered
+                                    .classes
+                                    .iter()
+                                    .map(|class| class.self_bindings.len())
+                                    .sum::<usize>();
+                                counts.emitted_with_class_self_captures +=
+                                    usize::from(self_bindings != 0);
+                                counts.recovered_class_self_bindings += self_bindings;
+                                let derived = result
+                                    .lowered
+                                    .classes
+                                    .iter()
+                                    .filter(|class| class.derived)
+                                    .count();
+                                counts.emitted_with_derived_classes += usize::from(derived != 0);
+                                counts.recovered_derived_class_instances += derived;
                                 counts.emitted_with_property_definitions +=
                                     usize::from(result.lowered.property_definitions != 0);
                                 counts.emitted_with_closures +=
                                     usize::from(!result.lowered.closures.is_empty());
                                 counts.recovered_nested_functions += result.lowered.closures.len();
+                                let method_creations = result
+                                    .lowered
+                                    .closures
+                                    .iter()
+                                    .filter(|creation| creation.creation_opcode == "definemethod")
+                                    .count();
+                                counts.emitted_with_method_creations +=
+                                    usize::from(method_creations != 0);
+                                counts.recovered_method_creations += method_creations;
                                 counts.emitted_with_imports +=
                                     usize::from(!result.lowered.imports.is_empty());
                                 counts.emitted_with_lexical_environments +=
@@ -441,6 +649,9 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                                     result.lowered.lexical_environments.into();
                                 record["property_definitions"] =
                                     result.lowered.property_definitions.into();
+                                record["exception_origins"] =
+                                    json!(result.lowered.exception_origins);
+                                record["classes"] = json!(result.lowered.classes);
                                 record["closures"] = json!(result.lowered.closures);
                                 record["literal_buffers"] = result.lowered.literal_buffers.into();
                                 if args.emit_all || samples.len() < 20 {
@@ -478,14 +689,15 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
         vec![
             "Every emitted module passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program.",
             "Counts cover ABC records, including rejected non-ESM records; they are separate from method coverage. Unsupported records have no generated stubs.",
-            "Supported straight-line initializers preserve first-store lexical declarations, shared local slots, live exports and ordered eager requests. Serialized requests require a compatible dependency loader.",
+            "emitted counts complete validated module sources; module_files_written counts actual .mjs files. Use --emit-all to materialize every success. Context-index records and method fragments are not module files.",
+            "Supported initializers preserve proven first-store top-level lexical declarations across control flow, shared local slots, live exports and ordered eager requests. Serialized requests require a compatible dependency loader.",
             "Shared/lazy/top-level-await modules, unverified dependencies, ambiguous initialization/captures and unsupported class/exception semantics are rejected. Original TypeScript types and original source text are not reconstructed.",
         ]
     } else {
         vec![
             "Every emitted function passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program.",
             "Counts distinguish decode coverage from source lowering coverage. Unsupported methods have no generated stubs.",
-            "Method fragments preserve resolved imports; module initialization requires the separate module command. Unresolved outer closures, exception regions and original TypeScript types are not reconstructed.",
+            "Method fragments preserve resolved imports; module initialization requires the separate module command. Unresolved outer closures, unproven exception regions and original TypeScript types are not reconstructed.",
             "Root methods remain callable projections requiring the original invocation environment. Supported nested definefunc bodies retain normal/arrow kind and proven lexical captures; other kinds and ambiguous environments are rejected.",
         ]
     };
@@ -509,7 +721,8 @@ fn module_sidecar(result: &abcde::module::DecompiledModule, abc: &Abc) -> serde_
     json!({"schema":1,"output_kind":"recovered_es_module","original_source_recovered":false,
         "record":result.record_name,"initializer":metadata(abc.method(result.entry_method).expect("parsed module method")),
         "metadata":result.metadata,"body":result.body,"cfg":result.lowered.graph,
-        "module_origins":result.lowered.module_origins,"closures":result.lowered.closures,
+        "exception_origins":result.lowered.exception_origins,
+        "module_origins":result.lowered.module_origins,"classes":result.lowered.classes,"closures":result.lowered.closures,
         "import_origins":result.lowered.import_origins,"imports":result.lowered.imports,
         "lexical_slots":result.lowered.lexical_slots,"property_definitions":result.lowered.property_definitions,
         "diagnostics":result.lowered.diagnostics,
@@ -521,11 +734,24 @@ struct ModuleCounts {
     records_total: usize,
     records_scanned: usize,
     emitted: usize,
+    module_files_written: usize,
+    emitted_with_initializer_control_flow: usize,
+    emitted_with_initializer_exception_regions: usize,
     recovery_failed: usize,
     ast_validation_failed: usize,
     emitted_with_closures: usize,
+    emitted_with_method_creations: usize,
+    recovered_method_creations: usize,
     emitted_with_dependencies: usize,
     emitted_with_property_definitions: usize,
+    emitted_with_classes: usize,
+    emitted_with_class_self_captures: usize,
+    recovered_class_self_bindings: usize,
+    recovered_class_instances: usize,
+    emitted_with_derived_classes: usize,
+    recovered_derived_class_instances: usize,
+    emitted_with_exception_regions: usize,
+    recovered_catch_regions: usize,
     local_export_entries: usize,
 }
 type ModuleScan = (
@@ -547,7 +773,45 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
         match abcde::module::decompile(abc, &class.name, isa) {
             Ok(result) => {
                 counts.emitted += 1;
+                counts.emitted_with_initializer_control_flow +=
+                    usize::from(result.lowered.graph.blocks.len() > 1);
+                counts.emitted_with_initializer_exception_regions += usize::from(
+                    result
+                        .lowered
+                        .exception_origins
+                        .iter()
+                        .any(|origin| origin.owner_method == result.entry_method),
+                );
+                counts.emitted_with_exception_regions +=
+                    usize::from(!result.lowered.exception_origins.is_empty());
+                counts.recovered_catch_regions += result.lowered.exception_origins.len();
+                counts.emitted_with_classes += usize::from(!result.lowered.classes.is_empty());
+                counts.recovered_class_instances += result.lowered.classes.len();
+                let self_bindings = result
+                    .lowered
+                    .classes
+                    .iter()
+                    .map(|class| class.self_bindings.len())
+                    .sum::<usize>();
+                counts.emitted_with_class_self_captures += usize::from(self_bindings != 0);
+                counts.recovered_class_self_bindings += self_bindings;
+                let derived = result
+                    .lowered
+                    .classes
+                    .iter()
+                    .filter(|class| class.derived)
+                    .count();
+                counts.emitted_with_derived_classes += usize::from(derived != 0);
+                counts.recovered_derived_class_instances += derived;
                 counts.emitted_with_closures += usize::from(!result.lowered.closures.is_empty());
+                let method_creations = result
+                    .lowered
+                    .closures
+                    .iter()
+                    .filter(|creation| creation.creation_opcode == "definemethod")
+                    .count();
+                counts.emitted_with_method_creations += usize::from(method_creations != 0);
+                counts.recovered_method_creations += method_creations;
                 counts.emitted_with_dependencies +=
                     usize::from(!result.metadata.module_requests.is_empty());
                 counts.emitted_with_property_definitions +=
@@ -556,6 +820,8 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
                 record["status"] = "emitted".into();
                 record["entry_method"] = result.entry_method.into();
                 record["local_exports"] = result.metadata.local_exports.len().into();
+                record["exception_origins"] = json!(result.lowered.exception_origins);
+                record["classes"] = json!(result.lowered.classes);
                 record["closures"] = result.lowered.closures.len().into();
                 record["module_accesses"] = result.lowered.module_origins.len().into();
                 if args.emit_all || samples.len() < 20 {
@@ -565,6 +831,7 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
                         &dir.join(format!("{base}.ir.json")),
                         &module_sidecar(&result, abc),
                     )?;
+                    counts.module_files_written += 1;
                     record["source_file"] = format!("{base}.mjs").into();
                     if samples.len() < 20 {
                         samples.push(record.clone());
@@ -609,5 +876,11 @@ mod report_tests {
             "closure_body: unresolved_outer_lexical"
         );
         assert_eq!(super::failure_key(first), super::failure_key(second));
+        assert_eq!(
+            super::failure_key(
+                "class_body at 0x123 -> 0x456: class_body at 0x55 -> 0x777: unsupported_instruction: ldglobal at 0x13: not verified"
+            ),
+            "class_body: unsupported_instruction: ldglobal"
+        );
     }
 }

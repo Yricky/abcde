@@ -13,6 +13,7 @@ const PC: &str = "__abc_pc";
 
 #[derive(Clone, Debug)]
 enum End {
+    Done,
     Return(Option<Expr>),
     Throw(Expr),
     Goto(usize),
@@ -27,6 +28,7 @@ struct LoweredBlock {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ClosureOrigin {
+    pub creation_opcode: String,
     pub parent_method: u32,
     pub definition_offset: u32,
     pub method: u32,
@@ -34,6 +36,20 @@ pub struct ClosureOrigin {
     pub name: String,
     pub length: u32,
     pub environments: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ClassOrigin {
+    pub parent_method: u32,
+    pub definition_offset: u32,
+    pub constructor: u32,
+    pub derived: bool,
+    pub name: String,
+    pub length: u32,
+    pub instance_methods: usize,
+    pub static_methods: usize,
+    pub environments: Vec<(u32, u32)>,
+    pub self_bindings: Vec<crate::lexical::ClassSelfBinding>,
 }
 
 pub struct Lowered {
@@ -49,8 +65,10 @@ pub struct Lowered {
     pub elided_lexical_offsets: Vec<u32>,
     pub literal_buffers: usize,
     pub closures: Vec<ClosureOrigin>,
+    pub classes: Vec<ClassOrigin>,
     pub property_definitions: usize,
     pub module_origins: Vec<crate::module::SlotOrigin>,
+    pub exception_origins: Vec<crate::exception::ExceptionOrigin>,
 }
 
 pub fn lower(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Result<Lowered> {
@@ -76,6 +94,7 @@ pub fn lower_with_isa(
         instructions,
         &crate::lexical::Capture::default(),
         None,
+        crate::classes::Role::Function,
     )
 }
 
@@ -100,6 +119,7 @@ pub(crate) fn lower_module(
         instructions,
         &crate::lexical::Capture::default(),
         Some(state),
+        crate::classes::Role::Function,
     )
 }
 
@@ -117,6 +137,7 @@ impl ClosureContext<'_> {
         instructions: &[Instruction],
         capture: &crate::lexical::Capture,
         module_state: Option<&crate::module::State>,
+        role: crate::classes::Role,
     ) -> Result<Lowered> {
         ensure!(
             !self.active.contains(&method.offset),
@@ -135,7 +156,7 @@ impl ClosureContext<'_> {
         }
         self.expanded += 1;
         self.active.push(method.offset);
-        let result = lower_inner(abc, method, instructions, capture, module_state, self);
+        let result = lower_inner(abc, method, instructions, capture, module_state, role, self);
         self.active.pop();
         result
     }
@@ -147,6 +168,7 @@ fn lower_inner(
     instructions: &[Instruction],
     capture: &crate::lexical::Capture,
     module_state: Option<&crate::module::State>,
+    role: crate::classes::Role,
     context: &mut ClosureContext<'_>,
 ) -> Result<Lowered> {
     abc.check_default_call_type(method)?;
@@ -171,11 +193,22 @@ fn lower_inner(
         }
     }
     let code = method.code.as_ref().context("method has no code")?;
-    ensure!(
-        code.tries.is_empty(),
-        "unsupported_exception_region: {} exception regions",
-        code.tries.len()
-    );
+    let normalized_instructions =
+        if code.tries.is_empty() || role != crate::classes::Role::DerivedConstructor {
+            None
+        } else {
+            Some(crate::classes::constructor_instructions(
+                code,
+                instructions,
+                role,
+            )?)
+        };
+    let removed_handlers: Vec<_> = if normalized_instructions.is_some() {
+        instructions.last().map(|i| i.offset).into_iter().collect()
+    } else {
+        vec![]
+    };
+    let instructions = normalized_instructions.as_deref().unwrap_or(instructions);
     ensure!(
         code.num_args >= 3,
         "unsupported calling convention: fewer than three implicit arguments"
@@ -186,18 +219,31 @@ fn lower_inner(
             .is_some_and(|n| n <= 65536),
         "excessive register count"
     );
-    let graph = Graph::build(instructions).context("invalid_control_flow")?;
+    let layout = if normalized_instructions.is_some() {
+        crate::exception::ExceptionLayout::default()
+    } else {
+        crate::exception::ExceptionLayout::new(code, instructions)?
+    };
+    let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
+    let class_recovery = crate::classes::recover(code, instructions, &graph, role)?;
     let dead_copies = dead_hidden_copies(code, instructions)?;
-    let mut lexical =
-        crate::lexical::recover_with_capture(abc, method, instructions, &graph, capture)?;
-    let mut bindings = crate::bindings::recover(abc, method, instructions)?;
+    let mut lexical = crate::lexical::recover_with_capture(
+        abc,
+        method,
+        &class_recovery.instructions,
+        &graph,
+        capture,
+    )?;
+    let mut bindings = crate::bindings::recover_with_layout(abc, method, instructions, &layout)?;
     let properties = crate::properties::recover(abc, method, instructions, &graph)?;
     let mut property_definitions = properties.definitions;
     let mut module_bindings = module_state
-        .map(|state| crate::module::recover(method, instructions, &graph, state))
+        .map(|state| crate::module::recover(method, instructions, &graph, state, &layout))
         .transpose()?
         .unwrap_or_default();
     let mut closures = Vec::new();
+    let mut classes = Vec::new();
+    let mut exception_origins = Vec::new();
     let mut blocks = Vec::new();
     let mut diagnostics = BTreeSet::new();
     if property_definitions != 0 {
@@ -216,7 +262,172 @@ fn lower_inner(
             if dead_copies.contains(&ins.offset) {
                 continue;
             }
-            if ins.name == "definefunc" {
+            if ins.name == "defineclasswithbuffer" {
+                let definition = crate::classes::parse(abc, method, ins)?;
+                let derived = lexical.derived_classes.contains(&ins.offset);
+                let heritage = if derived {
+                    Some(Box::new(reg_in_role(
+                        code,
+                        ins.operands
+                            .last()
+                            .context("class heritage register")?
+                            .value,
+                        role,
+                    )?))
+                } else {
+                    None
+                };
+                let captured = lexical
+                    .captures
+                    .get(&ins.offset)
+                    .context("unreachable_class: no lexical entry state")?;
+                let (captured, self_bindings) =
+                    captured.for_class(method, &class_recovery.instructions, &graph, ins.offset);
+                let mut functions = Vec::new();
+                let mut names = Vec::new();
+                for (index, child_id) in std::iter::once(definition.constructor)
+                    .chain(definition.members.iter().map(|m| m.method))
+                    .enumerate()
+                {
+                    let child = abc
+                        .method(child_id)
+                        .context("invalid_class_method: not a local method")?;
+                    ensure!(
+                        child.class_name == method.class_name,
+                        "unsupported_cross_record_class: different module record"
+                    );
+                    ensure!(
+                        if index == 0 {
+                            matches!(child.function_kind(), 0 | 1)
+                        } else {
+                            child.function_kind() == 0
+                        },
+                        "unsupported_class_function_kind: {}",
+                        child.function_kind()
+                    );
+                    let child_code = child.code.as_ref().context("class method has no code")?;
+                    let decoded = context
+                        .isa
+                        .decode(&child_code.bytes)
+                        .context("class_decode_failed")?;
+                    let nested = context
+                        .lower(
+                            abc,
+                            child,
+                            &decoded,
+                            &captured,
+                            module_bindings.children.get(&ins.offset),
+                            if index == 0 {
+                                if derived {
+                                    crate::classes::Role::DerivedConstructor
+                                } else {
+                                    crate::classes::Role::Constructor
+                                }
+                            } else {
+                                crate::classes::Role::Method
+                            },
+                        )
+                        .with_context(|| {
+                            format!("class_body at 0x{:x} -> 0x{child_id:x}", ins.offset)
+                        })?;
+                    names.push(runtime_function_name(&child.name));
+                    functions.push(crate::ir::ClassFunction {
+                        params: nested.function.params,
+                        body: nested.function.body,
+                    });
+                    closures.extend(nested.closures);
+                    classes.extend(nested.classes);
+                    exception_origins.extend(nested.exception_origins);
+                    property_definitions += nested.property_definitions;
+                    module_bindings.origins.extend(nested.module_origins);
+                    for import in nested.imports {
+                        if let Some(existing) =
+                            bindings.imports.iter().find(|i| i.local == import.local)
+                        {
+                            ensure!(
+                                existing == &import,
+                                "conflicting_class_import: {}",
+                                import.local
+                            );
+                        } else {
+                            bindings.imports.push(import);
+                        }
+                    }
+                    bindings.origins.extend(nested.import_origins);
+                    bindings.literal_buffers += nested.literal_buffers;
+                    lexical.slots.extend(nested.lexical_slots);
+                    lexical.environment_count += nested.lexical_environments;
+                    diagnostics.extend(nested.diagnostics);
+                }
+                let constructor = functions.remove(0);
+                let constructor_name = names.remove(0);
+                let class_temp = Expr::name("__abc_class");
+                let mut fixes = vec![Statement::synthetic(Stmt::Expr(function_descriptors(
+                    class_temp.clone(),
+                    constructor_name.clone(),
+                    definition.length,
+                )))];
+                let mut methods = Vec::new();
+                for ((member, function), name) in
+                    definition.members.iter().zip(functions).zip(names)
+                {
+                    let owner = if member.is_static {
+                        class_temp.clone()
+                    } else {
+                        Expr::property(class_temp.clone(), Expr::String("prototype".into()))
+                    };
+                    // Ark function templates use the method metadata name and the
+                    // affiliate length, which need not match the key or argument count.
+                    if name != member.key || member.length as usize != function.params.len() {
+                        fixes.push(Statement::synthetic(Stmt::Expr(function_descriptors(
+                            Expr::property(owner, Expr::String(member.key.clone())),
+                            name,
+                            member.length,
+                        ))));
+                    }
+                    methods.push(crate::ir::ClassMethod {
+                        key: member.key.clone(),
+                        is_static: member.is_static,
+                        function,
+                    });
+                }
+                fixes.push(Statement::synthetic(Stmt::Return(Some(class_temp))));
+                let value = Expr::call(
+                    Expr::Closure {
+                        params: vec!["__abc_class".into()],
+                        body: fixes,
+                        arrow: true,
+                    },
+                    vec![Expr::Class {
+                        heritage,
+                        constructor,
+                        methods,
+                    }],
+                );
+                classes.push(ClassOrigin {
+                    parent_method: method.offset,
+                    definition_offset: ins.offset,
+                    constructor: definition.constructor,
+                    derived,
+                    name: constructor_name,
+                    length: definition.length,
+                    instance_methods: definition.members.iter().filter(|m| !m.is_static).count(),
+                    static_methods: definition.members.iter().filter(|m| m.is_static).count(),
+                    environments: captured.environments(),
+                    self_bindings,
+                });
+                diagnostics.insert("Class name/length descriptors assume standard Object.defineProperties and Object.setPrototypeOf intrinsics are unmodified. Ordinary classes and methods retain native construction and prototype semantics.".into());
+                statements.push(Statement::at(
+                    ins.offset,
+                    Stmt::Assign {
+                        target: Expr::name(ACC),
+                        value,
+                    },
+                ));
+                continue;
+            }
+            if matches!(ins.name.as_str(), "definefunc" | "definemethod") {
+                let is_method = ins.name == "definemethod";
                 let id = ins
                     .operands
                     .iter()
@@ -231,7 +442,15 @@ fn lower_inner(
                     "unsupported_cross_record_closure: different module record"
                 );
                 let kind = child.function_kind();
-                ensure!(matches!(kind, 1 | 2), "unsupported_closure_kind: {kind}");
+                ensure!(
+                    if is_method {
+                        kind == 0
+                    } else {
+                        matches!(kind, 1 | 2)
+                    },
+                    "unsupported_closure_kind: {kind} for {}",
+                    ins.name
+                );
                 let child_code = child.code.as_ref().context("closure method has no code")?;
                 let decoded = context
                     .isa
@@ -251,6 +470,7 @@ fn lower_inner(
                         &decoded,
                         captured,
                         module_bindings.children.get(&ins.offset),
+                        crate::classes::Role::Function,
                     )
                     .with_context(|| {
                         format!("closure_body at 0x{:x} -> 0x{child_id:x}", ins.offset)
@@ -259,6 +479,7 @@ fn lower_inner(
                 let length =
                     u32::try_from(ins.operands.last().context("definefunc length")?.value)?;
                 closures.push(ClosureOrigin {
+                    creation_opcode: ins.name.clone(),
                     parent_method: method.offset,
                     definition_offset: ins.offset,
                     method: child_id,
@@ -268,6 +489,8 @@ fn lower_inner(
                     environments: captured.environments(),
                 });
                 closures.extend(nested.closures);
+                classes.extend(nested.classes);
+                exception_origins.extend(nested.exception_origins);
                 property_definitions += nested.property_definitions;
                 module_bindings.origins.extend(nested.module_origins);
                 for import in nested.imports {
@@ -289,10 +512,17 @@ fn lower_inner(
                 lexical.environment_count += nested.lexical_environments;
                 diagnostics.extend(nested.diagnostics);
                 diagnostics.insert("Nested function name/length descriptors assume standard Object.defineProperties and Object.setPrototypeOf intrinsics are unmodified. Captures use shared owner bindings; source scope names are not yet restored.".into());
-                let function = Expr::Closure {
-                    params: nested.function.params,
-                    body: nested.function.body,
-                    arrow: kind == 2,
+                let function = if is_method {
+                    Expr::Method {
+                        params: nested.function.params,
+                        body: nested.function.body,
+                    }
+                } else {
+                    Expr::Closure {
+                        params: nested.function.params,
+                        body: nested.function.body,
+                        arrow: kind == 2,
+                    }
                 };
                 let descriptor = |value| {
                     Expr::call(
@@ -328,9 +558,10 @@ fn lower_inner(
                 ));
                 continue;
             }
-            if let Some(items) = lexical
+            if let Some(items) = class_recovery
                 .overrides
                 .get(&ins.offset)
+                .or_else(|| lexical.overrides.get(&ins.offset))
                 .or_else(|| bindings.overrides.get(&ins.offset))
                 .or_else(|| properties.overrides.get(&ins.offset))
                 .or_else(|| module_bindings.overrides.get(&ins.offset))
@@ -339,13 +570,13 @@ fn lower_inner(
                 continue;
             }
             if !is_jump(&ins.name) && !is_exit(&ins.name) {
-                let mut items = lower_instruction(abc, method, code, ins, &mut diagnostics)
+                let mut items = lower_instruction(abc, method, code, ins, role, &mut diagnostics)
                     .with_context(|| {
-                        format!(
-                            "unsupported_instruction: {} at 0x{:x}",
-                            ins.name, ins.offset
-                        )
-                    })?;
+                    format!(
+                        "unsupported_instruction: {} at 0x{:x}",
+                        ins.name, ins.offset
+                    )
+                })?;
                 statements.append(&mut items);
             }
         }
@@ -369,17 +600,25 @@ fn lower_inner(
         });
     }
     let mut state_machine = false;
-    let mut body = match structure(&blocks) {
-        Some(body) => body,
-        None => {
-            state_machine = true;
-            diagnostics.insert("Ordinary control flow is represented by a while/switch state machine; this is executable JS, not recovered source-level loop syntax.".into());
-            state_machine_body(&blocks, &graph)
+    let mut body = if !layout.regions.is_empty() {
+        let (body, origins) = structure_exceptions(&blocks, &graph, &layout, method.offset)?;
+        exception_origins.extend(origins);
+        body
+    } else {
+        match structure(&blocks) {
+            Some(body) => body,
+            None => {
+                state_machine = true;
+                diagnostics.insert("Ordinary control flow is represented by a while/switch state machine; this is executable JS, not recovered source-level loop syntax.".into());
+                state_machine_body(&blocks, &graph)
+            }
         }
     };
     // The entire method must first pass lowering, even for bytecode unreachable from entry.
     // Fold only adjacent accumulator assignments, preserving all non-pure operations.
-    simplify(&mut body);
+    if layout.regions.is_empty() {
+        simplify(&mut body);
+    }
     let mut names = BTreeSet::new();
     collect_statements(&body, &mut names);
     let mut declarations = lexical.declarations;
@@ -398,7 +637,19 @@ fn lower_inner(
         graph,
         state_machine,
         diagnostics: diagnostics.into_iter().collect(),
-        elided_offsets: dead_copies.into_iter().collect(),
+        elided_offsets: dead_copies
+            .into_iter()
+            .chain(removed_handlers)
+            .chain(
+                class_recovery
+                    .overrides
+                    .iter()
+                    .filter(|(_, statements)| statements.is_empty())
+                    .map(|(&offset, _)| offset),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
         imports: bindings.imports,
         import_origins: bindings.origins,
         lexical_slots: lexical.slots,
@@ -411,13 +662,43 @@ fn lower_inner(
             .collect(),
         literal_buffers: bindings.literal_buffers,
         closures,
+        classes,
         property_definitions,
         module_origins: module_bindings.origins,
+        exception_origins,
     })
 }
 
+fn function_descriptors(function: Expr, name: String, length: u32) -> Expr {
+    let descriptor = |value| {
+        Expr::call(
+            Expr::property(Expr::name("Object"), Expr::String("setPrototypeOf".into())),
+            vec![
+                Expr::Object(vec![
+                    ("value".into(), value),
+                    ("configurable".into(), Expr::Bool(true)),
+                ]),
+                Expr::Null,
+            ],
+        )
+    };
+    Expr::call(
+        Expr::property(
+            Expr::name("Object"),
+            Expr::String("defineProperties".into()),
+        ),
+        vec![
+            function,
+            Expr::Object(vec![
+                ("name".into(), descriptor(Expr::String(name))),
+                ("length".into(), descriptor(Expr::Number(length as f64))),
+            ]),
+        ],
+    )
+}
+
 /// Runtime MethodLiteral strips the compiler envelope and trailing record suffix.
-fn runtime_function_name(raw: &str) -> String {
+pub(crate) fn runtime_function_name(raw: &str) -> String {
     if raw.starts_with('#') {
         let name = raw.rsplit('#').next().unwrap_or("");
         name.rsplit_once('^').map_or(name, |(name, _)| name).into()
@@ -482,7 +763,10 @@ fn dead_hidden_copies(code: &Code, instructions: &[Instruction]) -> Result<BTree
             }
         }
         if name.contains("range") {
-            if !matches!(name, "callrange" | "callthisrange" | "newobjrange") {
+            if !matches!(
+                name,
+                "callrange" | "callthisrange" | "newobjrange" | "supercallthisrange"
+            ) {
                 return Ok(BTreeSet::new());
             }
             let count_pos = usize::from(!i.name.starts_with("wide."));
@@ -557,15 +841,24 @@ fn reg(code: &Code, n: i64) -> Result<Expr> {
     })
 }
 
+fn reg_in_role(code: &Code, n: i64, role: crate::classes::Role) -> Result<Expr> {
+    if role != crate::classes::Role::Function && n == i64::from(code.num_vregs + 1) {
+        return Ok(Expr::NewTarget);
+    }
+    reg(code, n)
+}
+
 fn lower_instruction(
     abc: &Abc,
     m: &Method,
     c: &Code,
     i: &Instruction,
+    role: crate::classes::Role,
     diagnostics: &mut BTreeSet<String>,
 ) -> Result<Vec<Statement>> {
     let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
     let acc = || Expr::name(ACC);
+    let reg = |c: &Code, n| reg_in_role(c, n, role);
     let v = |index: usize| reg(c, i.operand(index)?);
     let string = || -> Result<String> {
         let o = i
@@ -642,6 +935,26 @@ fn lower_instruction(
             store(target, v(1)?)
         }
         "ldthis" => assign(Expr::This),
+        "ldsuperbyname" => assign(Expr::property(Expr::Super, Expr::String(string()?))),
+        "ldsuperbyvalue" => assign(Expr::property(Expr::Super, acc())),
+        "stsuperbyname" => store(Expr::property(Expr::Super, Expr::String(string()?)), acc()),
+        "stsuperbyvalue" => store(Expr::property(Expr::Super, v(2)?), acc()),
+        "supercallthisrange" => {
+            let count = u32::try_from(i.operand(usize::from(!i.name.starts_with("wide.")))?)?;
+            let start = i.operands.last().context("super range")?.value;
+            ensure!(
+                count <= 65535
+                    && start >= 0
+                    && start + i64::from(count) <= i64::from(c.num_vregs + c.num_args),
+                "super register range out of bounds"
+            );
+            assign(Expr::call(
+                Expr::Super,
+                (0..count)
+                    .map(|n| reg(c, start + i64::from(n)))
+                    .collect::<Result<_>>()?,
+            ))
+        }
         "getunmappedargs" => assign(Expr::name("arguments")),
         "typeof" => assign(Expr::unary("typeof", acc())),
         "neg" => assign(Expr::unary("-", acc())),
@@ -793,6 +1106,288 @@ fn branch_condition(i: &Instruction) -> Result<Expr> {
     })
 }
 
+// Contract only regions whose normal and exceptional entries, dispatch and
+// continuation can all be proved. No exception state-machine fallback exists.
+fn structure_exceptions(
+    original: &[LoweredBlock],
+    graph: &Graph,
+    layout: &crate::exception::ExceptionLayout,
+    owner: u32,
+) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
+    use crate::exception::{Dispatch, ExceptionOrigin};
+    use std::collections::BTreeMap;
+    let n = original.len();
+    ensure!(
+        n <= 512,
+        "unsupported_exception_region: analysis block budget"
+    );
+    fn successors(b: &LoweredBlock) -> Vec<usize> {
+        match b.end {
+            End::Goto(a) => vec![a],
+            End::Branch(_, a, c) => vec![a, c],
+            _ => vec![],
+        }
+    }
+    for (i, b) in original.iter().enumerate() {
+        ensure!(
+            successors(b).iter().all(|&s| s > i),
+            "unsupported_exception_region: cyclic/backward normal control flow"
+        );
+    }
+    let index: BTreeMap<_, _> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.offset, i))
+        .collect();
+    for r in &layout.regions {
+        let handler = index[&r.handler];
+        ensure!(
+            handler != 0 && original.iter().all(|b| !successors(b).contains(&handler)),
+            "unsupported_exception_region: handler has ordinary entry"
+        );
+    }
+    let mut blocks = original.to_vec();
+    let mut removed = BTreeSet::new();
+    let mut pending = vec![Vec::new(); n];
+    for site in &graph.throw_sites {
+        let block = graph
+            .blocks
+            .iter()
+            .rposition(|b| b.offset <= site.origin_pc)
+            .unwrap();
+        pending[block].push(site.clone());
+    }
+    fn reachable(
+        blocks: &[LoweredBlock],
+        entry: usize,
+        stop: usize,
+        removed: &BTreeSet<usize>,
+    ) -> Result<BTreeSet<usize>> {
+        let mut todo = vec![entry];
+        let mut seen = BTreeSet::new();
+        while let Some(i) = todo.pop() {
+            if i == stop {
+                continue;
+            }
+            ensure!(
+                !removed.contains(&i),
+                "unsupported_exception_region: edge enters contracted region"
+            );
+            if seen.insert(i) {
+                todo.extend(successors(&blocks[i]));
+            }
+        }
+        Ok(seen)
+    }
+    fn emit_region(
+        blocks: &[LoweredBlock],
+        nodes: &BTreeSet<usize>,
+        entry: usize,
+        stop: usize,
+    ) -> Result<Vec<Statement>> {
+        ensure!(
+            nodes.first().copied() == Some(entry),
+            "unsupported_exception_region: nonforward region entry"
+        );
+        let map: BTreeMap<_, _> = nodes.iter().enumerate().map(|(i, &old)| (old, i)).collect();
+        let mut compact = Vec::new();
+        let target = |old: usize| -> Result<usize> {
+            if old == stop {
+                Ok(nodes.len())
+            } else {
+                map.get(&old)
+                    .copied()
+                    .context("unsupported_exception_region: region is not closed")
+            }
+        };
+        for &old in nodes {
+            let mut block = blocks[old].clone();
+            block.end = match block.end {
+                End::Goto(next) if next == stop => End::Done,
+                End::Goto(next) => End::Goto(target(next)?),
+                End::Branch(c, a, b) => End::Branch(c, target(a)?, target(b)?),
+                end => end,
+            };
+            compact.push(block);
+        }
+        structure(&compact).context("unsupported_exception_region: region cannot be structured")
+    }
+    // Sorting is solely a structural contraction order. Runtime dispatch above
+    // remains the original first-match table order, including reversed nesting.
+    let mut regions: Vec<_> = layout
+        .regions
+        .iter()
+        .filter(|r| {
+            graph.throw_sites.iter().any(|s| {
+                r.start <= s.origin_pc
+                    && s.origin_pc < r.end
+                    && s.target == Dispatch::Handler(r.handler)
+            })
+        })
+        .collect();
+    regions.sort_by_key(|r| (r.end - r.start, r.start));
+    ensure!(
+        n.saturating_mul(n).saturating_mul(regions.len()) <= 4_000_000,
+        "unsupported_exception_region: region analysis budget"
+    );
+    let mut live = BTreeSet::new();
+    let mut todo = vec![0];
+    while let Some(i) = todo.pop() {
+        if live.insert(i) {
+            todo.extend(successors(&blocks[i]));
+            for site in &pending[i] {
+                if let Dispatch::Handler(pc) = site.target {
+                    todo.push(index[&pc]);
+                }
+            }
+        }
+    }
+    let mut origins = Vec::new();
+    for r in regions {
+        ensure!(
+            live.contains(&index[&r.start]),
+            "unsupported_exception_region: unreachable protected region"
+        );
+        let entry = index[&r.start];
+        let handler = index[&r.handler];
+        ensure!(
+            !removed.contains(&entry) && !removed.contains(&handler),
+            "unsupported_exception_region: incompatible region nesting"
+        );
+        // Find exits from the protected normal path, without assuming that
+        // handler.code_size identifies either the handler body or its exit.
+        let mut inside = BTreeSet::new();
+        let mut exits = BTreeSet::new();
+        let mut todo = vec![entry];
+        while let Some(i) = todo.pop() {
+            ensure!(
+                !removed.contains(&i),
+                "unsupported_exception_region: overlapping region ownership"
+            );
+            if graph.blocks[i].offset < r.start || graph.blocks[i].offset >= r.end {
+                exits.insert(i);
+                continue;
+            }
+            if inside.insert(i) {
+                todo.extend(successors(&blocks[i]));
+            }
+        }
+        ensure!(
+            !inside.contains(&handler),
+            "unsupported_exception_region: normal flow enters catch"
+        );
+        // A pure success epilogue can live past the serialized protected end.
+        // Join it with the catch path, but never move a potentially throwing
+        // operation under a different handler (checked via pending below).
+        let handler_reach = reachable(&blocks, handler, n, &removed)?;
+        let mut common = handler_reach;
+        for &exit in &exits {
+            common = common
+                .intersection(&reachable(&blocks, exit, n, &removed)?)
+                .copied()
+                .collect();
+        }
+        let stop = if exits.is_empty() {
+            n
+        } else if let Some(&join) = common.first() {
+            join
+        } else if exits.len() == 1 {
+            *exits.first().unwrap()
+        } else {
+            bail!("unsupported_exception_region: ambiguous continuation");
+        };
+        let body_nodes = reachable(&blocks, entry, stop, &removed)?;
+        let catch_nodes = reachable(&blocks, handler, stop, &removed)?;
+        ensure!(
+            body_nodes.is_disjoint(&catch_nodes),
+            "unsupported_exception_region: try and catch overlap before continuation"
+        );
+        ensure!(
+            inside.is_subset(&body_nodes),
+            "unsupported_exception_region: continuation inside protected body"
+        );
+        let owned: BTreeSet<_> = body_nodes.union(&catch_nodes).copied().collect();
+        for (i, b) in blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !removed.contains(i))
+        {
+            for successor in successors(b) {
+                ensure!(
+                    !owned.contains(&successor) || owned.contains(&i) || successor == entry,
+                    "unsupported_exception_region: multiple region entries"
+                );
+            }
+        }
+        let mut throws = Vec::new();
+        for &i in &body_nodes {
+            for site in &pending[i] {
+                ensure!(
+                    site.target == Dispatch::Handler(r.handler),
+                    "unsupported_exception_region: source nesting changes dispatch at 0x{:x}",
+                    site.origin_pc
+                );
+                throws.push(site.origin_pc);
+            }
+        }
+        let body = emit_region(&blocks, &body_nodes, entry, stop)?;
+        let mut catch_body = emit_region(&blocks, &catch_nodes, handler, stop)?;
+        let binding = format!("__abc_exception_{:x}", r.handler);
+        catch_body.insert(
+            0,
+            Statement::at(
+                r.handler,
+                Stmt::Assign {
+                    target: Expr::name(ACC),
+                    value: Expr::name(&binding),
+                },
+            ),
+        );
+        let remaining: Vec<_> = catch_nodes
+            .iter()
+            .flat_map(|&i| pending[i].clone())
+            .collect();
+        blocks[entry] = LoweredBlock {
+            statements: vec![Statement::at(
+                r.start,
+                Stmt::Try {
+                    body,
+                    catch: Some(crate::ir::CatchClause {
+                        binding,
+                        body: catch_body,
+                    }),
+                    finally: vec![],
+                },
+            )],
+            end: if stop == n {
+                End::Done
+            } else {
+                End::Goto(stop)
+            },
+            offset: r.start,
+        };
+        for &i in &owned {
+            pending[i].clear();
+            if i != entry {
+                removed.insert(i);
+            }
+        }
+        pending[entry] = remaining;
+        origins.push(ExceptionOrigin { owner_method: owner, start:r.start, end:r.end, handler:r.handler,
+            throw_offsets: throws, proof: "serialized-first-match; instruction-prestate; single-entry; closed-forward-regions; proved-continuation".into() });
+    }
+    let nodes = reachable(&blocks, 0, n, &removed)?;
+    ensure!(
+        nodes
+            .iter()
+            .all(|&i| pending[i].iter().all(|s| s.target == Dispatch::Propagate)),
+        "unsupported_exception_region: unstructured exceptional edge"
+    );
+    let body = emit_region(&blocks, &nodes, 0, n)?;
+    Ok((body, origins))
+}
+
 // Forward-only graphs have a compact, exact postdominator-based region decomposition.
 fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
     let n = blocks.len();
@@ -841,6 +1436,7 @@ fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
             let b = &blocks[at];
             out.extend(b.statements.clone());
             match &b.end {
+                End::Done => break,
                 End::Return(v) => {
                     out.push(Statement::at(b.offset, Stmt::Return(v.clone())));
                     break;
@@ -887,6 +1483,7 @@ fn state_machine_body(blocks: &[LoweredBlock], graph: &Graph) -> Vec<Statement> 
         .map(|(n, b)| {
             let mut body = b.statements.clone();
             match &b.end {
+                End::Done => {}
                 End::Return(v) => body.push(Statement::at(b.offset, Stmt::Return(v.clone()))),
                 End::Throw(v) => body.push(Statement::at(b.offset, Stmt::Throw(v.clone()))),
                 End::Goto(s) => body.extend(goto(*s)),
@@ -937,6 +1534,13 @@ fn collect_expr(e: &Expr, names: &mut BTreeSet<String>) {
                 collect_expr(a, names);
             }
         }
+        // Nested function locals and the class constructor/method locals belong
+        // to their own scopes; they were declared during recursive lowering.
+        Expr::Closure { .. } | Expr::Method { .. } => {}
+        Expr::Class {
+            heritage: Some(value),
+            ..
+        } => collect_expr(value, names),
         Expr::Array(items) => {
             for a in items {
                 collect_expr(a, names);
@@ -970,6 +1574,17 @@ fn collect_statements(stmts: &[Statement], names: &mut BTreeSet<String>) {
                 collect_statements(then_body, names);
                 collect_statements(else_body, names);
             }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                collect_statements(body, names);
+                if let Some(catch) = catch {
+                    collect_statements(&catch.body, names);
+                }
+                collect_statements(finally, names);
+            }
             Stmt::While { condition, body } => {
                 collect_expr(condition, names);
                 collect_statements(body, names);
@@ -995,6 +1610,17 @@ fn simplify(stmts: &mut Vec<Statement>) {
             } => {
                 simplify(then_body);
                 simplify(else_body);
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                simplify(body);
+                if let Some(catch) = catch {
+                    simplify(&mut catch.body);
+                }
+                simplify(finally);
             }
             Stmt::While { body, .. } => simplify(body),
             Stmt::Switch { cases, .. } => {
@@ -1022,6 +1648,7 @@ fn simplify(stmts: &mut Vec<Statement>) {
                 continue;
             }
             // Removing only constant/identifier loads overwritten immediately has no observable effect.
+            // `this` is deliberately excluded: a derived receiver read can throw.
             if pure_load(&value)
                 && matches!(&stmts[n+1].kind,Stmt::Assign{target:Expr::Name(t),value:v} if t==ACC && !uses_acc(v))
             {
@@ -1036,16 +1663,44 @@ fn simplify(stmts: &mut Vec<Statement>) {
 fn pure_load(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::Undefined
-            | Expr::Null
-            | Expr::Bool(_)
-            | Expr::Number(_)
-            | Expr::String(_)
-            | Expr::This
+        Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_)
     ) || matches!(e,Expr::Name(n) if n == ACC || n.starts_with("__abc_v") || n.starts_with("__abc_lex_") || n.starts_with("arg"))
 }
 fn uses_acc(e: &Expr) -> bool {
     let mut names = BTreeSet::new();
     collect_expr(e, &mut names);
     names.contains(ACC)
+}
+
+/// Lower an explicitly selected contextual body. The caller supplies shared
+/// lexical/module bindings and must embed this IR in the recorded native scope.
+pub(crate) fn lower_context_template(
+    abc: &Abc,
+    method: &Method,
+    instructions: &[Instruction],
+    isa: &Isa,
+    capture: &crate::lexical::Capture,
+    module: &crate::module::State,
+) -> Result<Lowered> {
+    ensure!(
+        matches!(method.function_kind(), 1 | 2),
+        "NEEDS_CONTEXT: unsupported template function kind"
+    );
+    if method.function_kind() == 2 {
+        check_arrow(method.code.as_ref().context("no code")?, instructions)?;
+    }
+    let mut context = ClosureContext {
+        isa,
+        active: vec![],
+        expanded: 0,
+        instructions: 0,
+    };
+    context.lower(
+        abc,
+        method,
+        instructions,
+        capture,
+        Some(module),
+        crate::classes::Role::Function,
+    )
 }

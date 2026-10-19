@@ -331,6 +331,33 @@ impl<'a> Emitter<'a> {
                     Some(self.block(else_body)?)
                 },
             ),
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                let handler = catch
+                    .as_ref()
+                    .map(|c| -> Result<_> {
+                        Ok(a.alloc_catch_clause(
+                            SPAN,
+                            Some(a.catch_parameter(SPAN, self.binding(&c.binding)?, NONE)),
+                            a.block_statement(SPAN, self.statements(&c.body)?),
+                        ))
+                    })
+                    .transpose()?;
+                let finalizer = if finally.is_empty() {
+                    None
+                } else {
+                    Some(a.alloc_block_statement(SPAN, self.statements(finally)?))
+                };
+                a.statement_try(
+                    SPAN,
+                    a.block_statement(SPAN, self.statements(body)?),
+                    handler,
+                    finalizer,
+                )
+            }
             Stmt::While { condition, body } => {
                 a.statement_while(SPAN, self.expr(condition)?, self.block(body)?)
             }
@@ -391,6 +418,47 @@ impl<'a> Emitter<'a> {
         Ok(arguments)
     }
 
+    fn class_method(
+        &self,
+        key: &str,
+        is_static: bool,
+        function: &ir::ClassFunction,
+        constructor: bool,
+    ) -> Result<ClassElement<'a>> {
+        let a = self.ast;
+        let function = a.alloc_function(
+            SPAN,
+            FunctionType::FunctionExpression,
+            None,
+            false,
+            false,
+            false,
+            NONE,
+            NONE,
+            self.parameters(&function.params)?,
+            NONE,
+            Some(a.function_body(SPAN, a.vec(), self.statements(&function.body)?)),
+        );
+        let key = a.expression_string_literal(SPAN, a.str(key), None).into();
+        Ok(a.class_element_method_definition(
+            SPAN,
+            MethodDefinitionType::MethodDefinition,
+            a.vec(),
+            key,
+            function,
+            if constructor {
+                MethodDefinitionKind::Constructor
+            } else {
+                MethodDefinitionKind::Method
+            },
+            !constructor,
+            is_static,
+            false,
+            false,
+            None,
+        ))
+    }
+
     fn expr(&self, expr: &Expr) -> Result<Expression<'a>> {
         let a = self.ast;
         Ok(match expr {
@@ -404,6 +472,12 @@ impl<'a> Emitter<'a> {
                 a.expression_identifier(SPAN, a.ident(name))
             }
             Expr::This => a.expression_this(SPAN),
+            Expr::Super => a.expression_super(SPAN),
+            Expr::NewTarget => a.expression_meta_property(
+                SPAN,
+                a.identifier_name(SPAN, a.ident("new")),
+                a.identifier_name(SPAN, a.ident("target")),
+            ),
             Expr::Unary { op, value } => a.expression_unary(
                 SPAN,
                 match op.as_str() {
@@ -471,6 +545,72 @@ impl<'a> Emitter<'a> {
                         Some(body),
                     )
                 }
+            }
+            Expr::Method { params, body } => {
+                // An actual object-method node supplies [[Call]] without [[Construct]]
+                // or an own prototype. Lowering proves its original home object unused.
+                let function = a.expression_function(
+                    SPAN,
+                    FunctionType::FunctionExpression,
+                    None,
+                    false,
+                    false,
+                    false,
+                    NONE,
+                    NONE,
+                    self.parameters(params)?,
+                    NONE,
+                    Some(a.function_body(SPAN, a.vec(), self.statements(body)?)),
+                );
+                let key = a.expression_string_literal(SPAN, "m", None).into();
+                let property = a.object_property_kind_object_property(
+                    SPAN,
+                    PropertyKind::Init,
+                    key,
+                    function,
+                    true,
+                    false,
+                    true,
+                );
+                a.member_expression_computed(
+                    SPAN,
+                    a.expression_object(SPAN, a.vec1(property)),
+                    a.expression_string_literal(SPAN, "m", None),
+                    false,
+                )
+                .into()
+            }
+            Expr::Class {
+                heritage,
+                constructor,
+                methods,
+            } => {
+                let mut elements = a.vec_with_capacity(methods.len() + 1);
+                elements.push(self.class_method("constructor", false, constructor, true)?);
+                for method in methods {
+                    elements.push(self.class_method(
+                        &method.key,
+                        method.is_static,
+                        &method.function,
+                        false,
+                    )?);
+                }
+                a.expression_class(
+                    SPAN,
+                    ClassType::ClassExpression,
+                    a.vec(),
+                    None,
+                    NONE,
+                    heritage
+                        .as_ref()
+                        .map(|value| self.expr(value))
+                        .transpose()?,
+                    NONE,
+                    a.vec(),
+                    a.class_body(SPAN, elements),
+                    false,
+                    false,
+                )
             }
             Expr::Array(values) => {
                 let mut elements = a.vec_with_capacity(values.len());

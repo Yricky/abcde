@@ -10,6 +10,8 @@ pub enum Expr {
     String(String),
     Name(String),
     This,
+    Super,
+    NewTarget,
     Unary {
         op: String,
         value: Box<Expr>,
@@ -40,14 +42,42 @@ pub enum Expr {
         body: Vec<Statement>,
         arrow: bool,
     },
+    /// Native non-constructable ordinary method; its original home object is unobservable.
+    Method {
+        params: Vec<String>,
+        body: Vec<Statement>,
+    },
+    Class {
+        heritage: Option<Box<Expr>>,
+        constructor: ClassFunction,
+        methods: Vec<ClassMethod>,
+    },
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClassFunction {
+    pub params: Vec<String>,
+    pub body: Vec<Statement>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClassMethod {
+    pub key: String,
+    pub is_static: bool,
+    pub function: ClassFunction,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Statement {
     pub offsets: Vec<u32>,
     pub kind: Stmt,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CatchClause {
+    pub binding: String,
+    pub body: Vec<Statement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -67,6 +97,11 @@ pub enum Stmt {
         condition: Expr,
         then_body: Vec<Statement>,
         else_body: Vec<Statement>,
+    },
+    Try {
+        body: Vec<Statement>,
+        catch: Option<CatchClause>,
+        finally: Vec<Statement>,
     },
     While {
         condition: Expr,

@@ -13,9 +13,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const VALUE: u8 = 1;
 const HOLE: u8 = 2;
 const ENV: u8 = 4;
+// Unlike an uninitialized slot, this proves the explicit no-extends sentinel.
+const BASE_HOLE: u8 = 8;
 const ACC: &str = "__abc_acc";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Frame {
     owner: u32,
     site: u32,
@@ -104,9 +106,164 @@ pub struct Capture {
     frames: Vec<Frame>,
 }
 impl Capture {
+    /// Only class bodies receive this private post-publication snapshot. Ordinary
+    /// closure discovery and the owner's instruction states keep the real TDZ.
+    pub(crate) fn for_class(
+        &self,
+        method: &Method,
+        instructions: &[Instruction],
+        graph: &Graph,
+        creation_pc: u32,
+    ) -> (Self, Vec<ClassSelfBinding>) {
+        let Some(binding) = self.prove_class_self_binding(method, instructions, graph, creation_pc)
+        else {
+            return (self.clone(), vec![]);
+        };
+        let mut capture = self.clone();
+        let frame = capture
+            .frames
+            .iter_mut()
+            .find(|frame| {
+                frame.owner == binding.owner_method && frame.site == binding.environment_offset
+            })
+            .expect("certificate names a live captured frame");
+        frame.slots.insert(binding.slot, VALUE);
+        (capture, vec![binding])
+    }
+
+    fn prove_class_self_binding(
+        &self,
+        method: &Method,
+        instructions: &[Instruction],
+        graph: &Graph,
+        creation_pc: u32,
+    ) -> Option<ClassSelfBinding> {
+        let code = method.code.as_ref()?;
+        let creation = instructions.iter().position(|i| i.offset == creation_pc)?;
+        if instructions[creation]
+            .name
+            .strip_prefix("wide.")
+            .unwrap_or(&instructions[creation].name)
+            != "defineclasswithbuffer"
+        {
+            return None;
+        }
+        let mut previous_block = graph
+            .blocks
+            .iter()
+            .position(|b| b.instructions.contains(&creation))?;
+        let mut class_in_acc = true;
+        let mut class_registers = BTreeSet::new();
+        // A fixed budget keeps this a local publication certificate, not delayed
+        // capture analysis. No callback, property access or escape is traversed.
+        for (index, i) in instructions.iter().enumerate().skip(creation + 1).take(32) {
+            let block = graph
+                .blocks
+                .iter()
+                .position(|b| b.instructions.contains(&index))?;
+            if graph
+                .throw_sites
+                .iter()
+                .any(|site| site.target == crate::exception::Dispatch::Handler(i.offset))
+            {
+                return None;
+            }
+            if block != previous_block {
+                let predecessors: Vec<_> = graph
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, b)| b.successors.contains(&block).then_some(index))
+                    .collect();
+                if predecessors != [previous_block]
+                    || graph.blocks[previous_block].successors != [block]
+                {
+                    return None;
+                }
+                previous_block = block;
+            }
+            let operand = |n| u32::try_from(i.operand(n).ok()?).ok();
+            let local = |n| operand(n).filter(|&r| r < code.num_vregs);
+            match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+                "nop" => {}
+                "sta" | "mov" => {
+                    let target = local(0)?;
+                    let is_class = if i.name == "sta" || i.name == "wide.sta" {
+                        class_in_acc
+                    } else {
+                        class_registers.contains(&local(1)?)
+                    };
+                    if is_class {
+                        class_registers.insert(target);
+                    } else {
+                        class_registers.remove(&target);
+                    }
+                }
+                "lda" => class_in_acc = class_registers.contains(&local(0)?),
+                "stlexvar" if class_in_acc => {
+                    let (depth, slot) = (operand(0)?, operand(1)?);
+                    let frame = self
+                        .frames
+                        .get(self.frames.len().checked_sub(depth as usize + 1)?)?;
+                    if frame.owner != method.offset
+                        || slot >= frame.size
+                        || frame.slots.get(&slot).copied().unwrap_or(HOLE) != HOLE
+                    {
+                        return None;
+                    }
+                    let allocation_block = graph.blocks.iter().position(|b| {
+                        instructions[b.instructions.clone()]
+                            .iter()
+                            .any(|i| i.offset == frame.site)
+                    })?;
+                    // Include exceptional re-entry: a handler can pop a frame and
+                    // revisit its allocation even with no normal CFG back edge.
+                    if discovery_block_in_cycle(graph, allocation_block) {
+                        return None;
+                    }
+                    return Some(ClassSelfBinding {
+                        owner_method: frame.owner,
+                        environment_offset: frame.site,
+                        slot,
+                        initialization_offset: i.offset,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn storage_cost(&self) -> usize {
+        self.frames.len() + self.frames.iter().map(|f| f.slots.len()).sum::<usize>()
+    }
+    pub fn facts(&self) -> Vec<CaptureEnvironment> {
+        self.frames
+            .iter()
+            .map(|f| CaptureEnvironment {
+                owner_method: f.owner,
+                allocation_pc: f.site,
+                size: f.size,
+                initialized_slots: f
+                    .slots
+                    .iter()
+                    .filter_map(|(&slot, &kind)| (kind == VALUE).then_some(slot))
+                    .collect(),
+            })
+            .collect()
+    }
     pub fn environments(&self) -> Vec<(u32, u32)> {
         self.frames.iter().map(|f| (f.owner, f.site)).collect()
     }
+}
+
+/// Auditable origin only; constructing this value cannot certify a capture.
+#[derive(Clone, Debug, Serialize)]
+pub struct ClassSelfBinding {
+    pub owner_method: u32,
+    pub environment_offset: u32,
+    pub slot: u32,
+    pub initialization_offset: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -124,6 +281,7 @@ pub struct Recovery {
     pub slots: Vec<Slot>,
     pub environment_count: usize,
     pub captures: BTreeMap<u32, Capture>,
+    pub derived_classes: BTreeSet<u32>,
 }
 
 fn relevant(name: &str) -> bool {
@@ -132,6 +290,8 @@ fn relevant(name: &str) -> bool {
         "stmodulevar"
             | "ldlocalmodulevar"
             | "definefunc"
+            | "definemethod"
+            | "defineclasswithbuffer"
             | "newlexenv"
             | "newlexenvwithname"
             | "poplexenv"
@@ -164,6 +324,17 @@ pub fn recover_with_capture(
         return Ok(result);
     }
     let code = method.code.as_ref().context("no code")?;
+    let block_at: BTreeMap<_, _> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, b)| (b.offset, index))
+        .collect();
+    let throw_targets: BTreeMap<_, _> = graph
+        .throw_sites
+        .iter()
+        .map(|s| (s.origin_pc, s.target))
+        .collect();
     let mut entries = vec![None; graph.blocks.len()];
     entries[0] = Some(State::entry(capture));
     let mut queue = VecDeque::from([0]);
@@ -178,6 +349,22 @@ pub fn recover_with_capture(
         );
         let mut state = entries[index].as_ref().unwrap().clone();
         for i in &instructions[graph.blocks[index].instructions.clone()] {
+            if let Some(crate::exception::Dispatch::Handler(pc)) = throw_targets.get(&i.offset) {
+                let successor = *block_at.get(pc).context("exception handler block")?;
+                // A failed RHS never commits its destination. Shared bindings
+                // remain references; only the accumulator receives the exception.
+                let mut exceptional = state.clone();
+                exceptional.acc = VALUE;
+                let changed = if let Some(entry) = &mut entries[successor] {
+                    entry.join(&exceptional)?
+                } else {
+                    entries[successor] = Some(exceptional);
+                    true
+                };
+                if changed && queued.insert(successor) {
+                    queue.push_back(successor);
+                }
+            }
             step(
                 method.offset,
                 code,
@@ -215,7 +402,17 @@ pub fn recover_with_capture(
         };
         for i in &instructions[block.instructions.clone()] {
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-            if name == "definefunc" {
+            if name == "defineclasswithbuffer"
+                && state.register(u32::try_from(
+                    i.operands.last().context("class base")?.value,
+                )?) == VALUE
+            {
+                result.derived_classes.insert(i.offset);
+            }
+            if matches!(
+                name,
+                "definefunc" | "definemethod" | "defineclasswithbuffer"
+            ) {
                 result.captures.insert(
                     i.offset,
                     Capture {
@@ -433,7 +630,7 @@ fn step(
             return Ok(Some(vec![]));
         }
         "ldhole" => {
-            state.acc = HOLE;
+            state.acc = BASE_HOLE;
             return Ok(Some(vec![]));
         }
         "mov" | "sta" => {
@@ -461,6 +658,15 @@ fn step(
                 Some(vec![])
             });
         }
+        "defineclasswithbuffer" => {
+            let base = u32::try_from(i.operands.last().context("class base register")?.value)?;
+            ensure!(
+                !validate || matches!(state.register(base), BASE_HOLE | VALUE),
+                "unsupported_class_heritage: base must be a proven public value or explicit Hole sentinel"
+            );
+            state.acc = VALUE;
+            return Ok(None);
+        }
         "throw.undefinedifhole" | "throw.undefinedifholewithname" => {
             let tested = if name == "throw.undefinedifhole" {
                 state.register(index(0)?)
@@ -468,7 +674,7 @@ fn step(
                 state.acc
             };
             ensure!(
-                !validate || tested & HOLE == 0,
+                !validate || tested & (HOLE | BASE_HOLE) == 0,
                 "unresolved_tdz_check: value can still be Hole"
             );
             return Ok(Some(vec![]));
@@ -494,7 +700,10 @@ fn step(
         }
         if name.contains("range") {
             ensure!(
-                matches!(name, "callrange" | "callthisrange" | "newobjrange"),
+                matches!(
+                    name,
+                    "callrange" | "callthisrange" | "newobjrange" | "supercallthisrange"
+                ),
                 "unsupported_lexical_range: cannot prove implicit register reads for {}",
                 i.name
             );
@@ -519,4 +728,399 @@ fn step(
         state.acc = VALUE;
     }
     Ok(None)
+}
+
+/// Public slot initialization facts never contain VM values or copied bindings.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureEnvironment {
+    pub owner_method: u32,
+    pub allocation_pc: u32,
+    pub size: u32,
+    pub initialized_slots: Vec<u32>,
+}
+
+pub(crate) struct Discovery {
+    pub unsafe_module_slots: BTreeSet<u32>,
+    pub captures: BTreeMap<u32, (Capture, crate::module::State)>,
+    pub derived_classes: BTreeSet<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiscoveryState {
+    lexical: State,
+    initialized: BTreeSet<u32>,
+}
+impl DiscoveryState {
+    fn join(&mut self, other: &Self) -> Result<bool> {
+        let before = self.clone();
+        self.lexical.join(&other.lexical)?;
+        self.initialized.retain(|s| other.initialized.contains(s));
+        Ok(*self != before)
+    }
+}
+
+/// Discovery deliberately has its own effect contract. The lowering recovery's
+/// default accumulator transfer is not evidence about an unknown VM operation.
+pub(crate) fn discover(
+    method: &Method,
+    instructions: &[Instruction],
+    graph: &Graph,
+    capture: &Capture,
+    module: &crate::module::State,
+    visits: &mut usize,
+) -> Result<Discovery> {
+    let code = method.code.as_ref().context("no code")?;
+    let block_at: BTreeMap<_, _> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(n, b)| (b.offset, n))
+        .collect();
+    let targets: BTreeMap<_, _> = graph
+        .throw_sites
+        .iter()
+        .map(|s| (s.origin_pc, s.target))
+        .collect();
+    let mut entries = vec![None; graph.blocks.len()];
+    entries[0] = Some(DiscoveryState {
+        lexical: State::entry(capture),
+        initialized: module.initialized.clone(),
+    });
+    let mut queue = VecDeque::from([0]);
+    let mut queued = BTreeSet::from([0]);
+    let transfer = |state: &mut DiscoveryState, i: &Instruction| -> Result<()> {
+        ensure!(
+            crate::effects::discovery_effect(i) != crate::effects::Effect::Unproven,
+            "NEEDS_CONTEXT: unproven discovery opcode {} at 0x{:x}",
+            i.name,
+            i.offset
+        );
+        let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+        if matches!(name, "ldlocalmodulevar" | "stmodulevar") {
+            let slot = u32::try_from(i.operand(0)?)?;
+            ensure!(
+                module.slots.contains(&slot),
+                "invalid_local_module_slot: {slot}"
+            );
+            if name == "ldlocalmodulevar" {
+                state.lexical.acc = if state.initialized.contains(&slot) {
+                    VALUE
+                } else {
+                    VALUE | HOLE
+                };
+            } else if state.lexical.acc == VALUE {
+                state.initialized.insert(slot);
+            } else {
+                state.initialized.remove(&slot);
+            }
+            return Ok(());
+        }
+        if name == "ldexternalmodulevar" {
+            state.lexical.acc = VALUE | HOLE;
+            return Ok(());
+        }
+        if matches!(
+            name,
+            "throw.undefinedifhole" | "throw.undefinedifholewithname"
+        ) {
+            if name == "throw.undefinedifhole" {
+                let reg = u32::try_from(i.operand(0)?)?;
+                let value = state.lexical.register(reg);
+                ensure!(
+                    value & ENV == 0 && value & VALUE != 0,
+                    "NEEDS_CONTEXT: always-throwing/internal TDZ guard"
+                );
+                state.lexical.set_register(reg, VALUE);
+            } else {
+                ensure!(
+                    state.lexical.acc & ENV == 0 && state.lexical.acc & VALUE != 0,
+                    "NEEDS_CONTEXT: always-throwing/internal TDZ guard"
+                );
+                state.lexical.acc = VALUE;
+            }
+            return Ok(());
+        }
+        // Validate reads on every transfer; only explicitly contracted writes
+        // may reach step's generic public-value transfer.
+        step(
+            method.offset,
+            code,
+            i,
+            &mut state.lexical,
+            true,
+            &mut BTreeSet::new(),
+        )?;
+        Ok(())
+    };
+    while let Some(index) = queue.pop_front() {
+        queued.remove(&index);
+        let mut state = entries[index].as_ref().unwrap().clone();
+        for i in &instructions[graph.blocks[index].instructions.clone()] {
+            *visits += 1;
+            ensure!(*visits <= 50_000_000, "context_instruction_budget");
+            if let Some(crate::exception::Dispatch::Handler(pc)) = targets.get(&i.offset) {
+                let next = block_at[pc];
+                let mut exceptional = state.clone();
+                exceptional.lexical.acc = VALUE;
+                let changed = if let Some(entry) = &mut entries[next] {
+                    entry.join(&exceptional)?
+                } else {
+                    entries[next] = Some(exceptional);
+                    true
+                };
+                if changed && queued.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+            transfer(&mut state, i)?;
+            let state_cost = state.lexical.registers.len()
+                + state.lexical.frames.len()
+                + state
+                    .lexical
+                    .frames
+                    .iter()
+                    .map(|f| f.slots.len())
+                    .sum::<usize>()
+                + state.initialized.len();
+            ensure!(
+                state_cost.saturating_mul(graph.blocks.len()) <= 1_000_000,
+                "context_state_memory_budget"
+            );
+        }
+        for &next in &graph.blocks[index].successors {
+            let changed = if let Some(entry) = &mut entries[next] {
+                entry.join(&state)?
+            } else {
+                entries[next] = Some(state.clone());
+                true
+            };
+            if changed && queued.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    let mut result = Discovery {
+        unsafe_module_slots: BTreeSet::new(),
+        captures: BTreeMap::new(),
+        derived_classes: BTreeSet::new(),
+    };
+    let mut snapshot_cost = 0usize;
+    let mut unsafe_environments = BTreeSet::new();
+    let mut unsafe_module_slots = BTreeSet::new();
+    for (index, block) in graph.blocks.iter().enumerate() {
+        let Some(mut state) = entries[index].clone() else {
+            continue;
+        };
+        for i in &instructions[block.instructions.clone()] {
+            *visits += 1;
+            ensure!(*visits <= 50_000_000, "context_instruction_budget");
+            let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            if name == "stlexvar" && state.lexical.acc != VALUE {
+                let f = state
+                    .lexical
+                    .frame(u32::try_from(i.operand(0)?)?, u32::try_from(i.operand(1)?)?)?;
+                unsafe_environments.insert((f.owner, f.site));
+            }
+            if name == "stmodulevar" && state.lexical.acc != VALUE {
+                unsafe_module_slots.insert(u32::try_from(i.operand(0)?)?);
+            }
+            if matches!(name, "definefunc" | "defineclasswithbuffer") {
+                if name == "defineclasswithbuffer"
+                    && state.lexical.register(u32::try_from(
+                        i.operands.last().context("class base")?.value,
+                    )?) == VALUE
+                {
+                    result.derived_classes.insert(i.offset);
+                }
+                snapshot_cost += state.lexical.frames.len()
+                    + state
+                        .lexical
+                        .frames
+                        .iter()
+                        .map(|f| f.slots.len())
+                        .sum::<usize>()
+                    + state.initialized.len()
+                    + module.slots.len();
+                ensure!(snapshot_cost <= 1_000_000, "context_snapshot_memory_budget");
+                let mut child_module = module.clone();
+                child_module.initialized = state.initialized.clone();
+                result.captures.insert(
+                    i.offset,
+                    (
+                        Capture {
+                            frames: state.lexical.frames.clone(),
+                        },
+                        child_module,
+                    ),
+                );
+            }
+            if matches!(name, "newlexenv" | "newlexenvwithname")
+                && discovery_block_in_cycle(graph, index)
+            {
+                unsafe_environments.insert((method.offset, i.offset));
+            }
+            transfer(&mut state, i)?;
+        }
+    }
+    result.captures.retain(|_, (capture, module)| {
+        module
+            .initialized
+            .retain(|s| !unsafe_module_slots.contains(s));
+        capture
+            .environments()
+            .iter()
+            .all(|e| !unsafe_environments.contains(e))
+    });
+    result.unsafe_module_slots = unsafe_module_slots;
+    Ok(result)
+}
+
+impl Serialize for Capture {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.facts().serialize(serializer)
+    }
+}
+
+// Exception handlers can re-enter an allocation after its frame was popped.
+// Such edges participate in discovery lifetime proofs, not only normal CFG flow.
+fn discovery_block_in_cycle(graph: &Graph, start: usize) -> bool {
+    let mut pending = vec![start];
+    let mut seen = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        let block = &graph.blocks[index];
+        let end = graph.blocks.get(index + 1).map_or(u32::MAX, |b| b.offset);
+        let mut successors = block.successors.clone();
+        for site in &graph.throw_sites {
+            if site.origin_pc >= block.offset
+                && site.origin_pc < end
+                && let crate::exception::Dispatch::Handler(pc) = site.target
+                && let Some(next) = graph.blocks.iter().position(|b| b.offset == pc)
+            {
+                successors.push(next);
+            }
+        }
+        for next in successors {
+            if next == start {
+                return true;
+            }
+            pending.push(next);
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod class_self_tests {
+    use super::*;
+    use crate::{cfg::Block, exception::Dispatch, isa::Isa};
+
+    #[test]
+    fn certificate_is_class_private_and_rejects_foreign_mixed_internal_or_repeated_frames() {
+        let method = Method {
+            offset: 42,
+            name: "owner".into(),
+            class_name: "record".into(),
+            index_data: 0,
+            debug_info_offset: None,
+            annotations: vec![],
+            code: Some(Code {
+                num_vregs: 1,
+                num_args: 3,
+                bytes: vec![9, 1, 112, 97, 0, 53, 0, 1, 0, 0, 0, 0, 0, 0, 61, 0, 101],
+                tries: vec![],
+            }),
+        };
+        let instructions = Isa::load()
+            .unwrap()
+            .decode(&method.code.as_ref().unwrap().bytes)
+            .unwrap();
+        // Successful fallthrough after a MayThrow class instruction is legitimate.
+        let graph = Graph {
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    instructions: 0..4,
+                    successors: vec![1],
+                },
+                Block {
+                    offset: 14,
+                    instructions: 4..6,
+                    successors: vec![],
+                },
+            ],
+            throw_sites: vec![],
+        };
+        let capture = Capture {
+            frames: vec![Frame {
+                owner: 42,
+                site: 0,
+                size: 1,
+                slots: BTreeMap::new(),
+            }],
+        };
+        let (certified, origins) = capture.for_class(&method, &instructions, &graph, 5);
+        assert_eq!(origins.len(), 1);
+        assert_eq!(certified.facts()[0].initialized_slots, vec![0]);
+        assert!(capture.facts()[0].initialized_slots.is_empty());
+        for return_opcode in [100, 101] {
+            let mut bytes = method.code.as_ref().unwrap().bytes.clone();
+            bytes.insert(14, return_opcode);
+            let early_return = Isa::load().unwrap().decode(&bytes).unwrap();
+            let early_return_graph = Graph::build(&early_return).unwrap();
+            let (unchanged, origins) =
+                capture.for_class(&method, &early_return, &early_return_graph, 5);
+            assert!(origins.is_empty());
+            assert!(unchanged.facts()[0].initialized_slots.is_empty());
+        }
+        for kind in [VALUE, VALUE | HOLE, ENV, BASE_HOLE] {
+            let mut changed = capture.clone();
+            changed.frames[0].slots.insert(0, kind);
+            let (_, origins) = changed.for_class(&method, &instructions, &graph, 5);
+            assert!(origins.is_empty());
+        }
+        let mut foreign = capture.clone();
+        foreign.frames[0].owner = 7;
+        assert!(
+            foreign
+                .for_class(&method, &instructions, &graph, 5)
+                .1
+                .is_empty()
+        );
+        let mut handler_entry = graph.clone();
+        handler_entry.throw_sites.push(crate::cfg::ThrowSite {
+            origin_pc: 5,
+            target: Dispatch::Handler(14),
+        });
+        assert!(
+            capture
+                .for_class(&method, &instructions, &handler_entry, 5)
+                .1
+                .is_empty()
+        );
+        let mut exception_cycle = graph.clone();
+        exception_cycle.throw_sites.push(crate::cfg::ThrowSite {
+            origin_pc: 16,
+            target: Dispatch::Handler(0),
+        });
+        assert!(
+            capture
+                .for_class(&method, &instructions, &exception_cycle, 5)
+                .1
+                .is_empty()
+        );
+        let mut normal_cycle = graph.clone();
+        normal_cycle.blocks[1].successors.push(0);
+        assert!(
+            capture
+                .for_class(&method, &instructions, &normal_cycle, 5)
+                .1
+                .is_empty()
+        );
+    }
 }
