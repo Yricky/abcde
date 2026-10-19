@@ -1,0 +1,147 @@
+export type FileSession = {
+  id: string;
+  name: string;
+  kind: "hap" | "abc" | "index";
+  size: number;
+  path: string;
+};
+export type Scope = { session: string; entry?: number };
+export type Page<T> = {
+  items: T[];
+  total: number;
+  offset: number;
+  limit: number;
+};
+export type Entry = {
+  index: number;
+  name: string;
+  size: number;
+  compressed_size: number;
+  compression: number;
+  is_directory: boolean;
+};
+export type ModuleBrief = {
+  id: string;
+  name: string;
+  directory: string;
+  method_count: number;
+};
+export type MethodBrief = {
+  id: string;
+  name: string;
+  class_name: string;
+  offset: number;
+  kind: string;
+  no_code: boolean;
+};
+export type ModuleDetail = ModuleBrief & {
+  source: string | null;
+  diagnostic: string | null;
+  imports: string[];
+  exports: unknown;
+  fields: unknown[];
+  methods: MethodBrief[];
+};
+export type MethodDetail = {
+  method: MethodBrief;
+  text: string;
+  language: "javascript" | "plaintext" | "json";
+  diagnostic: string | null;
+  metadata: unknown;
+};
+export type HapDetail = {
+  entry_count: number;
+  config: unknown | null;
+  profile: unknown | null;
+  certificates: unknown[];
+  sign_blocks: unknown | null;
+  code_sign: "unimplemented";
+};
+export type AbcDetail = {
+  version: number[];
+  file_size: number;
+  checksum: number;
+  class_count: number;
+  method_count: number;
+  header: unknown;
+};
+export type Checksum = { stored: number; computed: number; matches: boolean };
+export type SearchHit = { method: MethodBrief; text: string; pc?: number };
+export type SearchPage = Page<SearchHit> & {
+  complete: boolean;
+  skipped_references: number;
+  skipped_methods: number;
+  diagnostics: { method: MethodBrief; pc?: number; message: string }[];
+};
+export type ResourceBrief = {
+  id: number;
+  name: string;
+  type: string;
+  variant_count: number;
+};
+export type ResourcePage = Page<ResourceBrief> & {
+  version: string;
+  groups: string[];
+  types: string[];
+};
+export type ResourceDetail = {
+  id: number;
+  name: string;
+  type: string;
+  variants: {
+    qualifier: string;
+    value: string;
+    raw: number[];
+    range: unknown;
+    media: { status: string; path: string | null; entry: number | null } | null;
+  }[];
+};
+export type ResourceMatrixRow = {
+  id: number;
+  name: string;
+  variants: { qualifier: string; value: string; media_entry: number | null }[];
+};
+export type ResourceMatrixPage = Page<ResourceMatrixRow> & {
+  type: string;
+  types: string[];
+  counts: Record<string, number>;
+  groups: string[];
+};
+export type Pagination = { query?: string; offset?: number; limit?: number };
+export type Operations = {
+  open: { args: { path: string }; result: FileSession };
+  sessions: { args: Record<string, never>; result: FileSession[] };
+  close: { args: { session: string }; result: null };
+  hap: { args: Scope; result: HapDetail };
+  entries: { args: Scope & Pagination; result: Page<Entry> };
+  abc: { args: Scope; result: AbcDetail };
+  modules: { args: Scope & Pagination; result: Page<ModuleBrief> };
+  module: { args: Scope & { record: string }; result: ModuleDetail };
+  methods: {
+    args: Scope & Pagination & { record?: string };
+    result: Page<MethodBrief>;
+  };
+  method: {
+    args: Scope & { method: string; view: "asm" | "source" | "debug" };
+    result: MethodDetail;
+  };
+  search: {
+    args: Scope &
+      Pagination & {
+        query: string;
+        kind: "method" | "string";
+        case_sensitive?: boolean;
+      };
+    result: SearchPage;
+  };
+  checksum: { args: Scope; result: Checksum };
+  resources: {
+    args: Scope & Pagination & { type?: string };
+    result: ResourcePage;
+  };
+  resource_matrix: {
+    args: Scope & Pagination & { type?: string };
+    result: ResourceMatrixPage;
+  };
+  resource: { args: Scope & { resource: number }; result: ResourceDetail };
+};

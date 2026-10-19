@@ -1,0 +1,33 @@
+[package]
+name = "abcdecoder-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "abcdecoder"
+path = "src/main.rs"
+
+[dependencies]
+abcde = { package = "abcde-core", path = "../core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum = "0.8"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+rfd = "=0.16.0"
+tempfile = "3"
+rust-embed = { version = "8", features = ["debug-embed"] }
+mime_guess = "2"
+base64 = "0.22"
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSRunLoop"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+dispatch2 = "0.3"

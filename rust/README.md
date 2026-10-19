@@ -1,6 +1,36 @@
 # Rust ABC → Oxc 反编译链路
 
-独立 Rust library + CLI，当前版本 0.11.0。直接读取 ABC 或 HAP 中的 ABC，将支持的方法体和 ESM 初始化恢复为 JavaScript；现有 Kotlin 工程无需改动，也不需要 Gradle。
+字节源验证命令：
+
+```sh
+cargo build --locked --manifest-path rust/Cargo.toml -p abcde-core --target wasm32-unknown-unknown
+cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example source_probe -- /path/to/sample.abc
+cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example source_probe -- /path/to/sample.hap
+cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example dialog_probe
+```
+
+`source_probe` 输出读取次数、字节量和耗时，不输出私有模块源码。`dialog_probe` 从主线程打开原生文件选择框，后台请求线程收到选择/取消结果后输出 JSON。 macOS 主线程在对话框结束后继续处理 AppKit 事件，避免取消后的窗口清理停住；`cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example dialog_event_loop_probe` 验证空闲期间原生主队列和退出仍可响应。自动化尚未验证实际选择操作，编译通过不等于该项验收通过。
+
+Rust workspace，当前版本 0.11.0。直接读取 ABC 或 HAP 中的 ABC，将支持的方法体和 ESM 初始化恢复为 JavaScript；现有 Kotlin 工程无需改动，也不需要 Gradle。
+
+当前拆分为 `core`（lib 名仍为 `abcde`）、`cli`（可执行文件仍为 `abcde`）和 `server-app`。`core` 接受不强制 Send/Sync 的 `ByteSource`，包含 HAP、旧布局及 RestoolV2 资源索引与 ABC/Oxc 纯逻辑，已通过完整 WASM 编译。CLI 默认构建命令保持不变。
+
+Web 已接入实际 Rust 服务：服务端路径打开 HAP/ABC/index，浏览目录、配置、证书、模块、方法和资源；只读 Monaco 展示恢复源码、反汇编和 Debug 信息。保持已确认的 Compose 标签页与页面内导航，不增加全局顶栏/侧栏。恢复失败显示真实诊断，完整源码和方法片段不混算。`check_code_sign` 仍明确未实现。
+
+在仓库根目录构建并启动：
+
+```sh
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
+cargo build --locked --release --manifest-path rust/Cargo.toml -p abcdecoder-server
+rust/target/release/abcdecoder
+```
+
+浏览器访问 `http://127.0.0.1:16566/`。程序内嵌前端资源，运行时无需 Node/JVM；端口占用时退出报错。开发方式见 [web/README.md](../web/README.md)。原生文件选择框已接线，但实际选择/取消的 macOS 人工验收仍待完成；可直接使用路径打开。
+
+服务以一个后台线程持有纯 core 对象，队列上限 16、保留 128 个完成任务；源文件变化使缓存结果失效。压缩 HAP 条目按需流式落临时文件，关闭或取消回收，崩溃遗留文件在下次解压时按所有者标记与锁清理。取消是协作式的：解析/反编译/解压需等当前 core 调用返回，搜索逐方法检查，checksum 逐次读取检查。 字符串搜索对无法解码的方法/引用保留有界诊断并明确标注结果不完整，继续返回可读取的匹配项；不将无效 UTF-16 静默替换成源码。
+
+RestoolV2 当前明确支持 `6.1.0.003`，其他 V2 版本明确拒绝。V2 元数据索引采用 128 MiB 保守分配预算，单项及变体/name 查询采用 64 MiB 结果预算；超限返回明确错误。它与 Kotlin 旧布局使用不同解码器，名称和值按范围读取；真实样本全部 17,613 个 ID、203,249 个变体与独立布局读取程序逐项摘要一致。新增 ABC 结构查询位于 `core/src/browse/`，包括 header/index/foreign、注解/proto、literal/debug/LNP、反汇编展示、范围遍历和流式 Adler-32 校验。接口与验证边界见 API 对齐清单。
 
 ```text
 HAP / ABC
@@ -133,7 +163,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 尚未验证的 opcode、异常区域和活跃隐藏参数会产生明确错误，包含方法、指令名和偏移，不输出伪运行时辅助函数或空实现。暂不做 minify：压缩不能代替语义恢复。
 
-字符串目前拒绝未配对 UTF-16 surrogate，不会静默替换；支持 NUL 和配对 surrogate。尚未校验 ABC Adler-32 checksum。输入有大小/计数限制：单 ABC 512 MiB、方法总数 100 万、单方法解码 100 万条指令、CFG 4,096 块、寄存器帧 65,536 槽，以及按输入大小 4 倍计费的解析分配预算。超过限制会显式报错；这些是工程限制，不是 ABC 格式上限。
+字符串目前拒绝未配对 UTF-16 surrogate，不会静默替换；支持 NUL 和配对 surrogate。打开时不强制扫描校验 ABC Adler-32；浏览 API/Web 可显式分块校验。输入有大小/计数限制：单 ABC 512 MiB、方法总数 100 万、单方法解码 100 万条指令、CFG 4,096 块、寄存器帧 65,536 槽，以及按输入大小 4 倍计费的解析分配预算。超过限制会显式报错；这些是工程限制，不是 ABC 格式上限。
 
 ## 扫描报告与真实包结果
 
@@ -169,8 +199,8 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 ## 验证与后续实现
 
 ```sh
-cargo test --locked --manifest-path rust/Cargo.toml
-cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo test --workspace --locked --manifest-path rust/Cargo.toml
+cargo clippy --workspace --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path rust/Cargo.toml --check
 
 # 可选的真实 ABC 解码回归；默认测试不需要下载私有 HAP
@@ -341,3 +371,27 @@ Rust 0.8.0 将上下文发现从完整函数生成中分离，使用同一 HAP/A
 新的首失败分布中，类体捕获初始化未证明为 2,308 个 record，未知 home object 为 1,862 个。后续应优先研究类自引用和延迟初始化捕获，再单独恢复 getter/setter 安装所需的名称前缀、属性描述符及键转换语义。计数仍以完整模块文件为准，不将 429 个方法创建实例重复加入覆盖率。上下文发现命令继续保守拒绝未证明的 method 协议，不因模块生成支持而扩大上下文证明范围。
 
 聚合数据和源码哈希见普通方法创建报告。本轮没有恢复 TypeScript 类型，也未进行全包 Ark VM 差分执行。
+
+## 第十一阶段：类自引用捕获（2026-10-19）
+
+支持类创建后立即写入自身词法槽位的模式。证明窗口最多 32 条指令，只允许本地寄存器复制和 nop，要求最终写入的是同一个新建类、目标是当前方法拥有的未初始化槽位，且窗口没有其他控制流入口。调用、属性访问、逃逸、分支、返回、环境变化及异常入口均终止证明；环境分配处的普通或异常循环也会拒绝。
+
+该证明只提供给此类的构造器和成员，实际槽位写入仍发生在原指令位置。构造器/成员内的嵌套闭包可继续使用共享绑定，后续重新赋值仍可见。普通闭包、其他未初始化槽位和通用上下文发现保持原有检查；继承创建失败时不会提前初始化槽位。
+
+| 同一 HAP 指标 | 0.10.0 | 0.11.0 |
+| --- | ---: | ---: |
+| 完整模块文件 / 全部 record | 6,814 / 25,607 | 8,774 / 25,607 |
+| 完整模块覆盖率 | 26.61% | 34.26% |
+| 新增完整模块 / 旧成功模块回退 | — | 1,960 / 0 |
+| 本轮实际落盘且核验的 `.mjs` 及配套 IR | — | 8,774 |
+| 含类自引用证明的成功模块 / 证明实例 | — | 2,018 / 2,095 |
+| 方法级回归成功数 | 228,554 | 228,558 |
+| 旧成功方法回退 / Oxc 校验失败 | — | 0 / 0 |
+
+完整模块数增加 28.76%。2,018 个带证明的模块中包括 58 个此前已经成功的模块，因此证明实例和带证明的模块数都不等于新增完整模块数。类体捕获初始化的直接首失败从 2,308 降至 96；一个表面上符合立即写入模式、实际读取另一个外层未初始化槽位的真实负例仍被拒绝。
+
+211 项测试通过、两个外部探针默认忽略，Clippy、格式检查及独立规格和正确性审查通过。新增测试覆盖构造器/实例与静态方法/嵌套闭包的类自引用、递归构造、共享重绑定、多次调用的环境独立、继承创建失败、别名与宽指令，以及提前返回等证明边界。3 个新增真实模块原样执行通过，共加载 5 次，验证静态工厂构造自身、静态状态共享修改、独立模块环境、属性读取顺序和异常身份；未改写源码或模拟依赖/全局变量。
+
+当前主要首失败为依赖未验证 5,847、异常控制流 2,167、方法 home object 未证明 1,862、类体 super 协议 1,598、内部值 1,312，以及派生控制流等限制。下一阶段宜按完整模块收益继续拆分 home object / getter-setter 安装和异常控制流；通用延迟捕获仍需要独立的时序证明。
+
+聚合数据和源码哈希见类自引用捕获报告。全部生成文件及逐项明细保存在仓库外。完整模块输出不保证其所有依赖均可恢复或脱离原平台运行；未恢复原始 TypeScript 类型，也未进行全包 Ark VM 差分执行。

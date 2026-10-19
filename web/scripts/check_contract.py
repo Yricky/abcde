@@ -1,0 +1,167 @@
+"""Browser contract regression; API responses are deliberately mocked, never production data."""
+import argparse
+import json
+import re
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--url', default='http://127.0.0.1:5173')
+    parser.add_argument('--out', default='/tmp/abcdecoder-contract')
+    args = parser.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tasks, requests, cancelled, closed, errors = {}, [], [], [], []
+    changed = False
+    serial = 0
+    method = dict(id='100', name='render', class_name='record/One', offset=100, kind='method', no_code=False)
+    modules = [dict(id=f'record/{i}', name=f'Record{i}', directory='record', method_count=2) for i in range(101)]
+    entries = [dict(index=i, name=f'assets/file{i}.txt', size=20, compressed_size=10, compression=8, is_directory=False) for i in range(101)]
+    entries[0]['name'] = 'ets/modules.abc'
+    entries[1]['name'] = 'resources.index'
+    entries[2]['name'] = 'ets/modules.abc'  # duplicate ZIP path must preserve entry identity
+    def page(items, request):
+        offset, limit = request.get('offset', 0), request.get('limit', 100)
+        return dict(items=items[offset:offset+limit], total=len(items), offset=offset, limit=limit)
+    def result(request):
+        op = request['operation']
+        if op == 'open':
+            kind = 'hap' if request['path'].endswith('.hap') else 'abc' if request['path'].endswith('.abc') else 'index'
+            return dict(id=f'session-{request["path"]}', name=request['path'].split('/')[-1], kind=kind, size=4000, path=request['path'])
+        if op == 'close':
+            closed.append(request['session'])
+            return None
+        if op == 'hap':
+            return dict(entry_count=len(entries), config={'app': {'bundleName': 'contract.test'}}, profile=None, certificates=[], sign_blocks=None, code_sign='unimplemented')
+        if op == 'entries':
+            return page([item for item in entries if request.get('query', '') in item['name']], request)
+        if op == 'modules':
+            return page([item for item in modules if request.get('query', '').lower() in item['name'].lower()], request)
+        if op == 'module':
+            item = next(item for item in modules if item['id'] == request['record'])
+            return dict(item, source=None if item['id']=='record/1' else 'export const actual = 42;', diagnostic='unsupported_capture: contract failure' if item['id']=='record/1' else 'intrinsic assumptions: contract diagnostic', imports=['@ohos.test'], exports=[], fields=[], methods=[method])
+        if op == 'methods':
+            return page([method, dict(method,id='200',name='external',no_code=True)], request)
+        if op == 'method':
+            item = dict(method,id=request['method'],no_code=request['method']=='200')
+            return dict(method=item, text='' if item['no_code'] else 'ldai 42' if request['view']=='asm' else '{"debug":true}' if request['view']=='debug' else 'function render() { return 42; }', language='json' if request['view']=='debug' else 'plaintext' if request['view']=='asm' else 'javascript', diagnostic=None, metadata={})
+        if op == 'abc':
+            return dict(version=[13,0,1,0],file_size=4000,checksum=123,class_count=101,method_count=202,header={'magic':'PANDA'})
+        if op == 'checksum':
+            return dict(stored=123,computed=123,matches=True)
+        if op == 'search':
+            return dict(page([] if request['query']=='absent' else [dict(method=method,text='真实引用字符串')],request),complete=request['query']!='partial',skipped_references=1 if request['query']=='partial' else 0,skipped_methods=0,diagnostics=[dict(method=method,pc=4,message='unpaired UTF-16 surrogate')] if request['query']=='partial' else [])
+        if op == 'resources':
+            items=[dict(id=1,name='greeting',type='string',variant_count=4),dict(id=2,name='missing',type='media',variant_count=1)]
+            items=[item for item in items if (not request.get('type') or request['type']==item['type']) and request.get('query','') in item['name']]
+            return dict(page(items,request),version='RestoolV2',groups=['base','ja_JP','es_ES','density=320'],types=['string','media'])
+        if op == 'resource':
+            return dict(id=request['resource'],name='greeting' if request['resource']==1 else 'missing',type='string' if request['resource']==1 else 'media',variants=[dict(qualifier=q,value='こんにちは' if q=='ja_JP' else 'value',raw=[1],range={'start':1,'end':2},media=None if request['resource']==1 else {'status':'not_found','path':'missing.png','entry':None}) for q in (['base','ja_JP','es_ES','density=320'] if request['resource']==1 else ['base'])])
+        raise AssertionError(op)
+    def route(route):
+        nonlocal serial
+        req=route.request
+        path=req.url.split('/api',1)[1]
+        if path=='/dialog':
+            route.fulfill(json={'path':None}); return
+        if path=='/tasks' and req.method=='POST':
+            serial+=1
+            body=req.post_data_json
+            tasks[str(serial)]=body
+            requests.append(body)
+            route.fulfill(status=202,json={'id':str(serial)}); return
+        task_id=path.rsplit('/',1)[-1]
+        body=tasks[task_id]
+        if req.method=='DELETE':
+            cancelled.append(task_id)
+            route.fulfill(json={});return
+        if changed and body.get('session','').endswith('.hap'):
+            route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'source_changed','message':'source updated'}});return
+        if body['operation']=='open' and body['path']=='/bad.abc':
+            route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'unsupported_version','message':'unsupported version 99'}});return
+        if body['operation']=='search' and body['query']=='slow':
+            route.fulfill(json={'id':task_id,'status':'running','progress':{'scanned':10,'total':202}});return
+        route.fulfill(json={'id':task_id,'status':'complete','result':result(body)})
+    with sync_playwright() as p:
+        browser=p.chromium.launch(headless=True)
+        ctx=browser.new_context(viewport={'width':1440,'height':1000})
+        ctx.route(re.compile(re.escape(args.url.rstrip('/')) + r'/api/'),route)
+        view=ctx.new_page()
+        view.on('pageerror',lambda error:errors.append(str(error)))
+        def button(name):return view.get_by_role('button',name=name,exact=True)
+        def tab(name):return view.get_by_role('tab',name=name,exact=True)
+        def open_path(path):
+            button('首页').click();button('打开文件').click();view.get_by_role('textbox',name='文件路径').fill(path);button('打开路径').click()
+        try:
+            view.goto(args.url)
+            expect(button('打开文件')).to_be_visible()
+            expect(view.locator('.app-header,.activity-rail,.navigator,.app-status')).to_have_count(0)
+            button('打开文件').click();button('系统文件选择').click()
+            expect(view.get_by_role('dialog')).to_be_visible()
+            expect(view.get_by_role('textbox',name='文件路径')).to_have_value('')
+            assert not requests
+            view.keyboard.press('Escape')
+            open_path('/bad.abc')
+            expect(view.get_by_role('alert')).to_contain_text('unsupported_version')
+            view.keyboard.press('Escape')
+            open_path('/package.hap')
+            expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
+            expect(view.locator('.hap-file-tree .tree-file')).to_have_count(100)
+            button('下一页').click();expect(view.locator('.hap-file-tree .tree-file')).to_have_count(1)
+            button('上一页').click()
+            button('签名信息').click();expect(view.get_by_text('验签未实现',exact=True)).to_be_visible();button('包文件').click()
+            view.locator('.tree-file').filter(has_text='modules.abc').first.click()
+            expect(view.locator('.tree-leaf')).to_have_count(100)
+            button('下一页').click();expect(view.locator('.tree-leaf')).to_have_count(1)
+            button('上一页').click();view.locator('.tree-leaf').filter(has_text=re.compile('^MRecord0')).first.click()
+            expect(view.locator('.view-lines')).to_contain_text('actual = 42')
+            assert view.locator('.monaco-editor textarea').first.evaluate('(element)=>element.readOnly')
+            view.get_by_text('恢复诊断',exact=True).click();expect(view.locator('.source-diagnostic')).to_contain_text('intrinsic assumptions')
+            expect(view.locator('.document-tab.active')).to_have_css('height','28px')
+            tab('结构信息').click();view.locator('.table-link').filter(has_text='render').click()
+            expect(view.locator('.view-lines')).to_contain_text('ldai 42')
+            tab('调试信息').click();expect(view.locator('.view-lines')).to_contain_text('debug')
+            tab('Record0.mjs').click();view.locator('.table-link').filter(has_text='external').click();expect(view.get_by_text('此方法没有 Code',exact=True)).to_be_visible()
+            tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record1')
+            view.locator('.tree-leaf').filter(has=view.get_by_text('Record1',exact=True)).click()
+            expect(view.get_by_text('没有生成完整源码',exact=True)).to_be_visible()
+            expect(view.locator('.diagnostic')).to_contain_text('unsupported_capture')
+            button('查看结构与方法').click();expect(view.locator('.table-link').filter(has_text='render')).to_be_visible()
+            tab('ets/modules.abc').click();button('ABC 信息').click();expect(view.get_by_text('13.0.1.0',exact=True)).to_be_visible();button('检查校验和').click();expect(view.get_by_text(re.compile('校验和一致'))).to_be_visible()
+            button('搜索方法和字符串').click();view.get_by_role('textbox',name='搜索内容').fill('absent');button('查找').click();expect(view.get_by_text('没有匹配结果',exact=True)).to_be_visible()
+            view.get_by_role('textbox',name='搜索内容').fill('partial');button('查找').click();expect(view.locator('.search-page [role=alert]')).to_contain_text('部分引用无法读取，结果可能不完整');expect(view.locator('.search-result')).to_have_count(1)
+            view.get_by_role('textbox',name='搜索内容').fill('slow');button('查找').click();expect(view.get_by_text('10 / 202',exact=True)).to_be_visible();button('停止').click();expect(view.get_by_role('status')).to_contain_text('操作已取消')
+            view.wait_for_timeout(100)
+            assert cancelled
+            button('返回 package.hap').click();view.locator('.tree-file').filter(has_text='resources.index').click()
+            button('greeting').click();expect(view.locator('.resource-detail')).to_contain_text('こんにちは');expect(view.locator('.resource-detail')).to_contain_text('density=320');expect(view.locator('.resource-detail')).to_contain_text('es_ES')
+            view.locator('.resource-types').get_by_role('button',name='media',exact=True).click();expect(view.locator('.resource-table tbody tr')).to_have_count(1);button('missing').click();expect(view.locator('.resource-detail')).to_contain_text('not_found')
+            assert any(r.get('type')=='media' for r in requests)
+            view.screenshot(path=str(out/'resources.png'))
+            button('返回 package.hap').click();view.locator('.tree-file').filter(has_text='modules.abc').nth(1).click()
+            expect(tab('ets/modules.abc')).to_have_count(2)
+            view.locator('.tree-leaf').first.click();expect(view.locator('.view-lines')).to_contain_text('actual = 42')
+            assert any(r['operation']=='module' and r.get('entry')==2 for r in requests)
+            changed=True
+            tab('结构信息').click();expect(view.get_by_text('文件已经发生变化',exact=True)).to_be_visible();expect(view.locator('.monaco-editor')).to_have_count(0)
+            changed=False
+            button('重新打开文件').click();expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
+            open_path('/one.abc');open_path('/two.index')
+            expect(view.locator('.document-tab')).to_have_count(2)
+            button('关闭标签 resources.index').click();expect(tab('one.abc')).to_have_attribute('aria-selected','true')
+            button('关闭标签 one.abc').click();expect(button('打开文件')).to_be_visible()
+            button('设置').click();button('浅色').click();view.get_by_role('slider',name='代码字号').fill('16');button('完成').click();view.reload();expect(button('打开文件')).to_be_visible();expect(view.locator('html')).to_have_attribute('data-theme','light');button('设置').click();expect(view.get_by_role('slider',name='代码字号')).to_have_value('16')
+            assert not errors,errors
+            assert len(closed)>=3,closed
+            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and pagination','ABC modules pagination and default source','read-only Monaco, view switching, No Code, null source diagnostic','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','standalone cleanup and persisted preferences']}
+            (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
+            print(json.dumps(report,ensure_ascii=False,indent=2))
+        except Exception:
+            view.screenshot(path=str(out/'failure.png'))
+            (out/'failure.txt').write_text(view.locator('body').inner_text())
+            raise
+        finally:browser.close()
+
+if __name__=='__main__':main()

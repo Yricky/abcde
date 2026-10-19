@@ -1,23 +1,17 @@
-[package]
-name = "abcde-rust"
+[workspace]
+members = ["core", "cli", "server-app"]
+resolver = "3"
+default-members = ["cli"]
+
+[workspace.package]
 version = "0.11.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
-description = "Ark ABC decoding and decompilation through Oxc AST"
 publish = false
 
-[lib]
-name = "abcde"
-
-[[bin]]
-name = "abcde"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-oxc = { version = "=0.137.0", features = ["codegen", "semantic"] }
-zip = { version = "4", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
