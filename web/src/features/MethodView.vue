@@ -1,35 +1,40 @@
 <script setup lang="ts">
-import { watch } from "vue";
+import { computed, watch } from "vue";
 import CodeEditor from "../editor/CodeEditor.vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
-import { useTask } from "../api/useTask";
+import type { MethodSection, MethodTabData } from "../app/tabData";
 const props = defineProps<{
-  id: string;
-  workspace: string;
-  entry?: number;
+  data: MethodTabData;
   theme: "dark" | "light";
   fontSize: number;
 }>();
-const mode = defineModel<string>("section", { default: "asm" });
-const task = useTask("method");
-const { data, state, error } = task;
-function load() {
-  void task.execute({
-    session: props.workspace,
-    entry: props.entry,
-    method: props.id,
-    view: mode.value as "asm" | "source" | "debug",
-  });
+const tab = props.data;
+const methodId = tab.tab.object ?? "";
+const current = computed(() => tab.details[tab.section]);
+const data = computed(() => current.value.data.value);
+const state = computed(() => current.value.state.value);
+const error = computed(() => current.value.error.value);
+function load(force = false) {
+  if (force || current.value.state.value === "idle")
+    void current.value.execute({
+      session: tab.tab.workspace,
+      entry: tab.tab.entry,
+      method: methodId,
+      view: tab.section,
+    });
 }
-watch(mode, load, { immediate: true });
+function cancel() {
+  current.value.cancel();
+}
+watch(() => tab.section, () => load(), { immediate: true });
 </script>
 <template>
   <section class="view-fill">
     <div class="page-context">
       <span>{{ data?.method.class_name }}</span
       ><Icon name="chevron" :size="12" /><strong>{{
-        data?.method.name ?? id
+        data?.method.name ?? methodId
       }}</strong
       ><span class="spacer" /><code>{{ data?.method.offset }}</code>
     </div>
@@ -42,9 +47,9 @@ watch(mode, load, { immediate: true });
         ]"
         :key="item.id"
         role="tab"
-        :aria-selected="mode === item.id"
-        :class="{ selected: mode === item.id }"
-        @click="mode = item.id"
+        :aria-selected="tab.section === item.id"
+        :class="{ selected: tab.section === item.id }"
+        @click="tab.section = item.id as MethodSection"
       >
         <Icon :name="item.icon" :size="16" />{{ item.label }}</button
       ><span class="spacer" /><span class="label-muted">{{
@@ -54,11 +59,14 @@ watch(mode, load, { immediate: true });
     <TaskStatus
       :state="state"
       :error="error"
-      @cancel="task.cancel"
-      @retry="load"
+      @cancel="cancel"
+      @retry="load(true)"
     />
     <template v-if="data"
-      ><div v-if="data.method.no_code && mode !== 'debug'" class="empty-state">
+      ><div
+        v-if="data.method.no_code && tab.section !== 'debug'"
+        class="empty-state"
+      >
         <Icon name="link" :size="32" />
         <h2>此方法没有 Code</h2>
         <p>保留方法信息，没有可展示的字节码。</p>
@@ -70,11 +78,19 @@ watch(mode, load, { immediate: true });
         </div>
         <CodeEditor
           v-if="data.text"
-          :key="`${id}:${mode}`"
+          :key="`${methodId}:${tab.section}`"
           :source="data.text"
           :language="data.language === 'json' ? 'json-preview' : data.language"
-          :filename="`${data.method.name}.${mode === 'asm' ? 'asm' : mode === 'debug' ? 'json' : 'js'}`"
-          :model-key="JSON.stringify([workspace, entry, 'method', id, mode])"
+          :filename="`${data.method.name}.${tab.section === 'asm' ? 'asm' : tab.section === 'debug' ? 'json' : 'js'}`"
+          :model-key="
+            JSON.stringify([
+              tab.tab.workspace,
+              tab.tab.entry,
+              'method',
+              methodId,
+              tab.section,
+            ])
+          "
           :theme="theme"
           :font-size="fontSize"
         />

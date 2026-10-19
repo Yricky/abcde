@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from "vue";
 import Icon from "./components/Icon.vue";
 import Modal from "./components/Modal.vue";
 import TaskStatus from "./components/TaskStatus.vue";
@@ -8,7 +15,23 @@ import MethodView from "./features/MethodView.vue";
 import ResourcesView from "./features/ResourcesView.vue";
 import PackageView from "./features/PackageView.vue";
 import AbcView from "./features/AbcView.vue";
-import { savePreference, useWorkspace, type TabKind } from "./app/workspace";
+import {
+  savePreference,
+  useWorkspace,
+  type Tab,
+  type TabKind,
+} from "./app/workspace";
+import {
+  createPackageData,
+  createTabData,
+  disposeTabData,
+  type AbcTabData,
+  type MethodTabData,
+  type ModuleTabData,
+  type PackageTabData,
+  type ResourcesTabData,
+  type TabData,
+} from "./app/tabData";
 import { chooseFile, invalidSessions, runTask } from "./api/client";
 import { useTask } from "./api/useTask";
 const workspace = useWorkspace();
@@ -17,6 +40,7 @@ const {
   sessionId,
   currentHap,
   current,
+  tabs,
   visibleTabs,
   active,
   activeId,
@@ -33,6 +57,61 @@ const dialogError = ref("");
 const closeError = ref("");
 const openTask = useTask("open");
 const { state: openState, error: openError, busy: opening } = openTask;
+const tabData = shallowRef(new Map<string, TabData>());
+const hapData = shallowRef(new Map<string, PackageTabData>());
+
+function setTabData(id: string, data: TabData) {
+  const next = new Map(tabData.value);
+  next.set(id, data);
+  tabData.value = next;
+}
+function ensureTabData(tab?: Tab) {
+  if (!tab) return undefined;
+  let data = tabData.value.get(tab.id);
+  if (!data) {
+    data = createTabData(tab);
+    setTabData(tab.id, data);
+  }
+  return data;
+}
+function forgetTabData(id: string) {
+  const data = tabData.value.get(id);
+  if (!data) return;
+  disposeTabData(data);
+  const next = new Map(tabData.value);
+  next.delete(id);
+  tabData.value = next;
+}
+function ensureHapData(id: string, name: string) {
+  let data = hapData.value.get(id);
+  if (!data) {
+    data = createPackageData({
+      id: `hap:${id}`,
+      workspace: id,
+      kind: "package",
+      label: name,
+    });
+    const next = new Map(hapData.value);
+    next.set(id, data);
+    hapData.value = next;
+  }
+  return data;
+}
+function forgetHapData(id: string) {
+  const data = hapData.value.get(id);
+  if (!data) return;
+  data.dispose();
+  const next = new Map(hapData.value);
+  next.delete(id);
+  hapData.value = next;
+}
+watch(
+  currentHap,
+  (hap) => {
+    if (hap) ensureHapData(hap.id, hap.name);
+  },
+  { immediate: true, flush: "sync" },
+);
 const changed = computed(() =>
   current.value ? invalidSessions[current.value.id] : undefined,
 );
@@ -55,17 +134,35 @@ watch(
   { flush: "post" },
 );
 function open(kind: TabKind, id = "", name?: string) {
-  workspace.openTab(kind, id, undefined, active.value?.entry, name);
+  ensureTabData(
+    workspace.openTab(kind, id, undefined, active.value?.entry, name),
+  );
   workspaceMenu.value = false;
 }
 function openEntry(kind: "abc" | "resources", entry: number, name: string) {
-  workspace.openTab(kind, "", currentHap.value?.id, entry, name);
+  ensureTabData(
+    workspace.openTab(kind, "", currentHap.value?.id, entry, name),
+  );
+}
+function openFrom(tab: Tab, kind: TabKind, id = "", name?: string) {
+  ensureTabData(workspace.openTab(kind, id, tab.workspace, tab.entry, name));
+  workspaceMenu.value = false;
+}
+function openEntryFrom(
+  tab: Tab,
+  kind: "abc" | "resources",
+  entry: number,
+  name: string,
+) {
+  ensureTabData(workspace.openTab(kind, "", tab.workspace, entry, name));
 }
 async function openPath() {
   if (!path.value.trim()) return;
   const result = await openTask.execute({ path: path.value.trim() });
   if (result) {
-    workspace.openFile(result);
+    const tab = workspace.openFile(result);
+    if (tab) ensureTabData(tab);
+    else if (result.kind === "hap") ensureHapData(result.id, result.name);
     modal.value = null;
     path.value = "";
   }
@@ -103,6 +200,11 @@ async function release(id: string) {
   }
 }
 function closeWorkspace(id: string) {
+  for (const tab of workspace.tabs.value.filter(
+    (item) => item.workspace === id,
+  ))
+    forgetTabData(tab.id);
+  forgetHapData(id);
   workspace.closeWorkspace(id);
   void release(id);
   delete invalidSessions[id];
@@ -110,6 +212,7 @@ function closeWorkspace(id: string) {
 function closeTab(id: string) {
   const tab = workspace.tabs.value.find((item) => item.id === id);
   workspace.closeTab(id);
+  forgetTabData(id);
   if (
     tab &&
     opened.value.find((file) => file.id === tab.workspace)?.kind !== "hap" &&
@@ -162,8 +265,11 @@ function keydown(event: KeyboardEvent) {
     event.key.toLowerCase() === "f" &&
     active.value?.kind === "abc"
   ) {
-    event.preventDefault();
-    active.value.section = "search";
+    const data = tabData.value.get(active.value.id);
+    if (data?.kind === "abc") {
+      event.preventDefault();
+      data.section = "search";
+    }
   }
 }
 onMounted(() => window.addEventListener("keydown", keydown));
@@ -306,6 +412,51 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <main class="main-workspace">
+      <!--
+        `tabData` (created below) owns each tab's remote tasks and key view
+        state. `v-show` keeps the per-tab DOM and Monaco instance alive while
+        another tab is active; closing the tab removes both.
+      -->
+      <div
+        v-for="tab in tabs"
+        :key="tab.id"
+        v-show="!home && !changed && activeId === tab.id"
+        class="tab-pane"
+      >
+        <ModuleView
+          v-if="tab.kind === 'module'"
+          :data="tabData.get(tab.id) as ModuleTabData"
+          :theme="theme"
+          :font-size="fontSize"
+          @method="(id, name) => openFrom(tab, 'method', id, name)"
+        />
+        <MethodView
+          v-else-if="tab.kind === 'method'"
+          :data="tabData.get(tab.id) as MethodTabData"
+          :theme="theme"
+          :font-size="fontSize"
+        />
+        <ResourcesView
+          v-else-if="tab.kind === 'resources'"
+          :data="tabData.get(tab.id) as ResourcesTabData"
+        />
+        <PackageView
+          v-else-if="tab.kind === 'package'"
+          :data="tabData.get(tab.id) as PackageTabData"
+          :theme="theme"
+          :font-size="fontSize"
+          @entry="
+            (kind, entry, name) => openEntryFrom(tab, kind, entry, name)
+          "
+          @manifest="openFrom(tab, 'package', 'manifest')"
+        />
+        <AbcView
+          v-else
+          :data="tabData.get(tab.id) as AbcTabData"
+          @module="(id, name) => openFrom(tab, 'module', id, `${name}.mjs`)"
+          @method="(id, name) => openFrom(tab, 'method', id, name)"
+        />
+      </div>
       <section v-if="home" class="home-view">
         <div class="welcome-content">
           <h1>ABCDecoder</h1>
@@ -339,62 +490,10 @@ onBeforeUnmount(() => {
           重新打开文件<Icon name="refresh" :size="16" />
         </button>
       </section>
-      <template v-else-if="active">
-        <ModuleView
-          v-if="active.kind === 'module'"
-          :key="active.id"
-          v-model:section="active.section"
-          :id="active.object!"
-          :workspace="active.workspace"
-          :entry="active.entry"
-          :theme="theme"
-          :font-size="fontSize"
-          @method="(id, name) => open('method', id, name)"
-        />
-        <MethodView
-          v-else-if="active.kind === 'method'"
-          :key="active.id"
-          v-model:section="active.section"
-          :id="active.object!"
-          :workspace="active.workspace"
-          :entry="active.entry"
-          :theme="theme"
-          :font-size="fontSize"
-        />
-        <ResourcesView
-          v-else-if="active.kind === 'resources'"
-          :key="active.id"
-          :workspace="active.workspace"
-          :entry="active.entry"
-          :name="active.label"
-        />
-        <PackageView
-          v-else-if="active.kind === 'package'"
-          :key="active.id"
-          :name="current?.name || ''"
-          :section="active.object"
-          :workspace="active.workspace"
-          :theme="theme"
-          :font-size="fontSize"
-          @entry="openEntry"
-          @manifest="open('package', 'manifest')"
-        />
-        <AbcView
-          v-else
-          :key="active.id"
-          v-model:section="active.section"
-          :workspace="active.workspace"
-          :entry="active.entry"
-          :name="active.label"
-          @module="(id, name) => open('module', id, `${name}.mjs`)"
-          @method="(id, name) => open('method', id, name)"
-        />
-      </template>
       <PackageView
-        v-else-if="currentHap"
+        v-else-if="!active && currentHap"
         :key="currentHap.id"
-        :name="currentHap.name"
-        :workspace="currentHap.id"
+        :data="hapData.get(currentHap.id) as PackageTabData"
         :theme="theme"
         :font-size="fontSize"
         @entry="openEntry"

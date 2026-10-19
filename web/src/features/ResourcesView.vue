@@ -1,64 +1,56 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
 import ResourceCanvas from "../resources/ResourceCanvas.vue";
-import { useTask } from "../api/useTask";
-import type { ResourceMatrix, ResourceMatrixRow } from "../api/types";
-const props = defineProps<{
-  workspace: string;
-  entry?: number;
-  name: string;
-}>();
-const filter = ref("");
-const type = ref("");
-const metadata = shallowRef<ResourceMatrix>();
-const rows = shallowRef(new Map<number, ResourceMatrixRow>());
+import type { ResourcesTabData } from "../app/tabData";
+const props = defineProps<{ data: ResourcesTabData }>();
+const tab = props.data;
+const task = tab.matrix;
+const { data: metadata, state, error } = task;
 const revision = ref(0);
-const task = useTask("resource_matrix");
-const { state, error } = task;
+const rows = computed(
+  () =>
+    new Map(
+      (metadata.value?.items ?? []).map((row, index) => [index, row] as const),
+    ),
+);
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-async function load() {
+async function load(force = false) {
   // The complete (filtered) matrix is fetched once and rendered through the
   // fixed-height canvas. Scrolling never requests another page.
+  if (!force && task.state.value !== "idle") return;
   const result = await task.execute({
-    session: props.workspace,
-    entry: props.entry,
-    query: filter.value,
-    type: type.value || undefined,
+    session: tab.tab.workspace,
+    entry: tab.tab.entry,
+    query: tab.filter,
+    type: tab.type || undefined,
   });
   if (!result) return;
-  metadata.value = result;
-  type.value = result.type;
-  rows.value = new Map(result.items.map((row, index) => [index, row]));
+  tab.type = result.type;
   revision.value++;
 }
 function choose(value: string) {
-  if (value === type.value) return;
-  type.value = value;
-  void load();
+  if (value === tab.type) return;
+  tab.type = value;
+  void load(true);
 }
-watch(filter, () => {
-  clearTimeout(timer);
-  timer = setTimeout(() => void load(), 180);
-});
 watch(
-  [() => props.workspace, () => props.entry],
+  () => tab.filter,
   () => {
-    type.value = "";
     clearTimeout(timer);
-    void load();
+    timer = setTimeout(() => void load(true), 180);
   },
-  { immediate: true },
 );
 onBeforeUnmount(() => clearTimeout(timer));
+void load();
 </script>
 <template>
-  <section class="view-fill resource-view" :aria-label="name">
+  <section class="view-fill resource-view" :aria-label="tab.tab.label">
     <label class="filter-input resource-filter"
       ><Icon name="search" :size="16" /><input
-        v-model="filter"
+        v-model="tab.filter"
         placeholder="搜索"
         aria-label="搜索资源名称或内容"
     /></label>
@@ -67,17 +59,17 @@ onBeforeUnmount(() => clearTimeout(timer));
         <button
           v-for="item in metadata?.types"
           :key="item"
-          :aria-pressed="type === item"
+          :aria-pressed="tab.type === item"
           @click="choose(item)"
         >
-          {{ type === item ? "> " : "" }}{{ item.toUpperCase() }}({{
+          {{ tab.type === item ? "> " : "" }}{{ item.toUpperCase() }}({{
             metadata?.counts[item]
           }})
         </button>
       </aside>
       <ResourceCanvas
         :key="revision"
-        :session="workspace"
+        :session="tab.tab.workspace"
         :total="metadata?.total ?? 0"
         :groups="metadata?.groups ?? []"
         :rows="rows"
@@ -88,7 +80,7 @@ onBeforeUnmount(() => clearTimeout(timer));
         :state="state"
         :error="error"
         @cancel="task.cancel"
-        @retry="load"
+        @retry="load(true)"
       />
     </div>
   </section>

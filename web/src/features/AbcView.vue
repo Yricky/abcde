@@ -4,29 +4,25 @@ import Icon from "../components/Icon.vue";
 import Navigation from "../components/Navigation.vue";
 import TaskStatus from "../components/TaskStatus.vue";
 import SearchView from "./SearchView.vue";
-import { useTask } from "../api/useTask";
-const props = defineProps<{
-  workspace: string;
-  entry?: number;
-  name: string;
-}>();
-const section = defineModel<string>("section", { default: "modules" });
+import type { AbcTabData } from "../app/tabData";
+const props = defineProps<{ data: AbcTabData }>();
 const emit = defineEmits<{
   module: [id: string, name: string];
   method: [id: string, name: string];
 }>();
-const info = useTask("abc");
-const checksum = useTask("checksum");
+const tab = props.data;
+const info = tab.info;
+const checksum = tab.checksum;
 const { data, state, error } = info;
 const { data: checked, state: checksumState, error: checksumError } = checksum;
-const scope = () => ({ session: props.workspace, entry: props.entry });
-function load() {
-  void info.execute(scope());
+const scope = () => ({ session: tab.tab.workspace, entry: tab.tab.entry });
+function load(force = false) {
+  if (force || info.state.value === "idle") void info.execute(scope());
 }
 watch(
-  section,
+  () => tab.section,
   (value) => {
-    if (value === "info" && !data.value) load();
+    if (value === "info") load();
   },
   { immediate: true },
 );
@@ -43,24 +39,21 @@ watch(
         :key="item.id"
         :aria-label="item.label"
         :title="item.label"
-        :class="{ selected: section === item.id }"
-        @click="section = item.id"
+        :class="{ selected: tab.section === item.id }"
+        @click="tab.section = item.id as AbcTabData['section']"
       >
         <Icon :name="item.icon" :size="20" />
       </button>
     </nav>
     <div class="page-content">
       <Navigation
-        v-if="section === 'modules'"
-        :workspace="workspace"
-        :entry="entry"
+        v-if="tab.section === 'modules'"
+        :data="tab"
         @module="(id, name) => emit('module', id, name)"
       />
       <SearchView
-        v-else-if="section === 'search'"
-        :workspace="workspace"
-        :entry="entry"
-        :name="name"
+        v-else-if="tab.section === 'search'"
+        :data="tab"
         @method="(id, name) => emit('method', id, name)"
       />
       <div v-else class="view-fill">
@@ -68,15 +61,15 @@ watch(
           :state="state"
           :error="error"
           @cancel="info.cancel"
-          @retry="load"
+          @retry="load(true)"
         />
         <div v-if="data" class="scroll-content">
           <header class="content-heading">
             <div>
               <span class="eyebrow">ABC 文件信息</span>
-              <h1>{{ name }}</h1>
+              <h1>{{ tab.tab.label }}</h1>
             </div>
-            <button class="outline-button" @click="section = 'search'">
+            <button class="outline-button" @click="tab.section = 'search'">
               <Icon name="search" :size="16" />搜索方法
             </button>
           </header>

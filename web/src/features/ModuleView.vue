@@ -1,36 +1,32 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed } from "vue";
 import CodeEditor from "../editor/CodeEditor.vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
-import { useTask } from "../api/useTask";
+import type { ModuleSection, ModuleTabData } from "../app/tabData";
 const props = defineProps<{
-  id: string;
-  workspace: string;
-  entry?: number;
+  data: ModuleTabData;
   theme: "dark" | "light";
   fontSize: number;
 }>();
 const emit = defineEmits<{ method: [id: string, name: string] }>();
-const mode = defineModel<string>("section", { default: "source" });
-const task = useTask("module");
+const tab = props.data;
+const task = tab.detail;
 const { data: module, state, error } = task;
-const methodFilter = ref("");
+const record = tab.tab.object ?? "";
 const scope = () => ({
-  session: props.workspace,
-  entry: props.entry,
-  record: props.id,
+  session: tab.tab.workspace,
+  entry: tab.tab.entry,
+  record,
 });
-function load() {
+function load(force = false) {
   // `module` returns the complete record detail (fields, imports and every
   // method), so the structure view filters locally with no paging requests.
-  void task.execute(scope());
+  if (force || task.state.value === "idle") void task.execute(scope());
 }
-watch([() => props.workspace, () => props.entry, () => props.id], load, {
-  immediate: true,
-});
+load();
 const methods = computed(() => {
-  const query = methodFilter.value.trim().toLowerCase();
+  const query = tab.methodFilter.trim().toLowerCase();
   const items = module.value?.methods ?? [];
   return query
     ? items.filter((method) => method.name.toLowerCase().includes(query))
@@ -42,7 +38,7 @@ const methods = computed(() => {
     <div class="page-context">
       <span>{{ module?.directory }}</span
       ><Icon name="chevron" :size="12" /><strong>{{
-        module?.name ?? id
+        module?.name ?? record
       }}</strong
       ><span class="spacer" /><span class="label-muted">ABC Record</span>
     </div>
@@ -54,9 +50,9 @@ const methods = computed(() => {
         ]"
         :key="item.id"
         role="tab"
-        :aria-selected="mode === item.id"
-        :class="{ selected: mode === item.id }"
-        @click="mode = item.id"
+        :aria-selected="tab.section === item.id"
+        :class="{ selected: tab.section === item.id }"
+        @click="tab.section = item.id as ModuleSection"
       >
         <Icon :name="item.icon" :size="16" />{{ item.name }}</button
       ><span class="spacer" /><span
@@ -70,22 +66,28 @@ const methods = computed(() => {
       :state="state"
       :error="error"
       @cancel="task.cancel"
-      @retry="load"
+      @retry="load(true)"
     />
     <template v-if="module">
       <details
-        v-if="mode === 'source' && module.source !== null && module.diagnostic"
+        v-if="
+          tab.section === 'source' &&
+          module.source !== null &&
+          module.diagnostic
+        "
         class="source-diagnostic"
       >
         <summary>恢复诊断</summary>
         <pre class="json-block">{{ module.diagnostic }}</pre>
       </details>
-      <div v-if="mode === 'source'" class="source-layout">
+      <div v-if="tab.section === 'source'" class="source-layout">
         <CodeEditor
           v-if="module.source !== null"
           :source="module.source"
           :filename="`${module.name}.mjs`"
-          :model-key="JSON.stringify([workspace, entry, id, 'source'])"
+          :model-key="
+            JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source'])
+          "
           :theme="theme"
           :font-size="fontSize"
         />
@@ -96,7 +98,7 @@ const methods = computed(() => {
           <pre class="diagnostic">{{
             module.diagnostic ?? "服务未提供恢复诊断"
           }}</pre>
-          <button class="primary-button" @click="mode = 'structure'">
+          <button class="primary-button" @click="tab.section = 'structure'">
             查看结构与方法
           </button>
         </div>
@@ -140,7 +142,7 @@ const methods = computed(() => {
               >{{ methods.length }} / {{ module.method_count }}</span
             ><span class="spacer" /><label class="filter-input inline-filter"
               ><Icon name="search" :size="14" /><input
-                v-model="methodFilter"
+                v-model="tab.methodFilter"
                 placeholder="筛选方法…"
                 aria-label="筛选方法"
             /></label>

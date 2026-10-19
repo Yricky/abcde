@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import Icon from "./Icon.vue";
 import TaskStatus from "./TaskStatus.vue";
 import VirtualTree from "./VirtualTree.vue";
@@ -10,24 +10,21 @@ import {
   toggleExpanded,
   type TreeRow,
 } from "../app/tree";
-import { useTask } from "../api/useTask";
+import type { AbcTabData } from "../app/tabData";
 import type { ModuleBrief } from "../api/types";
 
-const props = defineProps<{ workspace: string; entry?: number }>();
+const props = defineProps<{ data: AbcTabData }>();
 const emit = defineEmits<{ module: [id: string, name: string] }>();
-const filter = ref("");
-const expanded = ref<Set<string>>(new Set());
-const task = useTask("modules");
+const tab = props.data;
+const task = tab.modules;
 const { data, state, error } = task;
+const expanded = ref<Set<string>>(new Set());
 
-function load() {
-  // Fetch the complete module list once. Filtering and expansion are local,
-  // matching the Compose tree and avoiding pagination round trips.
-  return task.execute({ session: props.workspace, entry: props.entry });
+function load(force = false) {
+  if (force || task.state.value === "idle")
+    void task.execute({ session: tab.tab.workspace, entry: tab.tab.entry });
 }
-watch([() => props.workspace, () => props.entry], () => void load(), {
-  immediate: true,
-});
+load();
 
 const tree = computed(() =>
   buildTree<ModuleBrief>(data.value?.items ?? [], {
@@ -36,10 +33,10 @@ const tree = computed(() =>
   }),
 );
 const rows = computed(() =>
-  flattenTree(tree.value, expanded.value, filter.value),
+  flattenTree(tree.value, expanded.value, tab.moduleFilter),
 );
 const shown = computed(() =>
-  matchingLeafCount(tree.value, filter.value),
+  matchingLeafCount(tree.value, tab.moduleFilter),
 );
 function toggle(row: TreeRow) {
   const next = new Set(expanded.value);
@@ -56,7 +53,7 @@ function choose(row: TreeRow) {
   <section class="module-browser">
     <label class="filter-input"
       ><Icon name="search" :size="16" /><input
-        v-model="filter"
+        v-model="tab.moduleFilter"
         placeholder="筛选模块…"
         aria-label="筛选模块"
       /><span v-if="data"
@@ -67,7 +64,7 @@ function choose(row: TreeRow) {
       :state="state"
       :error="error"
       @cancel="task.cancel"
-      @retry="load"
+      @retry="load(true)"
     />
     <VirtualTree
       v-if="data"

@@ -1,7 +1,35 @@
-import { computed, onBeforeUnmount, ref, shallowRef } from "vue";
+import {
+  computed,
+  onBeforeUnmount,
+  ref,
+  shallowRef,
+  type ComputedRef,
+  type Ref,
+  type ShallowRef,
+} from "vue";
 import { ApiError, runTask, type Progress, type TaskState } from "./client";
 import type { Operations } from "./types";
-export function useTask<K extends keyof Operations>(operation: K) {
+
+export type TaskHandle<K extends keyof Operations> = {
+  data: ShallowRef<Operations[K]["result"] | undefined>;
+  state: Ref<TaskState>;
+  error: ShallowRef<ApiError | undefined>;
+  progress: Ref<Progress | undefined>;
+  busy: ComputedRef<boolean>;
+  execute(
+    args: Operations[K]["args"],
+  ): Promise<Operations[K]["result"] | undefined>;
+  cancel(): void;
+  dispose(): void;
+};
+
+/**
+ * Task state without a component lifecycle. Tab data owns these handles so a
+ * request outlives the view that started it and is aborted only with its tab.
+ */
+export function createTask<K extends keyof Operations>(
+  operation: K,
+): TaskHandle<K> {
   const data = shallowRef<Operations[K]["result"]>();
   const state = ref<TaskState>("idle");
   const error = shallowRef<ApiError>();
@@ -54,6 +82,12 @@ export function useTask<K extends keyof Operations>(operation: K) {
       state.value = error.value.code === "cancelled" ? "cancelled" : "failed";
     }
   }
-  onBeforeUnmount(cancel);
-  return { data, state, error, progress, busy, execute, cancel };
+  return { data, state, error, progress, busy, execute, cancel, dispose: cancel };
+}
+
+/** Component-scoped variant for state that is not owned by a tab. */
+export function useTask<K extends keyof Operations>(operation: K) {
+  const task = createTask(operation);
+  onBeforeUnmount(task.dispose);
+  return task;
 }

@@ -8,7 +8,6 @@ export type Tab = {
   kind: TabKind;
   object?: string;
   label: string;
-  section: string;
   entry?: number;
 };
 
@@ -67,7 +66,7 @@ export function useWorkspace() {
     fileId = current.value?.id,
     entry = active.value?.entry,
     name?: string,
-  ) {
+  ): Tab | undefined {
     const file = opened.value.find((item) => item.id === fileId);
     if (!file || (file.kind === "index" && kind !== "resources")) return;
     if (file.kind === "abc" && (kind === "resources" || kind === "package"))
@@ -91,18 +90,13 @@ export function useWorkspace() {
                 ? file.name
                 : "modules.abc");
     const id = JSON.stringify([file.id, entry ?? null, kind, object]);
-    if (!tabs.value.some((tab) => tab.id === id))
-      tabs.value.push({
-        id,
-        workspace: file.id,
-        entry,
-        kind,
-        object,
-        label,
-        section:
-          kind === "abc" ? "modules" : kind === "module" ? "source" : "asm",
-      });
+    let tab = tabs.value.find((item) => item.id === id);
+    if (!tab) {
+      tab = { id, workspace: file.id, entry, kind, object, label };
+      tabs.value.push(tab);
+    }
     activeId.value = id;
+    return tab;
   }
   function closeTab(id: string) {
     const index = visibleTabs.value.findIndex((tab) => tab.id === id);
@@ -116,12 +110,12 @@ export function useWorkspace() {
   function selectWorkspace(id: string) {
     sessionId.value = id;
   }
-  function openFile(file: FileSession) {
+  function openFile(file: FileSession): Tab | undefined {
     if (!opened.value.some((item) => item.id === file.id))
       opened.value.push(file);
     selectWorkspace(sessionOf(file.id));
     if (file.kind !== "hap")
-      openTab(file.kind === "abc" ? "abc" : "resources", "", file.id);
+      return openTab(file.kind === "abc" ? "abc" : "resources", "", file.id);
   }
   function closeWorkspace(id: string) {
     if (sessionId.value === id) selectWorkspace("standalone");

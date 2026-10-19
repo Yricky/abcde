@@ -1,35 +1,27 @@
 <script setup lang="ts">
-import { ref } from "vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
-import { useTask } from "../api/useTask";
-const props = defineProps<{
-  workspace: string;
-  entry?: number;
-  name: string;
-}>();
+import type { AbcTabData } from "../app/tabData";
+const props = defineProps<{ data: AbcTabData }>();
 const emit = defineEmits<{ method: [id: string, name: string] }>();
-const query = ref("");
-const committed = ref("");
-const kind = ref<"method" | "string">("method");
-const committedKind = ref<"method" | "string">("method");
-const task = useTask("search");
+const tab = props.data;
+const task = tab.search;
 const { data, state, error, progress, busy } = task;
 function run() {
   // A single task scans the complete ABC and returns every hit. Progress and
   // cancellation still come from the server task.
   void task.execute({
-    session: props.workspace,
-    entry: props.entry,
-    query: committed.value,
-    kind: committedKind.value,
+    session: tab.tab.workspace,
+    entry: tab.tab.entry,
+    query: tab.searchCommitted,
+    kind: tab.searchCommittedKind,
     case_sensitive: false,
   });
 }
 function search() {
-  if (!query.value.trim()) return;
-  committed.value = query.value.trim();
-  committedKind.value = kind.value;
+  if (!tab.searchQuery.trim()) return;
+  tab.searchCommitted = tab.searchQuery.trim();
+  tab.searchCommittedKind = tab.searchKind;
   run();
 }
 </script>
@@ -39,14 +31,14 @@ function search() {
       <form class="search-form" @submit.prevent="search">
         <label class="search-query"
           ><Icon name="search" :size="20" /><input
-            v-model="query"
+            v-model="tab.searchQuery"
             aria-label="搜索内容"
             placeholder="输入名称或字符串…"
           /><kbd>↵</kbd></label
         ><button
           v-if="!busy"
           class="primary-button"
-          :disabled="!query.trim()"
+          :disabled="!tab.searchQuery.trim()"
           type="submit"
         >
           查找</button
@@ -62,14 +54,14 @@ function search() {
       <div class="search-options">
         <label
           ><input
-            v-model="kind"
+            v-model="tab.searchKind"
             type="radio"
             value="method"
             name="search-target"
           />方法名称</label
         ><label
           ><input
-            v-model="kind"
+            v-model="tab.searchKind"
             type="radio"
             value="string"
             name="search-target"
@@ -113,8 +105,10 @@ function search() {
         <div class="results-heading">
           <strong>{{ data.total }} 个结果</strong
           ><span
-            >“{{ committed }}” ·
-            {{ committedKind === "method" ? "方法名称" : "引用字符串" }}</span
+            >“{{ tab.searchCommitted }}” ·
+            {{
+              tab.searchCommittedKind === "method" ? "方法名称" : "引用字符串"
+            }}</span
           >
         </div>
         <div v-if="!data.items.length" class="empty-state compact">
