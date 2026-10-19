@@ -400,10 +400,8 @@ dd {
   border-radius: 50%;
   padding: 0;
 }
-.tab-leading:hover {
-  background: var(--hover);
-}
-.tab-close-icon {
+/* Keep the icon/close swap above the later generic `.app-icon` rule. */
+.document-tab .tab-close-icon {
   display: none;
 }
 .document-tab:hover .tab-kind-icon,
@@ -1732,9 +1730,6 @@ kbd {
 .notice-inline {
   overflow-wrap: anywhere;
 }
-.pagination {
-  flex-shrink: 0;
-}
 button:disabled {
   opacity: 0.45;
   cursor: default;
@@ -1746,4 +1741,92 @@ button:disabled {
   max-height: 25vh;
   overflow: auto;
   color: var(--secondary);
+}
+
+/* Original Compose icon resources replace the previous inline glyph set. */
+.app-icon {
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+.filter-input > span {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.large-module-glyph {
+  width: 32px;
+  height: 32px;
+  background: none;
+}
+.hap-file-tree.file-tree {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.virtual-tree {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 4px;
+}
+.virtual-tree-space {
+  position: relative;
+  width: 100%;
+}
+.tree-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border-radius: 0;
+  text-align: left;
+  color: var(--secondary);
+  font-size: 14px;
+  line-height: 20px;
+}
+.tree-row:hover {
+  background: var(--hover);
+}
+.tree-row.selected {
+  background: var(--selected);
+  color: var(--accent);
+}
+.tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-chevron-space {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.tree-meta {
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.tree-guides {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to right,
+    transparent 0 5px,
+    color-mix(in srgb, var(--muted) 35%, transparent) 5px 7px,
+    transparent 7px 12px
+  );
 }

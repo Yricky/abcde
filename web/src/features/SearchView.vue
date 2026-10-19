@@ -2,7 +2,6 @@
 import { ref } from "vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
-import Pagination from "../components/Pagination.vue";
 import { useTask } from "../api/useTask";
 const props = defineProps<{
   workspace: string;
@@ -16,22 +15,22 @@ const kind = ref<"method" | "string">("method");
 const committedKind = ref<"method" | "string">("method");
 const task = useTask("search");
 const { data, state, error, progress, busy } = task;
-function page(offset = 0) {
+function run() {
+  // A single task scans the complete ABC and returns every hit. Progress and
+  // cancellation still come from the server task.
   void task.execute({
     session: props.workspace,
     entry: props.entry,
     query: committed.value,
     kind: committedKind.value,
     case_sensitive: false,
-    offset,
-    limit: 100,
   });
 }
 function search() {
   if (!query.value.trim()) return;
   committed.value = query.value.trim();
   committedKind.value = kind.value;
-  page();
+  run();
 }
 </script>
 <template>
@@ -82,7 +81,7 @@ function search() {
         :error="error"
         :progress="progress"
         @cancel="task.cancel"
-        @retry="page()"
+        @retry="run"
       />
       <div v-if="state === 'idle'" class="search-start">
         <p>搜索后，点击结果即可查看方法。</p>
@@ -128,7 +127,7 @@ function search() {
           class="search-result"
           @click="emit('method', item.method.id, item.method.name)"
         >
-          <span class="method-glyph">ƒ</span>
+          <Icon name="method" :size="16" />
           <div>
             <strong>{{ item.method.name }}</strong
             ><span>{{ item.method.class_name }}</span
@@ -140,8 +139,7 @@ function search() {
               · PC {{ item.pc }}</template
             ></code
           ><Icon name="arrow" :size="16" /></button
-        ><Pagination v-bind="data" :busy="busy" @page="page"
-      /></template>
+        ></template>
     </div>
   </section>
 </template>

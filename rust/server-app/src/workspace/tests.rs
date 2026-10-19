@@ -45,7 +45,7 @@ fn success(workspace: &Workspace, request: Value) -> Value {
     task["result"].clone()
 }
 #[test]
-fn actual_magic_open_pagination_checksum_and_close() {
+fn actual_magic_open_full_listing_checksum_and_close() {
     let file = fixture();
     let workspace = Workspace::start().unwrap();
     let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
@@ -59,20 +59,13 @@ fn actual_magic_open_pagination_checksum_and_close() {
         success(&workspace, json!({"operation":"abc","session":id}))["class_count"],
         2
     );
-    let page = success(
-        &workspace,
-        json!({"operation":"modules","session":id,"offset":1,"limit":1}),
-    );
-    assert_eq!(page["total"], 2);
-    assert_eq!(page["items"].as_array().unwrap().len(), 1);
-    assert_eq!(page["items"][0]["id"], "y");
-    assert_eq!(
-        run(
-            &workspace,
-            json!({"operation":"methods","session":id,"limit":501})
-        )["error"]["code"],
-        "invalid_request"
-    );
+    let modules = success(&workspace, json!({"operation":"modules","session":id}));
+    assert_eq!(modules["total"], 2);
+    assert_eq!(modules["items"].as_array().unwrap().len(), 2);
+    assert_eq!(modules["items"][0]["id"], "x");
+    assert_eq!(modules["items"][1]["id"], "y");
+    assert!(modules.get("offset").is_none());
+    assert!(modules.get("limit").is_none());
     assert_eq!(
         run(
             &workspace,
@@ -200,14 +193,14 @@ fn resource_fixture() -> tempfile::NamedTempFile {
     file
 }
 #[test]
-fn resources_filter_before_pagination_keep_types_and_all_qualifiers() {
+fn resources_filter_keeps_types_and_all_qualifiers() {
     let file = resource_fixture();
     let workspace = Workspace::start().unwrap();
     let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
     let session = &opened["id"];
     let rows = success(
         &workspace,
-        json!({"operation":"resources","session":session,"query":"0x12345678","limit":1}),
+        json!({"operation":"resources","session":session,"query":"0x12345678"}),
     );
     assert_eq!(rows["total"], 1);
     assert_eq!(rows["items"][0]["variant_count"], 2);
@@ -228,39 +221,31 @@ fn resources_filter_before_pagination_keep_types_and_all_qualifiers() {
     workspace.shutdown();
 }
 #[test]
-fn resource_matrix_filters_variants_before_paging_and_reuses_query_safely() {
+fn resource_matrix_filters_variants_and_returns_every_row() {
     let file = resource_fixture();
     let workspace = Workspace::start().unwrap();
     let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
     let session = &opened["id"];
-    let matrix = |query: &str, offset: usize| {
+    let matrix = |query: &str| {
         success(
             &workspace,
-            json!({"operation":"resource_matrix","session":session,"query":query,"offset":offset,"limit":1}),
+            json!({"operation":"resource_matrix","session":session,"query":query}),
         )
     };
-    let all = matrix("", 0);
+    let all = matrix("");
     assert_eq!(all["total"], 1);
     assert_eq!(all["type"], "string");
     assert_eq!(all["counts"]["string"], 1);
     assert_eq!(all["groups"], json!(["base", "en"]));
     assert_eq!(all["items"][0]["variants"].as_array().unwrap().len(), 2);
-    let filtered = matrix("second", 0);
+    assert!(all.get("offset").is_none());
+    assert!(all.get("limit").is_none());
+    let filtered = matrix("second");
     assert_eq!(filtered["groups"], json!(["en"]));
     assert_eq!(filtered["items"][0]["variants"][0]["value"], "second");
-    let next = matrix("second", 1);
-    assert_eq!(next["total"], 1);
-    assert_eq!(next["items"], json!([]));
-    assert_eq!(matrix("title", 0)["groups"], json!(["base", "en"]));
-    assert_eq!(matrix("SECOND", 0)["total"], 0); // Compose case-sensitive search.
-    assert_eq!(matrix("", 0), all);
-    assert_eq!(
-        run(
-            &workspace,
-            json!({"operation":"resource_matrix","session":session,"limit":501})
-        )["error"]["code"],
-        "invalid_request"
-    );
+    assert_eq!(matrix("title")["groups"], json!(["base", "en"]));
+    assert_eq!(matrix("SECOND")["total"], 0); // Compose case-sensitive search.
+    assert_eq!(matrix(""), all);
     workspace.shutdown();
 }
 #[test]
@@ -374,7 +359,8 @@ fn string_search_keeps_later_hits_and_reports_bounded_partial_diagnostics() {
     let file = search_fixture();
     let workspace = Workspace::start().unwrap();
     let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
-    let request = json!({"operation":"search","session":opened["id"],"kind":"string","query":"needle","limit":1});
+    let request =
+        json!({"operation":"search","session":opened["id"],"kind":"string","query":"needle"});
     let result = success(&workspace, request.clone());
     assert_eq!(result["total"], 1);
     assert_eq!(result["items"][0]["text"], "needle");

@@ -65,22 +65,12 @@ fn entry_key(request: &Value) -> Result<Option<usize>> {
             .map_err(|_| WorkspaceError::invalid("entry is too large"))?,
     ))
 }
-fn page(request: &Value, items: impl Iterator<Item = Value>) -> Result<Value> {
-    let offset = usize::try_from(number(request, "offset", 0)?)
-        .map_err(|_| WorkspaceError::invalid("offset is too large"))?;
-    let limit = number(request, "limit", 100)?;
-    if !(1..=500).contains(&limit) {
-        return Err(WorkspaceError::invalid("limit must be between 1 and 500"));
-    }
-    let mut total = 0usize;
-    let mut selected = Vec::new();
-    for item in items {
-        if total >= offset && selected.len() < limit as usize {
-            selected.push(item);
-        }
-        total += 1;
-    }
-    Ok(json!({"items":selected,"total":total,"offset":offset,"limit":limit}))
+fn collection(items: impl Iterator<Item = Value>) -> Value {
+    // The web workbench always consumes the complete list. The Compose UI has
+    // no paging either; large trees are virtualized in the browser instead.
+    let items: Vec<Value> = items.collect();
+    let total = items.len();
+    json!({"items":items,"total":total})
 }
 fn matches(text: &str, query: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
@@ -352,18 +342,6 @@ impl State {
         let op = text(request, "operation")?;
         let entry = entry_key(request)?;
         let query = optional_text(request, "query")?.unwrap_or("");
-        if [
-            "entries",
-            "modules",
-            "methods",
-            "resources",
-            "resource_matrix",
-            "search",
-        ]
-        .contains(&op)
-        {
-            page(request, std::iter::empty())?;
-        }
         match op {
             "hap" => {
                 let hap = session
@@ -393,7 +371,7 @@ impl State {
                     .as_ref()
                     .ok_or_else(|| WorkspaceError::invalid("HAP session required"))?
                     .archive();
-                page(request,hap.entries().iter().filter(|e| matches(&e.name,query,false)).map(|e| json!({"index":e.index,"name":e.name,"size":e.size,"compressed_size":e.compressed_size,"compression":e.compression,"is_directory":e.is_directory})))
+                Ok(collection(hap.entries().iter().filter(|e| matches(&e.name,query,false)).map(|e| json!({"index":e.index,"name":e.name,"size":e.size,"compressed_size":e.compressed_size,"compression":e.compression,"is_directory":e.is_directory}))))
             }
             "media" => {
                 let entry = entry.ok_or_else(|| WorkspaceError::invalid("media requires entry"))?;
@@ -424,7 +402,7 @@ impl State {
                 if catalog.matrix.is_none() {
                     catalog.matrix = Some(resource_matrix::Matrix::new(&catalog.index, ctx)?);
                 }
-                catalog.matrix.as_mut().unwrap().page(
+                catalog.matrix.as_mut().unwrap().all(
                     &catalog.index,
                     session.hap.as_ref(),
                     request,
@@ -434,8 +412,7 @@ impl State {
             "resources" => {
                 let catalog = session.resources(entry, ctx)?;
                 let kind = optional_text(request, "type")?;
-                let mut result = page(
-                    request,
+                let mut result = collection(
                     catalog
                         .briefs
                         .iter()
@@ -450,7 +427,7 @@ impl State {
                                 && kind.is_none_or(|k| r["type"] == k)
                         })
                         .cloned(),
-                )?;
+                );
                 result["version"] = json!(catalog.index.header().version_text());
                 result["types"] = json!(
                     catalog
@@ -531,10 +508,10 @@ impl State {
                 for method in &abc.methods {
                     *counts.entry(&method.class_name).or_default() += 1;
                 }
-                page(request,abc.classes.iter().filter(|c| matches(&c.name,query,false)).map(|class| {
+                Ok(collection(abc.classes.iter().filter(|c| matches(&c.name,query,false)).map(|class| {
                     let (name,directory) = names(&class.name);
                     json!({"id":class.name,"name":name,"directory":directory,"method_count":counts.get(class.name.as_str()).copied().unwrap_or(0)})
-                }))
+                })))
             }
             "module" => {
                 let record = text(request, "record")?;
@@ -573,7 +550,6 @@ impl State {
                     .methods
                     .iter()
                     .filter(|m| m.class_name == record)
-                    .take(100)
                     .map(brief)
                     .collect();
                 let method_count = abc
@@ -598,8 +574,7 @@ impl State {
                 {
                     return Err(WorkspaceError::new("not_found", "record not found"));
                 }
-                page(
-                    request,
+                Ok(collection(
                     abc.methods
                         .iter()
                         .filter(|m| {
@@ -607,7 +582,7 @@ impl State {
                                 && matches(&m.name, query, false)
                         })
                         .map(brief),
-                )
+                ))
             }
             "method" => {
                 let offset = text(request, "method")?
@@ -686,10 +661,6 @@ impl State {
                         .as_bool()
                         .ok_or_else(|| WorkspaceError::invalid("case_sensitive must be boolean"))?,
                 };
-                let mut result = page(request, std::iter::empty())?;
-                let offset = result["offset"].as_u64().unwrap() as usize;
-                let limit = result["limit"].as_u64().unwrap() as usize;
-                let mut total = 0usize;
                 let mut items = Vec::new();
                 let mut skipped_references = 0usize;
                 let mut skipped_methods = 0usize;
@@ -698,14 +669,11 @@ impl State {
                     ctx.check()?;
                     let mut hit = |value: String, pc: Option<u32>| {
                         if matches(&value, query, sensitive) {
-                            if total >= offset && items.len() < limit {
-                                let mut item = json!({"method":brief(method),"text":value});
-                                if let Some(pc) = pc {
-                                    item["pc"] = json!(pc);
-                                }
-                                items.push(item);
+                            let mut item = json!({"method":brief(method),"text":value});
+                            if let Some(pc) = pc {
+                                item["pc"] = json!(pc);
                             }
-                            total += 1;
+                            items.push(item);
                         }
                     };
                     if kind == "method" {
@@ -751,13 +719,14 @@ impl State {
                     }
                 }
                 ctx.progress(abc.methods.len(), abc.methods.len());
-                result["items"] = json!(items);
-                result["total"] = json!(total);
-                result["complete"] = json!(skipped_references == 0 && skipped_methods == 0);
-                result["skipped_references"] = json!(skipped_references);
-                result["skipped_methods"] = json!(skipped_methods);
-                result["diagnostics"] = json!(diagnostics);
-                Ok(result)
+                Ok(json!({
+                    "items":items,
+                    "total":items.len(),
+                    "complete":skipped_references == 0 && skipped_methods == 0,
+                    "skipped_references":skipped_references,
+                    "skipped_methods":skipped_methods,
+                    "diagnostics":diagnostics
+                }))
             }
             "checksum" => {
                 let source = Source::new(CancellableSource {

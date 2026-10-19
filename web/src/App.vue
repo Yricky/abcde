@@ -213,7 +213,7 @@ onBeforeUnmount(() => {
               :title="currentHap?.name || '未关联 hap 的页面'"
               @click="workspace.goDefault()"
             >
-              <Icon :name="currentHap ? 'box' : 'file'" :size="16" /><span
+              <Icon :name="currentHap ? 'box' : 'stub'" :size="16" /><span
                 v-if="currentHap"
                 >{{ currentHap.name }}</span
               >
@@ -229,7 +229,7 @@ onBeforeUnmount(() => {
             "
           >
             <Icon
-              :name="sessionId === 'standalone' ? 'check' : 'file'"
+              :name="sessionId === 'standalone' ? 'check' : 'stub'"
               :size="16"
             />未关联 hap 的页面
           </button>
@@ -282,14 +282,14 @@ onBeforeUnmount(() => {
               class="tab-kind-icon"
               :name="
                 tab.kind === 'abc'
-                  ? 'code'
+                  ? 'list'
                   : tab.kind === 'module'
-                    ? 'tree'
+                    ? 'class'
                     : tab.kind === 'method'
-                      ? 'code'
+                      ? 'method'
                       : tab.kind === 'resources'
                         ? 'grid'
-                        : 'file'
+                        : 'box'
               "
               :size="16"
             /><Icon class="tab-close-icon" name="close" :size="16" />

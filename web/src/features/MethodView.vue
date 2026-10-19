@@ -36,9 +36,9 @@ watch(mode, load, { immediate: true });
     <div class="view-tabs" role="tablist" aria-label="方法视图">
       <button
         v-for="item in [
-          { id: 'asm', label: '反汇编' },
-          { id: 'source', label: '方法源码' },
-          { id: 'debug', label: '调试信息' },
+          { id: 'asm', label: '反汇编', icon: 'asm' },
+          { id: 'source', label: '方法源码', icon: 'code' },
+          { id: 'debug', label: '调试信息', icon: 'list' },
         ]"
         :key="item.id"
         role="tab"
@@ -46,7 +46,7 @@ watch(mode, load, { immediate: true });
         :class="{ selected: mode === item.id }"
         @click="mode = item.id"
       >
-        {{ item.label }}</button
+        <Icon :name="item.icon" :size="16" />{{ item.label }}</button
       ><span class="spacer" /><span class="label-muted">{{
         data?.method.kind
       }}</span>

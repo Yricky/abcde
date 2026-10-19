@@ -6,11 +6,9 @@ export type FileSession = {
   path: string;
 };
 export type Scope = { session: string; entry?: number };
-export type Page<T> = {
+export type Collection<T> = {
   items: T[];
   total: number;
-  offset: number;
-  limit: number;
 };
 export type Entry = {
   index: number;
@@ -67,7 +65,7 @@ export type AbcDetail = {
 };
 export type Checksum = { stored: number; computed: number; matches: boolean };
 export type SearchHit = { method: MethodBrief; text: string; pc?: number };
-export type SearchPage = Page<SearchHit> & {
+export type SearchResult = Collection<SearchHit> & {
   complete: boolean;
   skipped_references: number;
   skipped_methods: number;
@@ -79,7 +77,7 @@ export type ResourceBrief = {
   type: string;
   variant_count: number;
 };
-export type ResourcePage = Page<ResourceBrief> & {
+export type ResourceCollection = Collection<ResourceBrief> & {
   version: string;
   groups: string[];
   types: string[];
@@ -101,47 +99,46 @@ export type ResourceMatrixRow = {
   name: string;
   variants: { qualifier: string; value: string; media_entry: number | null }[];
 };
-export type ResourceMatrixPage = Page<ResourceMatrixRow> & {
+export type ResourceMatrix = Collection<ResourceMatrixRow> & {
   type: string;
   types: string[];
   counts: Record<string, number>;
   groups: string[];
 };
-export type Pagination = { query?: string; offset?: number; limit?: number };
+export type Query = { query?: string };
 export type Operations = {
   open: { args: { path: string }; result: FileSession };
   sessions: { args: Record<string, never>; result: FileSession[] };
   close: { args: { session: string }; result: null };
   hap: { args: Scope; result: HapDetail };
-  entries: { args: Scope & Pagination; result: Page<Entry> };
+  entries: { args: Scope & Query; result: Collection<Entry> };
   abc: { args: Scope; result: AbcDetail };
-  modules: { args: Scope & Pagination; result: Page<ModuleBrief> };
+  modules: { args: Scope & Query; result: Collection<ModuleBrief> };
   module: { args: Scope & { record: string }; result: ModuleDetail };
   methods: {
-    args: Scope & Pagination & { record?: string };
-    result: Page<MethodBrief>;
+    args: Scope & Query & { record?: string };
+    result: Collection<MethodBrief>;
   };
   method: {
     args: Scope & { method: string; view: "asm" | "source" | "debug" };
     result: MethodDetail;
   };
   search: {
-    args: Scope &
-      Pagination & {
-        query: string;
-        kind: "method" | "string";
-        case_sensitive?: boolean;
-      };
-    result: SearchPage;
+    args: Scope & {
+      query: string;
+      kind: "method" | "string";
+      case_sensitive?: boolean;
+    };
+    result: SearchResult;
   };
   checksum: { args: Scope; result: Checksum };
   resources: {
-    args: Scope & Pagination & { type?: string };
-    result: ResourcePage;
+    args: Scope & Query & { type?: string };
+    result: ResourceCollection;
   };
   resource_matrix: {
-    args: Scope & Pagination & { type?: string };
-    result: ResourceMatrixPage;
+    args: Scope & Query & { type?: string };
+    result: ResourceMatrix;
   };
   resource: { args: Scope & { resource: number }; result: ResourceDetail };
 };

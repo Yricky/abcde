@@ -4,7 +4,7 @@ import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
 import ResourceCanvas from "../resources/ResourceCanvas.vue";
 import { useTask } from "../api/useTask";
-import type { ResourceMatrixPage, ResourceMatrixRow } from "../api/types";
+import type { ResourceMatrix, ResourceMatrixRow } from "../api/types";
 const props = defineProps<{
   workspace: string;
   entry?: number;
@@ -12,111 +12,52 @@ const props = defineProps<{
 }>();
 const filter = ref("");
 const type = ref("");
-const metadata = shallowRef<ResourceMatrixPage>();
+const metadata = shallowRef<ResourceMatrix>();
 const rows = shallowRef(new Map<number, ResourceMatrixRow>());
+const revision = ref(0);
 const task = useTask("resource_matrix");
-const { state, error, busy } = task;
-const pages = new Map<number, ResourceMatrixRow[]>();
-let start = 0,
-  end = 1;
-const epoch = ref(0);
-let timer: ReturnType<typeof setTimeout>;
-let filterTimer: ReturnType<typeof setTimeout>;
-let pendingFilter = false;
-const size = 100;
-function visiblePages() {
-  return metadata.value
-    ? Array.from(
-        {
-          length: Math.max(1, Math.ceil(end / size) - Math.floor(start / size)),
-        },
-        (_, i) => (Math.floor(start / size) + i) * size,
-      )
-    : [0];
-}
-async function ensure() {
-  if (busy.value || pendingFilter) return;
-  const token = epoch.value;
-  const offsets = visiblePages();
-  for (const offset of offsets) {
-    if (pages.has(offset)) continue;
-    const result = await task.execute({
-      session: props.workspace,
-      entry: props.entry,
-      query: filter.value,
-      type: type.value || undefined,
-      offset,
-      limit: size,
-    });
-    if (token !== epoch.value || !result) return;
-    metadata.value = result;
-    type.value = result.type;
-    pages.set(offset, result.items);
-    // Bound the browser cache while allowing the visible range to span pages.
-    while (pages.size > 6) pages.delete(pages.keys().next().value!);
-    rows.value = new Map(
-      [...pages].flatMap(([base, items]) =>
-        items.map((row, i) => [base + i, row] as const),
-      ),
-    );
-  }
-  if (
-    token === epoch.value &&
-    start < (metadata.value?.total ?? 0) &&
-    visiblePages().some((offset) => !pages.has(offset))
-  )
-    void ensure();
-}
-function range(first: number, last: number) {
-  if (start === first && end === last) return;
-  start = first;
-  end = last;
-  clearTimeout(timer);
-  timer = setTimeout(() => void ensure(), 60);
-}
-function reset() {
-  clearTimeout(filterTimer);
-  pendingFilter = false;
-  epoch.value++;
-  task.cancel();
-  pages.clear();
-  rows.value = new Map();
-  metadata.value = undefined;
-  start = 0;
-  end = 1;
-  void ensure();
+const { state, error } = task;
+let timer: ReturnType<typeof setTimeout> | undefined;
+
+async function load() {
+  // The complete (filtered) matrix is fetched once and rendered through the
+  // fixed-height canvas. Scrolling never requests another page.
+  const result = await task.execute({
+    session: props.workspace,
+    entry: props.entry,
+    query: filter.value,
+    type: type.value || undefined,
+  });
+  if (!result) return;
+  metadata.value = result;
+  type.value = result.type;
+  rows.value = new Map(result.items.map((row, index) => [index, row]));
+  revision.value++;
 }
 function choose(value: string) {
-  if (value !== type.value) {
-    type.value = value;
-    reset();
-  }
+  if (value === type.value) return;
+  type.value = value;
+  void load();
 }
 watch(filter, () => {
-  clearTimeout(filterTimer);
-  pendingFilter = true;
-  epoch.value++;
-  task.cancel();
-  pages.clear();
-  rows.value = new Map();
-  metadata.value = undefined;
-  start = 0;
-  end = 1;
-  filterTimer = setTimeout(() => {
-    pendingFilter = false;
-    void ensure();
-  }, 180);
-});
-onBeforeUnmount(() => {
   clearTimeout(timer);
-  clearTimeout(filterTimer);
+  timer = setTimeout(() => void load(), 180);
 });
-void ensure();
+watch(
+  [() => props.workspace, () => props.entry],
+  () => {
+    type.value = "";
+    clearTimeout(timer);
+    void load();
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => clearTimeout(timer));
 </script>
 <template>
   <section class="view-fill resource-view" :aria-label="name">
     <label class="filter-input resource-filter"
-      ><Icon name="search" :size="12" /><input
+      ><Icon name="search" :size="16" /><input
         v-model="filter"
         placeholder="搜索"
         aria-label="搜索资源名称或内容"
@@ -135,12 +76,11 @@ void ensure();
         </button>
       </aside>
       <ResourceCanvas
-        :key="epoch"
+        :key="revision"
         :session="workspace"
         :total="metadata?.total ?? 0"
         :groups="metadata?.groups ?? []"
         :rows="rows"
-        @range="range"
       />
     </div>
     <div class="resource-status">
@@ -148,7 +88,7 @@ void ensure();
         :state="state"
         :error="error"
         @cancel="task.cancel"
-        @retry="ensure"
+        @retry="load"
       />
     </div>
   </section>

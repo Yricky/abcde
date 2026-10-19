@@ -7,7 +7,8 @@ struct Row {
     kind: String,
     variants: Vec<(usize, IdOffset)>,
 }
-// Retain offsets, not decoded values. Only the visible page is materialized.
+// Retain offsets, not decoded values. Rows are materialized on full fetch; the
+// browser renders only the visible slice through its virtualized canvas.
 pub(super) struct Matrix {
     rows: Vec<Row>,
     query: Option<String>,
@@ -41,7 +42,7 @@ impl Matrix {
             matching: Vec::new(),
         })
     }
-    pub(super) fn page(
+    pub(super) fn all(
         &mut self,
         index: &ResourceIndex,
         hap: Option<&EntrySession>,
@@ -103,15 +104,13 @@ impl Matrix {
                 }
             }
         }
-        let offset = number(request, "offset", 0)? as usize;
-        let limit = number(request, "limit", 100)? as usize;
         let module = hap
             .map(|h| h.archive().config())
             .transpose()?
             .flatten()
             .map(|c| c.module.name);
         let mut items = Vec::new();
-        for (r, variants) in selected.iter().skip(offset).take(limit) {
+        for (r, variants) in selected.iter() {
             let row = &self.rows[*r];
             let mut values = Vec::new();
             for v in variants {
@@ -139,7 +138,7 @@ impl Matrix {
             items.push(json!({"id":row.id,"name":row.name,"variants":values}));
         }
         Ok(
-            json!({"items":items,"total":selected.len(),"offset":offset,"limit":limit,"type":kind,"types":types,"counts":counts,"groups":groups}),
+            json!({"items":items,"total":selected.len(),"type":kind,"types":types,"counts":counts,"groups":groups}),
         )
     }
 }

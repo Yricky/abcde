@@ -17,14 +17,13 @@ def main():
     changed = False
     serial = 0
     method = dict(id='100', name='render', class_name='record/One', offset=100, kind='method', no_code=False)
-    modules = [dict(id=f'record/{i}', name=f'Record{i}', directory='record', method_count=2) for i in range(101)]
+    modules = [dict(id=f'record/Record{i}', name=f'Record{i}', directory='record', method_count=2) for i in range(101)]
     entries = [dict(index=i, name=f'assets/file{i}.txt', size=20, compressed_size=10, compression=8, is_directory=False) for i in range(101)]
     entries[0]['name'] = 'ets/modules.abc'
     entries[1]['name'] = 'resources.index'
     entries[2]['name'] = 'ets/modules.abc'  # duplicate ZIP path must preserve entry identity
-    def page(items, request):
-        offset, limit = request.get('offset', 0), request.get('limit', 100)
-        return dict(items=items[offset:offset+limit], total=len(items), offset=offset, limit=limit)
+    def listing(items):
+        return dict(items=items, total=len(items))
     def result(request):
         op = request['operation']
         if op == 'open':
@@ -36,14 +35,14 @@ def main():
         if op == 'hap':
             return dict(entry_count=len(entries), config={'app': {'bundleName': 'contract.test'}}, profile=None, certificates=[], sign_blocks=None, code_sign='unimplemented')
         if op == 'entries':
-            return page([item for item in entries if request.get('query', '') in item['name']], request)
+            return listing([item for item in entries if request.get('query', '') in item['name']])
         if op == 'modules':
-            return page([item for item in modules if request.get('query', '').lower() in item['name'].lower()], request)
+            return listing([item for item in modules if request.get('query', '').lower() in item['name'].lower()])
         if op == 'module':
             item = next(item for item in modules if item['id'] == request['record'])
-            return dict(item, source=None if item['id']=='record/1' else 'export const actual = 42;', diagnostic='unsupported_capture: contract failure' if item['id']=='record/1' else 'intrinsic assumptions: contract diagnostic', imports=['@ohos.test'], exports=[], fields=[], methods=[method])
+            return dict(item, source=None if item['id']=='record/Record1' else 'export const actual = 42;', diagnostic='unsupported_capture: contract failure' if item['id']=='record/Record1' else 'intrinsic assumptions: contract diagnostic', imports=['@ohos.test'], exports=[], fields=[], methods=[method, dict(method,id='200',name='external',no_code=True)])
         if op == 'methods':
-            return page([method, dict(method,id='200',name='external',no_code=True)], request)
+            return listing([method, dict(method,id='200',name='external',no_code=True)])
         if op == 'method':
             item = dict(method,id=request['method'],no_code=request['method']=='200')
             return dict(method=item, text='' if item['no_code'] else 'ldai 42' if request['view']=='asm' else '{"debug":true}' if request['view']=='debug' else 'function render() { return 42; }', language='json' if request['view']=='debug' else 'plaintext' if request['view']=='asm' else 'javascript', diagnostic=None, metadata={})
@@ -52,11 +51,18 @@ def main():
         if op == 'checksum':
             return dict(stored=123,computed=123,matches=True)
         if op == 'search':
-            return dict(page([] if request['query']=='absent' else [dict(method=method,text='真实引用字符串')],request),complete=request['query']!='partial',skipped_references=1 if request['query']=='partial' else 0,skipped_methods=0,diagnostics=[dict(method=method,pc=4,message='unpaired UTF-16 surrogate')] if request['query']=='partial' else [])
+            return dict(listing([] if request['query']=='absent' else [dict(method=method,text='真实引用字符串')]),complete=request['query']!='partial',skipped_references=1 if request['query']=='partial' else 0,skipped_methods=0,diagnostics=[dict(method=method,pc=4,message='unpaired UTF-16 surrogate')] if request['query']=='partial' else [])
         if op == 'resources':
             items=[dict(id=1,name='greeting',type='string',variant_count=4),dict(id=2,name='missing',type='media',variant_count=1)]
             items=[item for item in items if (not request.get('type') or request['type']==item['type']) and request.get('query','') in item['name']]
-            return dict(page(items,request),version='RestoolV2',groups=['base','ja_JP','es_ES','density=320'],types=['string','media'])
+            return dict(listing(items),version='RestoolV2',groups=['base','ja_JP','es_ES','density=320'],types=['string','media'])
+        if op == 'resource_matrix':
+            groups=['base','ja_JP','es_ES','density=320']
+            items=[dict(id=1,name='greeting',variants=[dict(qualifier=q,value='こんにちは' if q=='ja_JP' else 'value',media_entry=None) for q in groups]),dict(id=2,name='missing',variants=[dict(qualifier='base',value='missing.png',media_entry=None)])]
+            kind=request.get('type') or 'string'
+            if kind == 'media': items=[item for item in items if item['id']==2]
+            else: kind='string'; items=[item for item in items if item['id']==1]
+            return dict(listing(items),type=kind,types=['string','media'],counts={'string':1,'media':1},groups=groups)
         if op == 'resource':
             return dict(id=request['resource'],name='greeting' if request['resource']==1 else 'missing',type='string' if request['resource']==1 else 'media',variants=[dict(qualifier=q,value='こんにちは' if q=='ja_JP' else 'value',raw=[1],range={'start':1,'end':2},media=None if request['resource']==1 else {'status':'not_found','path':'missing.png','entry':None}) for q in (['base','ja_JP','es_ES','density=320'] if request['resource']==1 else ['base'])])
         raise AssertionError(op)
@@ -107,15 +113,17 @@ def main():
             expect(view.get_by_role('alert')).to_contain_text('unsupported_version')
             view.keyboard.press('Escape')
             open_path('/package.hap')
-            expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
-            expect(view.locator('.hap-file-tree .tree-file')).to_have_count(100)
-            button('下一页').click();expect(view.locator('.hap-file-tree .tree-file')).to_have_count(1)
-            button('上一页').click()
+            expect(view.get_by_role('tree',name='HAP 包文件')).to_be_visible()
+            expect(view.get_by_text(re.compile(r'101 / 101 个文件'))).to_be_visible()
+            view.get_by_role('treeitem',name='assets',exact=True).click()
+            expect(view.get_by_text(re.compile(r'101 / 101 个文件'))).to_be_visible()
             button('签名信息').click();expect(view.get_by_text('验签未实现',exact=True)).to_be_visible();button('包文件').click()
-            view.locator('.tree-file').filter(has_text='modules.abc').first.click()
-            expect(view.locator('.tree-leaf')).to_have_count(100)
-            button('下一页').click();expect(view.locator('.tree-leaf')).to_have_count(1)
-            button('上一页').click();view.locator('.tree-leaf').filter(has_text=re.compile('^MRecord0')).first.click()
+            view.get_by_role('textbox',name='筛选包文件').fill('modules')
+            view.locator('.tree-row-leaf').filter(has_text='modules.abc').first.click()
+            expect(view.get_by_role('tree',name='ABC 模块树')).to_be_visible()
+            expect(view.get_by_text(re.compile(r'101 / 101 个模块'))).to_be_visible()
+            view.get_by_role('treeitem',name='record',exact=True).click()
+            view.locator('.tree-row-leaf').filter(has=view.get_by_text('Record0',exact=True)).first.click()
             expect(view.locator('.view-lines')).to_contain_text('actual = 42')
             assert view.locator('.monaco-editor textarea').first.evaluate('(element)=>element.readOnly')
             view.get_by_text('恢复诊断',exact=True).click();expect(view.locator('.source-diagnostic')).to_contain_text('intrinsic assumptions')
@@ -125,7 +133,8 @@ def main():
             tab('调试信息').click();expect(view.locator('.view-lines')).to_contain_text('debug')
             tab('Record0.mjs').click();view.locator('.table-link').filter(has_text='external').click();expect(view.get_by_text('此方法没有 Code',exact=True)).to_be_visible()
             tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record1')
-            view.locator('.tree-leaf').filter(has=view.get_by_text('Record1',exact=True)).click()
+            expect(view.get_by_text(re.compile(r'12 / 101 个模块'))).to_be_visible()
+            view.locator('.tree-row-leaf').filter(has=view.get_by_text('Record1',exact=True)).click()
             expect(view.get_by_text('没有生成完整源码',exact=True)).to_be_visible()
             expect(view.locator('.diagnostic')).to_contain_text('unsupported_capture')
             button('查看结构与方法').click();expect(view.locator('.table-link').filter(has_text='render')).to_be_visible()
@@ -135,17 +144,23 @@ def main():
             view.get_by_role('textbox',name='搜索内容').fill('slow');button('查找').click();expect(view.get_by_text('10 / 202',exact=True)).to_be_visible();button('停止').click();expect(view.get_by_role('status')).to_contain_text('操作已取消')
             view.wait_for_timeout(100)
             assert cancelled
-            button('返回 package.hap').click();view.locator('.tree-file').filter(has_text='resources.index').click()
-            button('greeting').click();expect(view.locator('.resource-detail')).to_contain_text('こんにちは');expect(view.locator('.resource-detail')).to_contain_text('density=320');expect(view.locator('.resource-detail')).to_contain_text('es_ES')
-            view.locator('.resource-types').get_by_role('button',name='media',exact=True).click();expect(view.locator('.resource-table tbody tr')).to_have_count(1);button('missing').click();expect(view.locator('.resource-detail')).to_contain_text('not_found')
+            button('返回 package.hap').click();view.locator('.tree-row-leaf').filter(has_text='resources.index').click()
+            grid=view.get_by_role('grid')
+            expect(grid).to_have_attribute('aria-rowcount','2')
+            expect(grid).to_have_attribute('aria-colcount','6')
+            view.locator('.resource-types').get_by_role('button',name=re.compile(r'MEDIA')).click()
+            expect(grid).to_have_attribute('aria-rowcount','2')
             assert any(r.get('type')=='media' for r in requests)
             view.screenshot(path=str(out/'resources.png'))
-            button('返回 package.hap').click();view.locator('.tree-file').filter(has_text='modules.abc').nth(1).click()
+            button('返回 package.hap').click()
+            view.get_by_role('textbox',name='筛选包文件').fill('modules')
+            view.locator('.tree-row-leaf').filter(has_text='modules.abc').nth(1).click()
             expect(tab('ets/modules.abc')).to_have_count(2)
-            view.locator('.tree-leaf').first.click();expect(view.locator('.view-lines')).to_contain_text('actual = 42')
+            view.get_by_role('treeitem',name='record',exact=True).click()
+            view.locator('.tree-row-leaf').filter(has=view.get_by_text('Record0',exact=True)).first.click();expect(view.locator('.view-lines')).to_contain_text('actual = 42')
             assert any(r['operation']=='module' and r.get('entry')==2 for r in requests)
             changed=True
-            tab('结构信息').click();expect(view.get_by_text('文件已经发生变化',exact=True)).to_be_visible();expect(view.locator('.monaco-editor')).to_have_count(0)
+            tab('结构信息').click();view.locator('.table-link').filter(has_text='render').click();expect(view.get_by_text('文件已经发生变化',exact=True)).to_be_visible();expect(view.locator('.monaco-editor')).to_have_count(0)
             changed=False
             button('重新打开文件').click();expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
             open_path('/one.abc');open_path('/two.index')
@@ -155,7 +170,7 @@ def main():
             button('设置').click();button('浅色').click();view.get_by_role('slider',name='代码字号').fill('16');button('完成').click();view.reload();expect(button('打开文件')).to_be_visible();expect(view.locator('html')).to_have_attribute('data-theme','light');button('设置').click();expect(view.get_by_role('slider',name='代码字号')).to_have_value('16')
             assert not errors,errors
             assert len(closed)>=3,closed
-            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and pagination','ABC modules pagination and default source','read-only Monaco, view switching, No Code, null source diagnostic','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','standalone cleanup and persisted preferences']}
+            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','read-only Monaco, view switching, No Code, null source diagnostic','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','standalone cleanup and persisted preferences']}
             (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
             print(json.dumps(report,ensure_ascii=False,indent=2))
         except Exception:

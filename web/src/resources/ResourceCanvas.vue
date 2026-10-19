@@ -23,7 +23,6 @@ const props = defineProps<{
   groups: string[];
   rows: Map<number, ResourceMatrixRow>;
 }>();
-const emit = defineEmits<{ range: [start: number, end: number] }>();
 const host = ref<HTMLElement>();
 const scroll = ref<HTMLElement>();
 const horizontal = ref<HTMLElement>();
@@ -194,7 +193,6 @@ function draw() {
   for (let c = first; c < last; c++)
     clipped(ctx, props.groups[c]!, FIXED_WIDTH + c * W - left, 0, W);
   ctx.restore();
-  emit("range", start, end);
 }
 function moved() {
   popup.value = undefined;

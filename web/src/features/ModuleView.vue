@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import CodeEditor from "../editor/CodeEditor.vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
-import Pagination from "../components/Pagination.vue";
 import { useTask } from "../api/useTask";
 const props = defineProps<{
   id: string;
@@ -15,14 +14,7 @@ const props = defineProps<{
 const emit = defineEmits<{ method: [id: string, name: string] }>();
 const mode = defineModel<string>("section", { default: "source" });
 const task = useTask("module");
-const methodsTask = useTask("methods");
 const { data: module, state, error } = task;
-const {
-  data: methods,
-  state: methodsState,
-  error: methodsError,
-  busy,
-} = methodsTask;
 const methodFilter = ref("");
 const scope = () => ({
   session: props.workspace,
@@ -30,24 +22,20 @@ const scope = () => ({
   record: props.id,
 });
 function load() {
+  // `module` returns the complete record detail (fields, imports and every
+  // method), so the structure view filters locally with no paging requests.
   void task.execute(scope());
 }
-function loadMethods(offset = 0) {
-  void methodsTask.execute({
-    ...scope(),
-    query: methodFilter.value,
-    offset,
-    limit: 100,
-  });
-}
-load();
-watch(
-  [mode, methodFilter],
-  () => {
-    if (mode.value === "structure") loadMethods();
-  },
-  { immediate: true },
-);
+watch([() => props.workspace, () => props.entry, () => props.id], load, {
+  immediate: true,
+});
+const methods = computed(() => {
+  const query = methodFilter.value.trim().toLowerCase();
+  const items = module.value?.methods ?? [];
+  return query
+    ? items.filter((method) => method.name.toLowerCase().includes(query))
+    : items;
+});
 </script>
 <template>
   <section class="module-view view-fill">
@@ -115,7 +103,9 @@ watch(
       </div>
       <div v-else class="scroll-content structure-view">
         <header class="content-heading">
-          <span class="large-module-glyph">M</span>
+          <span class="large-module-glyph"
+            ><Icon name="class" :size="32"
+          /></span>
           <div>
             <h1>{{ module.name }}</h1>
             <p>{{ module.id }}</p>
@@ -146,7 +136,8 @@ watch(
         <section class="data-section">
           <div class="section-heading">
             <h2>方法</h2>
-            <span class="count">{{ module.method_count }}</span
+            <span class="count"
+              >{{ methods.length }} / {{ module.method_count }}</span
             ><span class="spacer" /><label class="filter-input inline-filter"
               ><Icon name="search" :size="14" /><input
                 v-model="methodFilter"
@@ -154,13 +145,7 @@ watch(
                 aria-label="筛选方法"
             /></label>
           </div>
-          <TaskStatus
-            :state="methodsState"
-            :error="methodsError"
-            @cancel="methodsTask.cancel"
-            @retry="loadMethods()"
-          />
-          <table v-if="methods" class="data-table">
+          <table v-if="methods.length" class="data-table">
             <thead>
               <tr>
                 <th>方法</th>
@@ -170,13 +155,13 @@ watch(
               </tr>
             </thead>
             <tbody>
-              <tr v-for="method in methods.items" :key="method.id">
+              <tr v-for="method in methods" :key="method.id">
                 <td>
                   <button
                     class="table-link mono"
                     @click="emit('method', method.id, method.name)"
                   >
-                    <span class="method-glyph">ƒ</span>{{ method.name }}
+                    <Icon name="method" :size="16" />{{ method.name }}
                   </button>
                 </td>
                 <td>{{ method.kind }}</td>
@@ -185,12 +170,7 @@ watch(
               </tr>
             </tbody>
           </table>
-          <Pagination
-            v-if="methods"
-            v-bind="methods"
-            :busy="busy"
-            @page="loadMethods"
-          />
+          <p v-else class="small-empty">没有匹配的方法</p>
         </section>
         <section class="data-section">
           <div class="section-heading"><h2>模块导出</h2></div>
