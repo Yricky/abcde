@@ -117,6 +117,8 @@ pub(crate) struct Recovery {
 /// result and checking/binding this. Native super binds this itself; moving that
 /// binding over any observable instruction would change exception timing.
 pub(crate) fn recover(
+    abc: &Abc,
+    method: &Method,
     code: &crate::abc::Code,
     instructions: &[Instruction],
     graph: &crate::cfg::Graph,
@@ -125,7 +127,7 @@ pub(crate) fn recover(
     use crate::ir::{Expr, Statement, Stmt};
     use crate::isa::AccEffect;
     use std::collections::{BTreeMap, BTreeSet};
-    prove_method_homes(instructions, graph)?;
+    prove_method_homes(abc, method, instructions, graph)?;
     let mut result = Recovery {
         instructions: instructions.to_vec(),
         overrides: BTreeMap::new(),
@@ -392,9 +394,9 @@ pub(crate) fn recover(
     Ok(result)
 }
 
-/// es2panda wraps the final receiver guard in a catch-all which immediately
-/// rethrows the same accumulator. Removing exactly this identity handler keeps
-/// the native ReferenceError and its timing; no user exception region is accepted.
+/// es2panda wraps the final receiver guard in an identity catch-all. O2
+/// may retain a receiver reload in the protected range and a local save/reload
+/// in the handler. Only these no-effect copies may accompany the guard/rethrow.
 pub(crate) fn constructor_instructions(
     code: &crate::abc::Code,
     instructions: &[Instruction],
@@ -407,32 +409,52 @@ pub(crate) fn constructor_instructions(
         role == Role::DerivedConstructor,
         "unsupported_exception_region: only derived receiver guard rethrows are recognized"
     );
-    let handler = instructions
-        .last()
-        .context("unsupported_exception_region: missing rethrow")?;
+    let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
+    let handler_pc = layout.regions[0].handler;
+    let handler_index = instructions
+        .iter()
+        .position(|i| i.offset == handler_pc)
+        .context("unsupported_exception_region: missing rethrow handler")?;
+    let handler = &instructions[handler_index..];
+    let identity = match handler {
+        [throw] => throw.name == "throw",
+        [save, reload, throw] => {
+            save.name == "sta"
+                && reload.name == "lda"
+                && throw.name == "throw"
+                && save.operand(0)? == reload.operand(0)?
+                && (0..i64::from(code.num_vregs)).contains(&save.operand(0)?)
+        }
+        _ => false,
+    };
     ensure!(
-        handler.name == "throw" && handler.offset + handler.size == code.bytes.len() as u32,
-        "unsupported_exception_region: handler must be a final lone rethrow"
+        identity
+            && handler
+                .last()
+                .is_some_and(|i| i.offset + i.size == code.bytes.len() as u32),
+        "unsupported_exception_region: handler must be a final identity rethrow"
     );
-    for region in &code.tries {
-        let guard = instructions
+    for region in &layout.regions {
+        ensure!(
+            region.handler == handler_pc
+                && (region.handler_end == handler_pc
+                    || region.handler_end == code.bytes.len() as u32),
+            "unsupported_exception_region: handler must be catch-all identity rethrow"
+        );
+        let protected: Vec<_> = instructions
             .iter()
-            .find(|i| i.offset == region.start)
+            .filter(|i| region.start <= i.offset && i.offset < region.end)
+            .collect();
+        let guard = protected
+            .last()
             .context("unsupported_exception_region: guard boundary")?;
         ensure!(
             guard.name == "throw.ifsupernotcorrectcall"
                 && guard.operand(0)? == 0
-                && region.length == guard.size
-                && region.catches.len() == 1,
-            "unsupported_exception_region: try must contain only the receiver guard"
-        );
-        let catch = &region.catches[0];
-        // Serialized index 0 denotes catch-all (CodeDataAccessor subtracts one).
-        ensure!(
-            catch.type_index == 0
-                && catch.handler_pc == handler.offset
-                && catch.code_size == handler.size,
-            "unsupported_exception_region: handler must be catch-all identity rethrow"
+                && protected[..protected.len() - 1]
+                    .iter()
+                    .all(|i| matches!(i.name.as_str(), "nop" | "lda")),
+            "unsupported_exception_region: try must contain only receiver reloads and the receiver guard"
         );
     }
     let graph = crate::cfg::Graph::build(instructions)?;
@@ -443,10 +465,9 @@ pub(crate) fn constructor_instructions(
             continue;
         }
         ensure!(
-            graph.blocks[index].offset != handler.offset
-                && !instructions[graph.blocks[index].instructions.clone()]
-                    .iter()
-                    .any(|i| i.offset == handler.offset),
+            !instructions[graph.blocks[index].instructions.clone()]
+                .iter()
+                .any(|i| i.offset >= handler_pc),
             "unsupported_exception_region: rethrow reachable on normal path"
         );
         pending.extend(graph.blocks[index].successors.iter().copied());
@@ -457,17 +478,22 @@ pub(crate) fn constructor_instructions(
             !block
                 .successors
                 .iter()
-                .any(|&next| graph.blocks[next].offset == handler.offset),
+                .any(|&next| graph.blocks[next].offset >= handler_pc),
             "unsupported_exception_region: branch or fallthrough enters handler"
         );
     }
-    Ok(instructions[..instructions.len() - 1].to_vec())
+    Ok(instructions[..handler_index].to_vec())
 }
 
 /// RuntimeDefineMethod casts ACC to ECMAObject. Track only definitely-object local
 /// values; do not assume unknown parameters, lexical slots or getter results are
 /// objects. This proof is independent of class receiver/super provenance above.
-fn prove_method_homes(instructions: &[Instruction], graph: &crate::cfg::Graph) -> Result<()> {
+fn prove_method_homes(
+    abc: &Abc,
+    method: &Method,
+    instructions: &[Instruction],
+    graph: &crate::cfg::Graph,
+) -> Result<()> {
     use crate::isa::AccEffect;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     if !instructions.iter().any(|i| i.name == "definemethod") {
@@ -477,16 +503,46 @@ fn prove_method_homes(instructions: &[Instruction], graph: &crate::cfg::Graph) -
     struct Objects {
         acc: bool,
         registers: BTreeSet<i64>,
+        class_acc: bool,
+        class_registers: BTreeSet<i64>,
     }
     impl Objects {
         fn join(&mut self, other: &Self) -> bool {
             let old = self.clone();
             self.acc &= other.acc;
             self.registers.retain(|r| other.registers.contains(r));
+            self.class_acc &= other.class_acc;
+            self.class_registers
+                .retain(|r| other.class_registers.contains(r));
             *self != old
         }
-        fn step(&mut self, i: &Instruction) -> Result<()> {
+        fn step(&mut self, abc: &Abc, method: &Method, i: &Instruction) -> Result<()> {
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            let class_receiver = self.class_acc;
+            if matches!(name, "mov" | "sta") {
+                let class = if name == "mov" {
+                    self.class_registers.contains(&i.operand(1)?)
+                } else {
+                    self.class_acc
+                };
+                let target = i.operand(0)?;
+                if class {
+                    self.class_registers.insert(target);
+                } else {
+                    self.class_registers.remove(&target);
+                }
+            }
+            match name {
+                "lda" => self.class_acc = self.class_registers.contains(&i.operand(0)?),
+                "defineclasswithbuffer" => self.class_acc = true,
+                "definegettersetterbyvalue" => {
+                    self.class_acc = self.class_registers.contains(&i.operand(0)?)
+                }
+                _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => {
+                    self.class_acc = false
+                }
+                _ => {}
+            }
             match name {
                 "mov" | "sta" => {
                     let object = if name == "mov" {
@@ -502,6 +558,18 @@ fn prove_method_homes(instructions: &[Instruction], graph: &crate::cfg::Graph) -
                     }
                 }
                 "lda" => self.acc = self.registers.contains(&i.operand(0)?),
+                "ldobjbyname" if class_receiver => {
+                    // Native class constructors own an immutable prototype data
+                    // property. Its object identity survives calls and aliases.
+                    let id = i
+                        .operands
+                        .iter()
+                        .find(|o| o.kind == OperandKind::StringId)
+                        .context("class prototype name")?;
+                    self.acc = abc.string(abc.resolve_id(method, u32::try_from(id.value)?)?)?
+                        == "prototype";
+                }
+                "definegettersetterbyvalue" => self.acc = self.registers.contains(&i.operand(0)?),
                 "createemptyobject"
                 | "createobjectwithbuffer"
                 | "createemptyarray"
@@ -559,9 +627,10 @@ fn prove_method_homes(instructions: &[Instruction], graph: &crate::cfg::Graph) -
                 // the thrown value becomes ACC and is not necessarily an object.
                 let mut exceptional = state.clone();
                 exceptional.acc = false;
+                exceptional.class_acc = false;
                 propagate(next, &exceptional);
             }
-            state.step(i)?;
+            state.step(abc, method, i)?;
             ensure!(
                 state.registers.len().saturating_mul(graph.blocks.len()) <= 1_000_000,
                 "method_home_state_memory_budget"
@@ -581,7 +650,7 @@ fn prove_method_homes(instructions: &[Instruction], graph: &crate::cfg::Graph) -
                 "unsupported_method_home: ACC is not a proven object at 0x{:x}",
                 i.offset
             );
-            state.step(i)?;
+            state.step(abc, method, i)?;
         }
     }
     Ok(())

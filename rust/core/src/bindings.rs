@@ -220,8 +220,17 @@ pub(crate) fn exception_tdz_timing(
                 // through a later throw, before moving the TDZ throw to the load.
                 // Branching handlers require a separate dataflow proof.
                 for i in instructions[start..].iter().take(4096) {
+                    let effect = crate::effects::effect(i);
                     if crate::cfg::is_jump(&i.name)
-                        || crate::effects::effect(i) != crate::effects::Effect::Pure
+                        || effect == crate::effects::Effect::Unproven
+                        // A propagated throw discards this frame, so its local
+                        // copies cannot be observed. A second local handler
+                        // needs a separate proof for its exceptional prestate.
+                        || (effect == crate::effects::Effect::MayThrow
+                            && layout.dispatch(i.offset) != crate::exception::Dispatch::Propagate)
+                        // The explicit operand loop below cannot establish
+                        // liveness for implicit argument-register ranges.
+                        || i.name.contains("range")
                     {
                         return false;
                     }
@@ -240,7 +249,7 @@ pub(crate) fn exception_tdz_timing(
                         modified.remove(&register);
                     }
                     if modified.is_empty()
-                        || matches!(i.name.as_str(), "return" | "returnundefined")
+                        || matches!(i.name.as_str(), "return" | "returnundefined" | "throw")
                     {
                         return true;
                     }

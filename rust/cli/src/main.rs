@@ -722,14 +722,14 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
             "emitted counts complete validated module sources; module_files_written counts actual files (.mjs for esm, .ts for arkts). Use --emit-all to materialize every success. Context-index records and method fragments are not module files.",
             "Supported initializers preserve proven first-store top-level lexical declarations across control flow, shared local slots, live exports and ordered eager requests. Serialized requests require a compatible dependency loader.",
             "Dependencies not verified as same-ABC ESM produce warnings and retain their requests. Independent namespace checks still apply. Shared/top-level-await modules, ambiguous initialization/captures and unsupported class/exception semantics are rejected. The esm format also rejects lazy requests; arkts preserves supported ordinary lazy imports. Dependencies are checked independently of their own output format.",
-            "Async recovery currently covers proven straight-line FunctionKind 4 bodies without await and their compiler reject wrapper. recovered_async_instances counts expanded function instances; recovered_async_awaits is zero in this stage. Original TypeScript types and source text are not reconstructed.",
+            "Async recovery covers proven FunctionKind 4 compiler wrappers and ordinary await/resume sequences, including supported branches and user catches. recovered_async_instances counts expanded function instances; recovered_async_awaits counts verified await sites. Other async/generator protocols and original TypeScript types remain unsupported.",
         ]
     } else {
         vec![
             "Every emitted function passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program.",
             "Counts distinguish decode coverage from source lowering coverage. Unsupported methods have no generated stubs.",
             "Method fragments preserve resolved imports; module initialization requires the separate module command. Unresolved outer closures, unproven exception regions and original TypeScript types are not reconstructed.",
-            "Root methods remain callable projections requiring the original invocation environment. Supported nested definefunc bodies retain normal/arrow kind or proven no-await async kind and lexical captures; other kinds and ambiguous environments are rejected.",
+            "Root methods remain callable projections requiring the original invocation environment. Supported nested definefunc bodies retain normal/arrow kind or proven async kind with ordinary awaits and lexical captures; other kinds and ambiguous environments are rejected.",
         ]
     };
     let report = json!({"schema":2,"engine_version":env!("CARGO_PKG_VERSION"),"oxc_version":"0.137.0",

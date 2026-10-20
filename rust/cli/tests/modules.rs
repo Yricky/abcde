@@ -1556,6 +1556,104 @@ fn unsupported_or_malformed_derived_protocols_fail_closed() {
 }
 
 #[test]
+fn compiler_constructor_guard_preserves_error_subclass_and_throw_identity() {
+    for bytes in [
+        include_bytes!("fixtures/constructor-guard/o0.abc").as_slice(),
+        include_bytes!("fixtures/constructor-guard/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let result =
+            module::decompile(&abc, "&constructor_guard&1", &Isa::load().unwrap()).unwrap();
+        execute(
+            &result,
+            &[],
+            "await subject.evaluate();const e=new ns.VerifyError('bad');assert.equal(e.name,'VerifyError');assert.equal(e.message,'bad');assert.equal(Object.getPrototypeOf(e),ns.VerifyError.prototype);const token={};assert.throws(()=>new ns.VerifyError({toString(){throw token}}),e=>e===token);",
+        );
+    }
+}
+
+#[test]
+fn protected_early_receiver_guard_throws_and_rejects_handler_entry() {
+    let body = [0x60, 4, 0xfe, 7, 0, 0x04, 0x64, 0x61, 1, 0x60, 1, 0xfe, 0];
+    let mut ctor = class_method("C", 2, 0, &body);
+    ctor.tries = vec![(0, 5, 0, 7, 0)];
+    let result = recover(
+        &[derived_root(2, 0), ctor],
+        &[],
+        &derived_meta(class_buffer(&[], 0)),
+    )
+    .unwrap();
+    execute(
+        &result,
+        &[(
+            "&dep&1",
+            "export class Base {constructor(){order.push('base')}}",
+        )],
+        "await subject.evaluate();assert.throws(()=>new ns.C(),e=>e.name==='ReferenceError');assert.equal(context.order.length,0);",
+    );
+    for entry in [(0, 4, 0, 7, 0), (0, 5, 0, 8, 0), (0, 5, 0, 7, 2)] {
+        let mut ctor = class_method("C", 2, 0, &body);
+        ctor.tries = vec![entry];
+        rejects(
+            &[derived_root(2, 0), ctor],
+            &[],
+            &derived_meta(class_buffer(&[], 0)),
+            "unsupported_exception_region",
+        );
+    }
+    for target in [9, 11, 13] {
+        let mut entered = vec![0x4d, target];
+        entered.extend(body);
+        let mut ctor = class_method("C", 2, 0, &entered);
+        ctor.tries = vec![(2, 5, 0, 9, 0)];
+        rejects(
+            &[derived_root(2, 0), ctor],
+            &[],
+            &derived_meta(class_buffer(&[], 0)),
+            "unsupported_exception_region",
+        );
+    }
+}
+
+#[test]
+fn derived_receiver_guard_accepts_reload_and_local_identity_rethrow() {
+    let mut body = super_sequence(0, 4, 0, 0);
+    let start = body.len() as u32;
+    body.extend([0x60, 0, 0xfe, 7, 0, 0x60, 0, 0x64]);
+    let handler = body.len() as u32;
+    body.extend([0x61, 1, 0x60, 1, 0xfe, 0]);
+    let mut ctor = class_method("C", 2, 0, &body);
+    ctor.tries = vec![(start, 5, 0, handler, 0)];
+    let result = recover(
+        &[derived_root(2, 0), ctor],
+        &[],
+        &derived_meta(class_buffer(&[], 0)),
+    )
+    .unwrap();
+    execute(
+        &result,
+        &[(
+            "&dep&1",
+            "export class Base {constructor(){if(globalThis.fail)throw globalThis.fail;this.ok=9}}",
+        )],
+        "await subject.evaluate();assert.equal(new ns.C().ok,9);context.fail={token:1};assert.throws(()=>new ns.C(),e=>e===context.fail);delete context.fail;",
+    );
+    for (save, reload) in [(1, 0), (5, 5)] {
+        let mut changed = body.clone();
+        changed[handler as usize + 1] = save;
+        changed[handler as usize + 3] = reload;
+        let mut ctor = class_method("C", 2, 0, &changed);
+        ctor.tries = vec![(start, 5, 0, handler, 0)];
+        rejects(
+            &[derived_root(2, 0), ctor],
+            &[],
+            &derived_meta(class_buffer(&[], 0)),
+            "unsupported_exception_region",
+        );
+    }
+}
+
+#[test]
 fn derived_receiver_guard_identity_rethrow_is_normalized_but_user_handlers_rejected() {
     let mut body = super_sequence(0, 3, 0, 0);
     let guard = body.len() as u32;
@@ -3092,7 +3190,7 @@ fn async_protocol_rejects_malformed_carriers_handlers_and_completions() {
     cases.push(async_method("f", 0, &[0x03, 0x64])); // unresolved return
     cases.push(async_method("f", 0, &[0x03, 0x65])); // unresolved implicit return
     cases.push(async_method("f", 0, &[0x03, 0xcd, 0])); // handler normal entry
-    cases.push(async_method("f", 0, &[0x03, 0x4d, 2, 0xcd, 0, 0x64])); // branch
+    cases.push(async_method("f", 0, &[0x03, 0x4d, 1, 0xcd, 0, 0x64])); // branch into an operand
     cases.push(async_method("f", 0, &[0x03, 0xae, 0xcd, 0, 0x64])); // repeated enter
     cases.push(async_method("f", 0, &[0x03, 0x73, 0, 2, 0, 0xcd, 0, 0x64])); // implicit callrange reads carrier
     for call in [vec![0x73, 0, 2, 0], vec![0xfd, 4, 2, 0, 0]] {
@@ -3871,11 +3969,20 @@ fn lazy_o2_tdz_copy_is_allowed_only_when_handler_cannot_observe_it() {
         format!("{error:#}").contains("unproven_import_tdz"),
         "{error:#}"
     );
-    // A handler call could throw into an enclosing handler that reads the old
-    // register. Until overwrite is proved, such handlers remain unsupported.
+    // A throwing handler operation may unwind the frame, provided its normal
+    // continuation never observes the intermediate import-copy register.
     let mut throwing = child(0);
     throwing.code.splice(15..15, [41, 0]);
     throwing.tries[0].4 += 2;
+    recover_arkts(&[root(), throwing], &["value"], &metadata).unwrap();
+    // The same operation must still be rejected when a subsequent handler can
+    // observe that register on the exceptional edge.
+    let mut throwing = child(0);
+    throwing.code.splice(15..15, [41, 0]);
+    throwing.tries[0].4 += 2;
+    let outer = throwing.code.len() as u32;
+    throwing.code.extend([96, 1, 100]);
+    throwing.tries.push((13, outer - 13, 0, outer, 3));
     let error = recover_arkts(&[root(), throwing], &["value"], &metadata)
         .err()
         .unwrap();

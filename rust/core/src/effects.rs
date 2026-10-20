@@ -20,6 +20,11 @@
 //! with a proven ECMAObject home it allocates and attaches the current environment,
 //! without invoking user code. Allocation failures use the same assumptions as
 //! DEFINEFUNC; lowering independently rejects observable home-object protocols.
+//! DEFINEGETTERSETTERBYVALUE calls RuntimeDefineGetterSetterByValue: key
+//! conversion, optional name definition and own descriptor definition precede
+//! its successful ACC=receiver write. properties::recover separately proves
+//! receiver/function kinds and supplies the complete lowering; unknown operands
+//! are still rejected, including inside protected regions.
 //! Unknown protocol operations require a new proof before entering a protected region.
 use crate::isa::Instruction;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +77,8 @@ pub fn effect(i: &Instruction) -> Effect {
         | "getmodulenamespace"
         | "stmodulevar" => Pure,
         "defineclasswithbuffer"
+        | "definegettersetterbyvalue"
+        | "async.await"
         | "throw"
         | "throw.undefinedifhole"
         | "throw.undefinedifholewithname"

@@ -6,7 +6,7 @@ use crate::{
     isa::{Instruction, Isa, OperandKind},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 const ACC: &str = "__abc_acc";
 const PC: &str = "__abc_pc";
@@ -230,8 +230,13 @@ fn lower_inner(
                 role,
             )?)
         };
-    let removed_handlers: Vec<_> = if normalized_instructions.is_some() {
-        instructions.last().map(|i| i.offset).into_iter().collect()
+    let removed_handlers: Vec<_> = if let Some(normalized) = &normalized_instructions {
+        let retained: BTreeSet<_> = normalized.iter().map(|i| i.offset).collect();
+        instructions
+            .iter()
+            .filter(|i| !retained.contains(&i.offset))
+            .map(|i| i.offset)
+            .collect()
     } else {
         vec![]
     };
@@ -246,13 +251,15 @@ fn lower_inner(
             .is_some_and(|n| n <= 65536),
         "excessive register count"
     );
-    let layout = if normalized_instructions.is_some() || async_recovery.is_some() {
+    let layout = if let Some(recovery) = &async_recovery {
+        recovery.layout.clone()
+    } else if normalized_instructions.is_some() {
         crate::exception::ExceptionLayout::default()
     } else {
         crate::exception::ExceptionLayout::new(code, instructions)?
     };
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
-    let class_recovery = crate::classes::recover(code, instructions, &graph, role)?;
+    let class_recovery = crate::classes::recover(abc, method, code, instructions, &graph, role)?;
     let dead_copies = dead_hidden_copies(code, instructions)?;
     let mut lexical = crate::lexical::recover_with_capture(
         abc,
@@ -274,7 +281,7 @@ fn lower_inner(
     let mut blocks = Vec::new();
     let mut diagnostics = BTreeSet::new();
     if property_definitions != 0 {
-        diagnostics.insert("Property definitions use standard Object.defineProperty and Object.setPrototypeOf intrinsics; they must not be replaced by application code.".into());
+        diagnostics.insert("Property definitions use standard Object/Reflect intrinsics and Symbol.prototype.description; they must not be replaced by application code.".into());
     }
     if !bindings.imports.is_empty() {
         diagnostics.insert(if module_state.is_some() {
@@ -960,6 +967,7 @@ fn lower_instruction(
         "fldai" => assign(Expr::Number(f64::from_bits(i.operand(0)? as u64))),
         "lda.str" => assign(Expr::String(string()?)),
         "lda" => assign(v(0)?),
+        "async.await" => assign(Expr::Await(Box::new(acc()))),
         "sta" => {
             let target = v(0)?;
             ensure!(
@@ -1465,17 +1473,27 @@ fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
         mut at: usize,
         stop: usize,
         depth: usize,
-        seen: &mut HashSet<usize>,
+        visits: &mut [u8],
     ) -> Option<Vec<Statement>> {
         if depth > 100 {
             return None;
         }
         let mut out = Vec::new();
         while at != stop && at < blocks.len() {
-            if !seen.insert(at) {
+            let b = &blocks[at];
+            // Short-circuit tests may share a leaf (e.g. null and undefined
+            // both select the same optional-chain result). It can occur in
+            // mutually exclusive emitted arms without being their immediate
+            // postdominator. Permit one extra copy only when the leaf goes
+            // straight to this path's proved join. Forward-only edges prevent
+            // reentry; each runtime path still executes the leaf once. At most
+            // two copies per block bounds output growth by the original IR.
+            if visits[at] != 0
+                && !(visits[at] == 1 && matches!(b.end, End::Goto(next) if next == stop))
+            {
                 return None;
             }
-            let b = &blocks[at];
+            visits[at] += 1;
             out.extend(b.statements.clone());
             match &b.end {
                 End::Done => break,
@@ -1490,8 +1508,8 @@ fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
                 End::Goto(next) => at = *next,
                 End::Branch(cond, a, c) => {
                     let join = *pd[*a].intersection(&pd[*c]).next()?;
-                    let then_body = path(blocks, pd, *a, join, depth + 1, seen)?;
-                    let else_body = path(blocks, pd, *c, join, depth + 1, seen)?;
+                    let then_body = path(blocks, pd, *a, join, depth + 1, visits)?;
+                    let else_body = path(blocks, pd, *c, join, depth + 1, visits)?;
                     out.push(Statement::at(
                         b.offset,
                         Stmt::If {
@@ -1506,7 +1524,7 @@ fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
         }
         Some(out)
     }
-    path(blocks, &pd, 0, n, 0, &mut HashSet::new())
+    path(blocks, &pd, 0, n, 0, &mut vec![0; n])
 }
 
 fn state_machine_body(blocks: &[LoweredBlock], graph: &Graph) -> Vec<Statement> {
@@ -1564,7 +1582,9 @@ fn collect_expr(e: &Expr, names: &mut BTreeSet<String>) {
         Expr::LazyImportRead { binding } => {
             names.insert(binding.local.clone());
         }
-        Expr::Unary { value, .. } | Expr::Update { value, .. } => collect_expr(value, names),
+        Expr::Await(value) | Expr::Unary { value, .. } | Expr::Update { value, .. } => {
+            collect_expr(value, names)
+        }
         Expr::Binary { left, right, .. } => {
             collect_expr(left, names);
             collect_expr(right, names);
@@ -1748,4 +1768,91 @@ pub(crate) fn lower_context_template(
         Some(module),
         crate::classes::Role::Function,
     )
+}
+
+#[cfg(test)]
+mod shared_leaf_tests {
+    use super::*;
+
+    fn block(offset: u32, end: End) -> LoweredBlock {
+        LoweredBlock {
+            offset,
+            end,
+            statements: vec![],
+        }
+    }
+    fn leaf(offset: u32, join: usize) -> LoweredBlock {
+        LoweredBlock {
+            offset,
+            end: End::Goto(join),
+            statements: vec![Statement::at(
+                offset,
+                Stmt::Expr(Expr::call(Expr::name("tick"), vec![])),
+            )],
+        }
+    }
+
+    #[test]
+    fn mutually_exclusive_shared_leaf_runs_once_including_throws() {
+        // if (a || b) tick(); the leaf has two non-postdominating entries.
+        let blocks = vec![
+            block(0, End::Branch(Expr::name("a"), 2, 1)),
+            block(1, End::Branch(Expr::name("b"), 2, 3)),
+            leaf(2, 4),
+            block(3, End::Goto(4)),
+            block(4, End::Return(None)),
+        ];
+        let source = crate::emit::emit(&crate::ir::Function {
+            flavor: crate::ir::FunctionFlavor::Sync,
+            name: "subject".into(),
+            params: vec!["a".into(), "b".into(), "tick".into()],
+            body: structure(&blocks).expect("shared leaf is bounded and closed"),
+        })
+        .unwrap();
+        let script = format!(
+            r#"
+const assert=require('node:assert/strict');
+{source}
+for(const a of [false,true])for(const b of [false,true]){{
+ let calls=0;subject(a,b,()=>calls++);assert.equal(calls,Number(a||b));
+ const marker={{}};calls=0;
+ if(a||b)assert.throws(()=>subject(a,b,()=>{{calls++;throw marker}}),e=>e===marker);
+ else subject(a,b,()=>{{calls++;throw marker}});
+ assert.equal(calls,Number(a||b));
+}}
+"#
+        );
+        let output = std::process::Command::new(
+            std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
+        )
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn shared_leaf_expansion_budget_and_backedges_remain_rejected() {
+        let mut blocks = vec![
+            block(0, End::Branch(Expr::name("a"), 3, 1)),
+            block(1, End::Branch(Expr::name("b"), 3, 2)),
+            block(2, End::Branch(Expr::name("c"), 3, 4)),
+            leaf(3, 5),
+            block(4, End::Goto(5)),
+            block(5, End::Return(None)),
+        ];
+        assert!(
+            structure(&blocks).is_none(),
+            "a third leaf copy exceeds the bound"
+        );
+        blocks[3].end = End::Goto(0);
+        assert!(
+            structure(&blocks).is_none(),
+            "backedges must remain unsupported"
+        );
+    }
 }

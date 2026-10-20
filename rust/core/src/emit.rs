@@ -608,6 +608,7 @@ impl<'a> Emitter<'a> {
                 a.identifier_name(SPAN, a.ident("new")),
                 a.identifier_name(SPAN, a.ident("target")),
             ),
+            Expr::Await(value) => a.expression_await(SPAN, self.expr(value)?),
             Expr::Unary { op, value } => a.expression_unary(
                 SPAN,
                 match op.as_str() {

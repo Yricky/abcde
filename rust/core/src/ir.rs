@@ -23,6 +23,7 @@ pub enum Expr {
     This,
     Super,
     NewTarget,
+    Await(Box<Expr>),
     Unary {
         op: String,
         value: Box<Expr>,
