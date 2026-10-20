@@ -528,20 +528,33 @@ impl State {
                 let recovered = if let Some(error) = metadata_error {
                     Err(error)
                 } else {
-                    abcde::module::decompile(abc, record, isa)
+                    let format = if metadata.as_ref().is_some_and(|m| m.has_lazy_requests()) {
+                        abcde::module::ModuleFormat::ArkTs
+                    } else {
+                        abcde::module::ModuleFormat::EcmaScript
+                    };
+                    abcde::module::decompile_with_format(abc, record, isa, format)
                 };
                 ctx.check()?;
-                let (source, diagnostic) = match recovered {
-                    Ok(value) => (
-                        Some(value.source),
-                        if value.lowered.diagnostics.is_empty() {
-                            None
-                        } else {
-                            Some(value.lowered.diagnostics.join("\n"))
-                        },
-                    ),
-                    Err(error) => (None, Some(format!("{error:#}"))),
-                };
+                let (source, source_format, source_extension, source_validation, diagnostic) =
+                    match recovered {
+                        Ok(value) => (
+                            Some(value.source),
+                            Some(if value.format == abcde::module::ModuleFormat::ArkTs {
+                                "arkts"
+                            } else {
+                                "esm"
+                            }),
+                            Some(value.format.extension()),
+                            Some(value.format.validation()),
+                            if value.lowered.diagnostics.is_empty() {
+                                None
+                            } else {
+                                Some(value.lowered.diagnostics.join("\n"))
+                            },
+                        ),
+                        Err(error) => (None, None, None, None, Some(format!("{error:#}"))),
+                    };
                 let mut fields = Vec::new();
                 for field in &class.fields {
                     fields.push(json!({"name":abc.string(field.name_offset)?,"value":field.value}));
@@ -562,9 +575,26 @@ impl State {
                     .as_ref()
                     .map(|m| m.module_requests.clone())
                     .unwrap_or_default();
+                let request_phases = metadata
+                    .as_ref()
+                    .and_then(|m| m.request_phases.as_ref())
+                    .map(|phases| {
+                        phases
+                            .iter()
+                            .map(|phase| {
+                                if *phase == abcde::metadata::RequestPhase::Lazy {
+                                    "lazy"
+                                } else {
+                                    "eager"
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    });
                 let exports = metadata.as_ref().map(|m| json!({"local":m.local_exports,"indirect":m.indirect_exports,"star":m.star_exports}));
+                let import_bindings = metadata.as_ref().map(|m| &m.imports);
+                let phase_table_offset = metadata.as_ref().and_then(|m| m.phase_table_offset);
                 Ok(
-                    json!({"id":record,"name":name,"directory":directory,"source":source,"diagnostic":diagnostic,"imports":imports,"exports":exports,"fields":fields,"methods":methods,"method_count":method_count}),
+                    json!({"id":record,"name":name,"directory":directory,"source":source,"source_format":source_format,"source_extension":source_extension,"source_validation":source_validation,"diagnostic":diagnostic,"imports":imports,"import_bindings":import_bindings,"request_phases":request_phases,"phase_table_offset":phase_table_offset,"exports":exports,"fields":fields,"methods":methods,"method_count":method_count}),
                 )
             }
             "methods" => {

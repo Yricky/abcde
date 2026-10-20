@@ -815,7 +815,12 @@ pub(crate) fn discover(
             }
             return Ok(());
         }
-        if name == "ldexternalmodulevar" {
+        if matches!(
+            name,
+            "ldexternalmodulevar"
+                | "callruntime.ldlazymodulevar"
+                | "callruntime.wideldlazymodulevar"
+        ) {
             state.lexical.acc = VALUE | HOLE;
             return Ok(());
         }

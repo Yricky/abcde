@@ -55,17 +55,41 @@ pub enum TypedArrayKind {
     String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RequestPhase {
+    Eager,
+    Lazy,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleRecord {
     pub offset: u32,
     /// Raw module literal count, retained independently from entry counts.
     pub literal_count: u32,
     pub module_requests: Vec<String>,
+    /// None for a raw module_record_at read: phases live on the owning record.
+    pub request_phases: Option<Vec<RequestPhase>>,
+    pub phase_table_offset: Option<u32>,
     /// Runtime slots: regular imports first, followed by namespace imports.
     pub imports: Vec<ImportEntry>,
     pub local_exports: Vec<LocalExport>,
     pub indirect_exports: Vec<IndirectExport>,
     pub star_exports: Vec<StarExport>,
+}
+impl ModuleRecord {
+    pub fn request_phase(&self, index: u32) -> Result<RequestPhase> {
+        self.request_phases
+            .as_ref()
+            .context("unattached_module_request_phases: use Abc::module_record")?
+            .get(index as usize)
+            .copied()
+            .context("invalid_module_request_phase_index")
+    }
+    pub fn has_lazy_requests(&self) -> bool {
+        self.request_phases
+            .as_ref()
+            .is_some_and(|p| p.contains(&RequestPhase::Lazy))
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportEntry {
@@ -226,9 +250,49 @@ impl Abc {
         self.record_field(class_name, "scopeNames")
     }
     pub fn module_record(&self, class_name: &str) -> Result<Option<ModuleRecord>> {
-        self.record_field(class_name, "moduleRecordIdx")?
-            .map(|offset| self.module_record_at(offset))
-            .transpose()
+        let Some(offset) = self.record_field(class_name, "moduleRecordIdx")? else {
+            return Ok(None);
+        };
+        let mut module = self.module_record_at(offset)?;
+        let phase_offset = self
+            .record_field(class_name, "moduleRequestPhaseIdx")?
+            .unwrap_or(0);
+        let mut budget = ParseBudget::new(self.source.len() as usize)?;
+        budget.elements::<RequestPhase>(module.module_requests.len(), "module request phases")?;
+        let phases = if phase_offset == 0 {
+            vec![RequestPhase::Eager; module.module_requests.len()]
+        } else {
+            // This field points to a raw u32 count followed by one byte per
+            // request, not a tagged literal array. Keep request indexes intact.
+            let mut reader = self
+                .metadata_reader(phase_offset)
+                .context("invalid_module_request_phase_offset")?;
+            let count = reader
+                .u32()
+                .context("truncated_module_request_phases: count")?;
+            ensure!(
+                count as usize == module.module_requests.len(),
+                "module_request_phase_count_mismatch: {count} phases for {} requests",
+                module.module_requests.len()
+            );
+            let count = reader
+                .count(count, 1, "module request phase")
+                .context("truncated_module_request_phases")?;
+            let mut phases = Vec::with_capacity(count);
+            for index in 0..count {
+                phases.push(
+                    match reader.u8().context("truncated_module_request_phases")? {
+                        0 => RequestPhase::Eager,
+                        1 => RequestPhase::Lazy,
+                        value => bail!("unknown_module_request_phase: {value} at request {index}"),
+                    },
+                );
+            }
+            module.phase_table_offset = Some(phase_offset);
+            phases
+        };
+        module.request_phases = Some(phases);
+        Ok(Some(module))
     }
     /// Proves an ES module target only for references explicitly staying in this ABC.
     /// Native, CommonJS, JSON, cross-HAP and unresolved requests return false.
@@ -349,6 +413,8 @@ impl Abc {
             offset,
             literal_count,
             module_requests,
+            request_phases: None,
+            phase_table_offset: None,
             imports,
             local_exports,
             indirect_exports,

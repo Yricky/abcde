@@ -44,6 +44,87 @@ fn success(workspace: &Workspace, request: Value) -> Value {
     assert_eq!(task["status"], "complete", "{task}");
     task["result"].clone()
 }
+
+#[test]
+fn async_module_source_is_returned_through_workspace() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!("../../tests/fixtures/no-await-async.abc"))
+        .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let module = success(
+        &workspace,
+        json!({"operation":"module","session":opened["id"],"record":"&module&1"}),
+    );
+    let source = module["source"].as_str().expect("complete module source");
+    assert!(source.contains("async function"), "{source}");
+    assert!(source.contains("export"), "{source}");
+    abcde::emit::validate(source).unwrap();
+    assert_eq!(module["exports"]["local"][0]["export_name"], "answer");
+    assert_eq!(module["method_count"], 2);
+    workspace.shutdown();
+}
+#[test]
+fn lazy_module_source_and_phase_metadata_are_returned_through_workspace() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!("../../tests/fixtures/lazy-import.abc"))
+        .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let module = success(
+        &workspace,
+        json!({"operation":"module","session":opened["id"],"record":"&lazy_probe&1"}),
+    );
+    let source = module["source"]
+        .as_str()
+        .expect("complete Ark module source");
+    assert!(source.contains("import lazy"), "{source}");
+    assert_eq!(module["source_format"], "arkts");
+    assert_eq!(module["source_extension"], "ts");
+    assert_eq!(
+        module["source_validation"],
+        "oxc_projection_ark_imports_unchecked"
+    );
+    assert_eq!(module["request_phases"], json!(["lazy", "eager"]));
+    assert_eq!(module["imports"], json!(["./dep", "./eager"]));
+    assert_eq!(module["method_count"], 4);
+    assert!(module["phase_table_offset"].as_u64().unwrap() > 0);
+    assert_eq!(module["import_bindings"].as_array().unwrap().len(), 3);
+    workspace.shutdown();
+}
+
+#[test]
+fn lazy_bindings_remain_available_when_body_recovery_fails() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!(
+        "../../tests/fixtures/lazy-unsupported-body.abc"
+    ))
+    .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let module = success(
+        &workspace,
+        json!({"operation":"module","session":opened["id"],"record":"&lazy_unsupported&1"}),
+    );
+    assert!(module["source"].is_null());
+    assert!(
+        module["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported_closure_kind")
+    );
+    assert_eq!(module["request_phases"], json!(["lazy"]));
+    assert!(module["phase_table_offset"].as_u64().unwrap() > 0);
+    assert_eq!(
+        module["import_bindings"],
+        json!([{
+            "slot": 0, "local_name": "value", "import_name": "value",
+            "module_request_index": 0, "module_request": "./dep", "namespace": false
+        }])
+    );
+    workspace.shutdown();
+}
+
 #[test]
 fn actual_magic_open_full_listing_checksum_and_close() {
     let file = fixture();

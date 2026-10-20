@@ -336,12 +336,14 @@ fn unsupported_parent_does_not_erase_captured_templates_or_binding_identity() {
             binding = Some(b);
         }
         closures.push(Expr::Closure {
+            flavor: abcde::ir::FunctionFlavor::Sync,
             params: template.lowered.function.params,
             body: template.lowered.function.body,
             arrow: false,
         });
     }
     let function = Function {
+        flavor: abcde::ir::FunctionFlavor::Sync,
         name: "factory".into(),
         params: vec!["initial".into()],
         body: vec![

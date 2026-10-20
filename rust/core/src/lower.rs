@@ -2,7 +2,7 @@
 use crate::{
     abc::{Abc, Code, Method},
     cfg::{Graph, is_exit, is_jump},
-    ir::{Expr, Function, Statement, Stmt},
+    ir::{Expr, Function, FunctionFlavor, Statement, Stmt},
     isa::{Instruction, Isa, OperandKind},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -68,6 +68,7 @@ pub struct Lowered {
     pub classes: Vec<ClassOrigin>,
     pub property_definitions: usize,
     pub module_origins: Vec<crate::module::SlotOrigin>,
+    pub async_origins: Vec<crate::async_recovery::AsyncOrigin>,
     pub exception_origins: Vec<crate::exception::ExceptionOrigin>,
 }
 
@@ -193,6 +194,32 @@ fn lower_inner(
         }
     }
     let code = method.code.as_ref().context("method has no code")?;
+    let async_recovery = if method.function_kind() == 4 {
+        Some(
+            crate::async_recovery::recover(method, instructions).map_err(|error| {
+                let category = if error.to_string().starts_with("async_analysis_limit:") {
+                    "async_analysis_limit"
+                } else {
+                    "unsupported_async_protocol"
+                };
+                error.context(format!(
+                    "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
+                    context.active[0],
+                    method.offset,
+                    instructions.first().map_or(0, |i| i.offset)
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut async_origins = async_recovery
+        .as_ref()
+        .map(|r| vec![r.origin.clone()])
+        .unwrap_or_default();
+    let instructions = async_recovery
+        .as_ref()
+        .map_or(instructions, |r| r.instructions.as_slice());
     let normalized_instructions =
         if code.tries.is_empty() || role != crate::classes::Role::DerivedConstructor {
             None
@@ -219,7 +246,7 @@ fn lower_inner(
             .is_some_and(|n| n <= 65536),
         "excessive register count"
     );
-    let layout = if normalized_instructions.is_some() {
+    let layout = if normalized_instructions.is_some() || async_recovery.is_some() {
         crate::exception::ExceptionLayout::default()
     } else {
         crate::exception::ExceptionLayout::new(code, instructions)?
@@ -300,7 +327,7 @@ fn lower_inner(
                         if index == 0 {
                             matches!(child.function_kind(), 0 | 1)
                         } else {
-                            child.function_kind() == 0
+                            matches!(child.function_kind(), 0 | 4)
                         },
                         "unsupported_class_function_kind: {}",
                         child.function_kind()
@@ -331,12 +358,14 @@ fn lower_inner(
                         })?;
                     names.push(runtime_function_name(&child.name));
                     functions.push(crate::ir::ClassFunction {
+                        flavor: nested.function.flavor,
                         params: nested.function.params,
                         body: nested.function.body,
                     });
                     closures.extend(nested.closures);
                     classes.extend(nested.classes);
                     exception_origins.extend(nested.exception_origins);
+                    async_origins.extend(nested.async_origins);
                     property_definitions += nested.property_definitions;
                     module_bindings.origins.extend(nested.module_origins);
                     for import in nested.imports {
@@ -393,6 +422,7 @@ fn lower_inner(
                 fixes.push(Statement::synthetic(Stmt::Return(Some(class_temp))));
                 let value = Expr::call(
                     Expr::Closure {
+                        flavor: FunctionFlavor::Sync,
                         params: vec!["__abc_class".into()],
                         body: fixes,
                         arrow: true,
@@ -443,9 +473,9 @@ fn lower_inner(
                 let kind = child.function_kind();
                 ensure!(
                     if is_method {
-                        kind == 0
+                        matches!(kind, 0 | 4)
                     } else {
-                        matches!(kind, 1 | 2)
+                        matches!(kind, 1 | 2 | 4)
                     },
                     "unsupported_closure_kind: {kind} for {}",
                     ins.name
@@ -489,6 +519,7 @@ fn lower_inner(
                 closures.extend(nested.closures);
                 classes.extend(nested.classes);
                 exception_origins.extend(nested.exception_origins);
+                async_origins.extend(nested.async_origins);
                 property_definitions += nested.property_definitions;
                 module_bindings.origins.extend(nested.module_origins);
                 for import in nested.imports {
@@ -512,11 +543,13 @@ fn lower_inner(
                 diagnostics.insert("Nested function name/length descriptors assume standard Object.defineProperties and Object.setPrototypeOf intrinsics are unmodified. Captures use shared owner bindings; source scope names are not yet restored.".into());
                 let function = if is_method {
                     Expr::Method {
+                        flavor: nested.function.flavor,
                         params: nested.function.params,
                         body: nested.function.body,
                     }
                 } else {
                     Expr::Closure {
+                        flavor: nested.function.flavor,
                         params: nested.function.params,
                         body: nested.function.body,
                         arrow: kind == 2,
@@ -628,6 +661,11 @@ fn lower_inner(
     declarations.extend(body);
     Ok(Lowered {
         function: Function {
+            flavor: if async_recovery.is_some() {
+                FunctionFlavor::Async
+            } else {
+                FunctionFlavor::Sync
+            },
             name: function_name(method),
             params: (0..code.num_args - 3).map(|n| format!("arg{n}")).collect(),
             body: declarations,
@@ -638,6 +676,11 @@ fn lower_inner(
         elided_offsets: dead_copies
             .into_iter()
             .chain(removed_handlers)
+            .chain(
+                async_recovery
+                    .iter()
+                    .flat_map(|r| r.origin.removed_offsets.iter().copied()),
+            )
             .chain(
                 class_recovery
                     .overrides
@@ -664,6 +707,7 @@ fn lower_inner(
         property_definitions,
         module_origins: module_bindings.origins,
         exception_origins,
+        async_origins,
     })
 }
 
@@ -1516,6 +1560,9 @@ fn collect_expr(e: &Expr, names: &mut BTreeSet<String>) {
     match e {
         Expr::Name(n) => {
             names.insert(n.clone());
+        }
+        Expr::LazyImportRead { binding } => {
+            names.insert(binding.local.clone());
         }
         Expr::Unary { value, .. } | Expr::Update { value, .. } => collect_expr(value, names),
         Expr::Binary { left, right, .. } => {

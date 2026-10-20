@@ -29,6 +29,7 @@ pub fn emit_with_imports(function: &ir::Function, imports: &[ir::Import]) -> Res
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
+        allow_lazy: false,
     };
     let mut program = emitter.program(function)?;
     let mut body = emitter.ast.vec_with_capacity(imports.len() + 1);
@@ -49,27 +50,94 @@ pub fn emit_module(
     imports: &[ir::Import],
     metadata: &crate::metadata::ModuleRecord,
 ) -> Result<String> {
+    emit_module_with_format(
+        body,
+        imports,
+        metadata,
+        crate::module::ModuleFormat::EcmaScript,
+    )
+}
+
+pub fn emit_module_with_format(
+    body: &[ir::Statement],
+    imports: &[ir::Import],
+    metadata: &crate::metadata::ModuleRecord,
+    format: crate::module::ModuleFormat,
+) -> Result<String> {
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
+        allow_lazy: format == crate::module::ModuleFormat::ArkTs,
     };
     let a = emitter.ast;
     let mut statements = a.vec();
-    for request in &metadata.module_requests {
-        statements.push(
-            a.module_declaration_import_declaration(
-                SPAN,
-                None,
-                a.string_literal(SPAN, a.str(request), None),
-                None,
-                NONE,
-                ImportOrExportKind::Value,
-            )
-            .into(),
-        );
-    }
+    let mut lazy_declarations = std::collections::BTreeSet::new();
+    ensure!(
+        metadata
+            .request_phases
+            .as_ref()
+            .context("unattached_module_request_phases: use Abc::module_record")?
+            .len()
+            == metadata.module_requests.len(),
+        "module_request_phase_count_mismatch"
+    );
+    let mut imports_by_request = std::collections::BTreeMap::<u32, Vec<&ir::Import>>::new();
     for import in imports {
-        statements.push(emitter.import(import)?);
+        ensure!(
+            metadata.request_phase(import.module_request_index)? == import.phase,
+            "module_import_phase_mismatch"
+        );
+        ensure!(
+            metadata.module_requests[import.module_request_index as usize] == import.source,
+            "module_import_source_mismatch"
+        );
+        imports_by_request
+            .entry(import.module_request_index)
+            .or_default()
+            .push(import);
+    }
+    let has_lazy = metadata.has_lazy_requests();
+    for (index, request) in metadata.module_requests.iter().enumerate() {
+        let lazy = metadata.request_phase(index as u32)? == crate::metadata::RequestPhase::Lazy;
+        if lazy {
+            ensure!(emitter.allow_lazy, "unsupported_lazy_module_requests");
+            ensure!(
+                imports_by_request.contains_key(&(index as u32)),
+                "unsupported_lazy_request_without_binding: request {index}"
+            );
+        } else {
+            statements.push(
+                a.module_declaration_import_declaration(
+                    SPAN,
+                    None,
+                    a.string_literal(SPAN, a.str(request), None),
+                    None,
+                    NONE,
+                    ImportOrExportKind::Value,
+                )
+                .into(),
+            );
+        }
+        if has_lazy {
+            // Phase is part of request identity. Preserve serialized ordering
+            // even when one URL occurs as both eager and lazy requests.
+            for import in imports_by_request
+                .get(&(index as u32))
+                .into_iter()
+                .flatten()
+            {
+                if lazy {
+                    lazy_declarations.insert(statements.len());
+                }
+                statements.push(emitter.import(import)?);
+            }
+        }
+    }
+    if !has_lazy {
+        // Preserve existing eager-only source byte for byte.
+        for import in imports {
+            statements.push(emitter.import(import)?);
+        }
     }
     statements.extend(emitter.statements(body)?);
     for export in &metadata.local_exports {
@@ -92,6 +160,11 @@ pub fn emit_module(
         );
     }
     for export in &metadata.indirect_exports {
+        ensure!(
+            metadata.request_phase(u32::from(export.module_request_index))?
+                == crate::metadata::RequestPhase::Eager,
+            "unsupported_lazy_indirect_export"
+        );
         statements.push(
             a.module_declaration_export_named_declaration(
                 SPAN,
@@ -110,6 +183,11 @@ pub fn emit_module(
         );
     }
     for export in &metadata.star_exports {
+        ensure!(
+            metadata.request_phase(u32::from(export.module_request_index))?
+                == crate::metadata::RequestPhase::Eager,
+            "unsupported_lazy_star_export"
+        );
         statements.push(
             a.module_declaration_export_all_declaration(
                 SPAN,
@@ -131,7 +209,37 @@ pub fn emit_module(
         statements,
     );
     let source = Codegen::new().build(&program).code;
-    validate(&source).context("generated module failed Oxc validation")?;
+    validate(&source).context("generated module projection failed Oxc validation")?;
+    if lazy_declarations.is_empty() {
+        return Ok(source);
+    }
+    // Oxc 0.137 models source/defer import phases, but not Ark's lazy phase.
+    // Print each structured declaration separately, adapting only its import
+    // keyword. The body and all export nodes remain direct Oxc AST output.
+    // The validated ordinary-import projection is not Ark semantic validation.
+    let mut source = String::new();
+    for (index, statement) in program.body.into_iter().enumerate() {
+        let single = a.program(
+            SPAN,
+            SourceType::mjs(),
+            "",
+            a.vec(),
+            None,
+            a.vec(),
+            a.vec1(statement),
+        );
+        let printed = Codegen::new().build(&single).code;
+        if lazy_declarations.contains(&index) {
+            source.push_str("import lazy ");
+            source.push_str(
+                printed
+                    .strip_prefix("import ")
+                    .context("invalid_lazy_import_ast")?,
+            );
+        } else {
+            source.push_str(&printed);
+        }
+    }
     Ok(source)
 }
 
@@ -158,6 +266,7 @@ pub fn validate(source: &str) -> Result<()> {
 
 struct Emitter<'a> {
     ast: AstBuilder<'a>,
+    allow_lazy: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -171,6 +280,13 @@ impl<'a> Emitter<'a> {
         }
     }
     fn import(&self, import: &ir::Import) -> Result<Statement<'a>> {
+        if import.phase == crate::metadata::RequestPhase::Lazy {
+            ensure!(self.allow_lazy, "unsupported_lazy_module_requests");
+            ensure!(
+                import.imported.is_some(),
+                "unsupported_lazy_namespace_import"
+            );
+        }
         let a = self.ast;
         self.check_name(&import.local)?;
         let local = a.binding_identifier(SPAN, a.ident(&import.local));
@@ -249,7 +365,7 @@ impl<'a> Emitter<'a> {
             FunctionType::FunctionDeclaration,
             Some(a.binding_identifier(SPAN, a.ident(&function.name))),
             false,
-            false,
+            function.flavor == ir::FunctionFlavor::Async,
             false,
             NONE,
             NONE,
@@ -426,12 +542,16 @@ impl<'a> Emitter<'a> {
         constructor: bool,
     ) -> Result<ClassElement<'a>> {
         let a = self.ast;
+        ensure!(
+            !constructor || function.flavor == ir::FunctionFlavor::Sync,
+            "async constructor is invalid"
+        );
         let function = a.alloc_function(
             SPAN,
             FunctionType::FunctionExpression,
             None,
             false,
-            false,
+            function.flavor == ir::FunctionFlavor::Async,
             false,
             NONE,
             NONE,
@@ -470,6 +590,16 @@ impl<'a> Emitter<'a> {
             Expr::Name(name) => {
                 self.check_name(name)?;
                 a.expression_identifier(SPAN, a.ident(name))
+            }
+            Expr::LazyImportRead { binding } => {
+                ensure!(self.allow_lazy, "unsupported_lazy_module_requests");
+                ensure!(
+                    binding.phase == crate::metadata::RequestPhase::Lazy
+                        && binding.imported.is_some(),
+                    "invalid_lazy_import_binding"
+                );
+                self.check_name(&binding.local)?;
+                a.expression_identifier(SPAN, a.ident(&binding.local))
             }
             Expr::This => a.expression_this(SPAN),
             Expr::Super => a.expression_super(SPAN),
@@ -521,6 +651,7 @@ impl<'a> Emitter<'a> {
                 a.expression_new(SPAN, self.expr(callee)?, NONE, self.arguments(args)?)
             }
             Expr::Closure {
+                flavor,
                 params,
                 body,
                 arrow,
@@ -529,14 +660,22 @@ impl<'a> Emitter<'a> {
                 // Both forms inherit strict mode from the enclosing function.
                 let body = a.function_body(SPAN, a.vec(), self.statements(body)?);
                 if *arrow {
-                    a.expression_arrow_function(SPAN, false, false, NONE, params, NONE, body)
+                    a.expression_arrow_function(
+                        SPAN,
+                        false,
+                        *flavor == ir::FunctionFlavor::Async,
+                        NONE,
+                        params,
+                        NONE,
+                        body,
+                    )
                 } else {
                     a.expression_function(
                         SPAN,
                         FunctionType::FunctionExpression,
                         None,
                         false,
-                        false,
+                        *flavor == ir::FunctionFlavor::Async,
                         false,
                         NONE,
                         NONE,
@@ -546,7 +685,11 @@ impl<'a> Emitter<'a> {
                     )
                 }
             }
-            Expr::Method { params, body } => {
+            Expr::Method {
+                flavor,
+                params,
+                body,
+            } => {
                 // An actual object-method node supplies [[Call]] without [[Construct]]
                 // or an own prototype. Lowering proves its original home object unused.
                 let function = a.expression_function(
@@ -554,7 +697,7 @@ impl<'a> Emitter<'a> {
                     FunctionType::FunctionExpression,
                     None,
                     false,
-                    false,
+                    *flavor == ir::FunctionFlavor::Async,
                     false,
                     NONE,
                     NONE,
@@ -674,6 +817,7 @@ mod tests {
 
     fn function(body: Vec<Stmt>) -> ir::Function {
         ir::Function {
+            flavor: ir::FunctionFlavor::Sync,
             name: "example".into(),
             params: vec!["a".into(), "b".into(), "c".into()],
             body: body.into_iter().map(ir::Statement::synthetic).collect(),
@@ -688,9 +832,11 @@ mod tests {
     fn closure_forms_build_anonymous_ast_and_nested_returns() {
         for arrow in [false, true] {
             let closure = Expr::Closure {
+                flavor: ir::FunctionFlavor::Sync,
                 params: vec!["value".into()],
                 body: vec![ir::Statement::synthetic(Stmt::Return(Some(
                     Expr::Closure {
+                        flavor: ir::FunctionFlavor::Sync,
                         params: vec![],
                         body: vec![ir::Statement::synthetic(Stmt::Return(Some(Expr::name(
                             "value",
@@ -703,6 +849,7 @@ mod tests {
             let allocator = Allocator::default();
             let emitter = Emitter {
                 ast: AstBuilder::new(&allocator),
+                allow_lazy: false,
             };
             let expression = emitter.expr(&closure).unwrap();
             let (params, body) = match &expression {
@@ -761,6 +908,7 @@ mod tests {
                 vec!["x); evil(); ("],
             ] {
                 let result = emit(&function(vec![Stmt::Return(Some(Expr::Closure {
+                    flavor: ir::FunctionFlavor::Sync,
                     params: params.iter().map(|name| (*name).into()).collect(),
                     body: vec![],
                     arrow,
@@ -768,6 +916,40 @@ mod tests {
                 assert!(result.is_err(), "arrow={arrow}, params={params:?}");
             }
         }
+    }
+
+    #[test]
+    fn async_flavor_uses_native_ast_and_rejects_async_constructors() {
+        let mut f = function(vec![Stmt::Return(Some(Expr::Bool(false)))]);
+        f.flavor = ir::FunctionFlavor::Async;
+        assert!(emit(&f).unwrap().starts_with("async function"));
+        for arrow in [false, true] {
+            let expr = Expr::Closure {
+                flavor: ir::FunctionFlavor::Async,
+                params: vec![],
+                body: vec![],
+                arrow,
+            };
+            let source = returns(expr);
+            assert!(source.contains("async"), "{source}");
+            validate(&source).unwrap();
+        }
+        let source = returns(Expr::Method {
+            flavor: ir::FunctionFlavor::Async,
+            params: vec![],
+            body: vec![],
+        });
+        assert!(source.contains("async"), "{source}");
+        let expr = Expr::Class {
+            heritage: None,
+            constructor: ir::ClassFunction {
+                flavor: ir::FunctionFlavor::Async,
+                params: vec![],
+                body: vec![],
+            },
+            methods: vec![],
+        };
+        assert!(emit(&function(vec![Stmt::Return(Some(expr))])).is_err());
     }
 
     #[test]

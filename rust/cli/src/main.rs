@@ -20,8 +20,8 @@ const USAGE: &str = "abcde — Ark ABC → CFG → source IR → Oxc AST → Jav
   abcde inspect <file.abc|file.hap> [--entry ets/modules.abc] [--filter text] [--limit 20]
   abcde disasm <input> --method 0xOFFSET [--entry name] [--out instructions.json]
   abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json]
-  abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json]
-  abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all]
+  abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts]
+  abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts]
   abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all]
   abcde index-contexts <input> --out <new-report-directory>
   abcde context-ir <input> --context <explicit-context-id> [--entry name] --out <new-ir-file>
@@ -31,6 +31,7 @@ index-contexts discovers relationships independently of whole-function generatio
 scan processes every ABC entry and every method by default. It records failures explicitly.
 Method output is reconstructed fragments. module/scan-modules recover the supported ESM subset; original TypeScript is not recovered.
 --emit-all writes each supported method/module; otherwise scans retain 20 source/IR samples per ABC.
+--format defaults to esm (.mjs). arkts emits Ark import lazy syntax in .ts files; it requires an Ark compiler/runtime.
 ";
 
 struct Args {
@@ -82,7 +83,8 @@ impl Args {
                     "--record",
                     "--out",
                     "--ir",
-                    "--context"
+                    "--context",
+                    "--format"
                 ]
                 .contains(&key.as_str()),
                 "unknown option {key:?}"
@@ -100,8 +102,9 @@ impl Args {
             "inspect" => &["--entry", "--filter", "--limit"],
             "disasm" => &["--entry", "--method", "--out"],
             "decompile" => &["--entry", "--method", "--out", "--ir"],
-            "module" => &["--entry", "--record", "--out", "--ir"],
-            "scan" | "scan-modules" => &["--out", "--limit"],
+            "module" => &["--entry", "--record", "--out", "--ir", "--format"],
+            "scan" => &["--out", "--limit"],
+            "scan-modules" => &["--out", "--limit", "--format"],
             "index-contexts" => &["--out"],
             "context-ir" => &["--entry", "--context", "--out"],
             _ => unreachable!(),
@@ -116,12 +119,25 @@ impl Args {
             !emit_all || matches!(command.as_str(), "scan" | "scan-modules"),
             "--emit-all is only valid for scan or scan-modules"
         );
+        if let Some(format) = options.get("--format") {
+            ensure!(
+                matches!(format.as_str(), "esm" | "arkts"),
+                "invalid --format: expected esm or arkts"
+            );
+        }
         Ok(Some(Self {
             command,
             input,
             options,
             emit_all,
         }))
+    }
+    fn module_format(&self) -> abcde::module::ModuleFormat {
+        if self.get("--format") == Some("arkts") {
+            abcde::module::ModuleFormat::ArkTs
+        } else {
+            abcde::module::ModuleFormat::EcmaScript
+        }
     }
     fn get(&self, key: &str) -> Option<&str> {
         self.options.get(key).map(String::as_str)
@@ -212,6 +228,7 @@ fn run() -> Result<()> {
                 "diagnostics":template.lowered.diagnostics,
                 "closures":template.lowered.closures, "classes":template.lowered.classes,
                 "exception_origins":template.lowered.exception_origins,
+                "async_origins":template.lowered.async_origins,
                 "notes":["IR requires the selected creation context and shared external bindings; this is not standalone JavaScript or complete module source."]
             }),
         );
@@ -238,7 +255,12 @@ fn run() -> Result<()> {
         );
     }
     if args.command == "module" {
-        let result = abcde::module::decompile(&abc, args.required("--record")?, &isa)?;
+        let result = abcde::module::decompile_with_format(
+            &abc,
+            args.required("--record")?,
+            &isa,
+            args.module_format(),
+        )?;
         for diagnostic in &result.lowered.diagnostics {
             eprintln!("note: {diagnostic}");
         }
@@ -293,6 +315,7 @@ fn sidecar(result: &abcde::Decompiled, method: &Method) -> serde_json::Value {
         "state_machine":result.lowered.state_machine,"diagnostics":result.lowered.diagnostics,
         "elided_dead_hidden_copy_offsets":result.lowered.elided_offsets,
         "imports":result.lowered.imports,"import_origins":result.lowered.import_origins,
+        "async_origins":result.lowered.async_origins,
         "exception_origins":result.lowered.exception_origins,"property_definitions":result.lowered.property_definitions,"module_origins":result.lowered.module_origins,"classes":result.lowered.classes,"closures":result.lowered.closures,"lexical_slots":result.lowered.lexical_slots,"lexical_environments":result.lowered.lexical_environments,"literal_buffers":result.lowered.literal_buffers,
         "elided_lexical_offsets":result.lowered.elided_lexical_offsets,
         "origin_unit":"byte offset relative to method code; synthetic nodes have empty offsets",
@@ -690,25 +713,31 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
     }
     let notes = if args.command == "scan-modules" {
         vec![
-            "Every emitted module passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program.",
+            if args.module_format() == abcde::module::ModuleFormat::ArkTs {
+                "Ark output validates its ECMAScript projection with Oxc; import lazy syntax requires separate Ark compiler validation. It is not ordinary executable ESM and no eager conversion is applied."
+            } else {
+                "Every emitted module passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program."
+            },
             "Counts cover ABC records, including rejected non-ESM records; they are separate from method coverage. Unsupported records have no generated stubs.",
-            "emitted counts complete validated module sources; module_files_written counts actual .mjs files. Use --emit-all to materialize every success. Context-index records and method fragments are not module files.",
+            "emitted counts complete validated module sources; module_files_written counts actual files (.mjs for esm, .ts for arkts). Use --emit-all to materialize every success. Context-index records and method fragments are not module files.",
             "Supported initializers preserve proven first-store top-level lexical declarations across control flow, shared local slots, live exports and ordered eager requests. Serialized requests require a compatible dependency loader.",
-            "Shared/lazy/top-level-await modules, unverified dependencies, ambiguous initialization/captures and unsupported class/exception semantics are rejected. Original TypeScript types and original source text are not reconstructed.",
+            "Dependencies not verified as same-ABC ESM produce warnings and retain their requests. Independent namespace checks still apply. Shared/top-level-await modules, ambiguous initialization/captures and unsupported class/exception semantics are rejected. The esm format also rejects lazy requests; arkts preserves supported ordinary lazy imports. Dependencies are checked independently of their own output format.",
+            "Async recovery currently covers proven straight-line FunctionKind 4 bodies without await and their compiler reject wrapper. recovered_async_instances counts expanded function instances; recovered_async_awaits is zero in this stage. Original TypeScript types and source text are not reconstructed.",
         ]
     } else {
         vec![
             "Every emitted function passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program.",
             "Counts distinguish decode coverage from source lowering coverage. Unsupported methods have no generated stubs.",
             "Method fragments preserve resolved imports; module initialization requires the separate module command. Unresolved outer closures, unproven exception regions and original TypeScript types are not reconstructed.",
-            "Root methods remain callable projections requiring the original invocation environment. Supported nested definefunc bodies retain normal/arrow kind and proven lexical captures; other kinds and ambiguous environments are rejected.",
+            "Root methods remain callable projections requiring the original invocation environment. Supported nested definefunc bodies retain normal/arrow kind or proven no-await async kind and lexical captures; other kinds and ambiguous environments are rejected.",
         ]
     };
     let report = json!({"schema":2,"engine_version":env!("CARGO_PKG_VERSION"),"oxc_version":"0.137.0",
         "isa_schema_version":isa.version,"input":args.input,"input_sha256":input_sha,
         "elapsed_seconds":started.elapsed().as_secs_f64(),"method_limit_per_abc":if args.command=="scan" {args.get("--limit")} else {None},
         "record_limit_per_abc":if args.command=="scan-modules" {args.get("--limit")} else {None},
-        "output_kind":if args.command == "scan-modules" {"recovered_es_modules"} else {"method_fragments"},"original_source_recovered":false,"complete":reports.iter().all(|e|e["complete"]==true),
+        "output_kind":if args.command == "scan-modules" {if args.module_format() == abcde::module::ModuleFormat::ArkTs {"recovered_arkts_modules"} else {"recovered_es_modules"}} else {"method_fragments"},
+        "module_format":if args.command == "scan-modules" {Some(args.get("--format").unwrap_or("esm"))} else {None},"original_source_recovered":false,"complete":reports.iter().all(|e|e["complete"]==true),
         "notes":notes,"entries":reports});
     write_json(&out.join("summary.json"), &report)?;
     println!(
@@ -721,10 +750,11 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
 }
 
 fn module_sidecar(result: &abcde::module::DecompiledModule, abc: &Abc) -> serde_json::Value {
-    json!({"schema":1,"output_kind":"recovered_es_module","original_source_recovered":false,
+    json!({"schema":1,"output_kind":result.format.output_kind(),"source_extension":result.format.extension(),"validation":result.format.validation(),"original_source_recovered":false,
         "record":result.record_name,"initializer":metadata(abc.method(result.entry_method).expect("parsed module method")),
         "metadata":result.metadata,"body":result.body,"cfg":result.lowered.graph,
         "exception_origins":result.lowered.exception_origins,
+        "async_origins":result.lowered.async_origins,
         "module_origins":result.lowered.module_origins,"classes":result.lowered.classes,"closures":result.lowered.closures,
         "import_origins":result.lowered.import_origins,"imports":result.lowered.imports,
         "lexical_slots":result.lowered.lexical_slots,"property_definitions":result.lowered.property_definitions,
@@ -755,6 +785,11 @@ struct ModuleCounts {
     recovered_derived_class_instances: usize,
     emitted_with_exception_regions: usize,
     recovered_catch_regions: usize,
+    emitted_with_lazy_requests: usize,
+    recovered_lazy_requests: usize,
+    emitted_with_async: usize,
+    recovered_async_instances: usize,
+    recovered_async_awaits: usize,
     local_export_entries: usize,
 }
 type ModuleScan = (
@@ -773,9 +808,19 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
     for (index, class) in abc.classes.iter().take(args.limit(usize::MAX)?).enumerate() {
         counts.records_scanned += 1;
         let mut record = json!({"record":class.name});
-        match abcde::module::decompile(abc, &class.name, isa) {
+        match abcde::module::decompile_with_format(abc, &class.name, isa, args.module_format()) {
             Ok(result) => {
                 counts.emitted += 1;
+                counts.emitted_with_lazy_requests +=
+                    usize::from(result.metadata.has_lazy_requests());
+                counts.recovered_lazy_requests += result
+                    .metadata
+                    .request_phases
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|&&p| p == abcde::metadata::RequestPhase::Lazy)
+                    .count();
                 counts.emitted_with_initializer_control_flow +=
                     usize::from(result.lowered.graph.blocks.len() > 1);
                 counts.emitted_with_initializer_exception_regions += usize::from(
@@ -788,6 +833,14 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
                 counts.emitted_with_exception_regions +=
                     usize::from(!result.lowered.exception_origins.is_empty());
                 counts.recovered_catch_regions += result.lowered.exception_origins.len();
+                counts.emitted_with_async += usize::from(!result.lowered.async_origins.is_empty());
+                counts.recovered_async_instances += result.lowered.async_origins.len();
+                counts.recovered_async_awaits += result
+                    .lowered
+                    .async_origins
+                    .iter()
+                    .map(|origin| origin.await_offsets.len())
+                    .sum::<usize>();
                 counts.emitted_with_classes += usize::from(!result.lowered.classes.is_empty());
                 counts.recovered_class_instances += result.lowered.classes.len();
                 let self_bindings = result
@@ -824,18 +877,23 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
                 record["entry_method"] = result.entry_method.into();
                 record["local_exports"] = result.metadata.local_exports.len().into();
                 record["exception_origins"] = json!(result.lowered.exception_origins);
+                record["async_origins"] = json!(result.lowered.async_origins);
                 record["classes"] = json!(result.lowered.classes);
                 record["closures"] = result.lowered.closures.len().into();
                 record["module_accesses"] = result.lowered.module_origins.len().into();
+                record["output_kind"] = result.format.output_kind().into();
+                record["validation"] = result.format.validation().into();
+                record["request_phases"] = json!(result.metadata.request_phases);
                 if args.emit_all || samples.len() < 20 {
                     let base = format!("module-{index}");
-                    fs::write(dir.join(format!("{base}.mjs")), &result.source)?;
+                    let filename = format!("{base}.{}", result.format.extension());
+                    fs::write(dir.join(&filename), &result.source)?;
                     write_json(
                         &dir.join(format!("{base}.ir.json")),
                         &module_sidecar(&result, abc),
                     )?;
                     counts.module_files_written += 1;
-                    record["source_file"] = format!("{base}.mjs").into();
+                    record["source_file"] = filename.into();
                     if samples.len() < 20 {
                         samples.push(record.clone());
                     }

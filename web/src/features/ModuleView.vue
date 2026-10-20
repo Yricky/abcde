@@ -59,7 +59,7 @@ const methods = computed(() => {
         v-if="module"
         class="status-label"
         :class="{ warning: module.source === null }"
-        >{{ module.source === null ? "无法完整恢复" : "恢复完成" }}</span
+        >{{ module.source === null ? "无法完整恢复" : module.source_format === "arkts" ? "Ark 源码已恢复" : "恢复完成" }}</span
       >
     </div>
     <TaskStatus
@@ -84,7 +84,7 @@ const methods = computed(() => {
         <CodeEditor
           v-if="module.source !== null"
           :source="module.source"
-          :filename="`${module.name}.mjs`"
+          :filename="`${module.name}.${module.source_extension ?? 'mjs'}`"
           :model-key="
             JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source'])
           "
@@ -124,6 +124,7 @@ const methods = computed(() => {
             class="mono"
           >
             {{ request }}
+            <span v-if="module.request_phases?.[index] === 'lazy'" class="label-muted"> · lazy</span>
           </p>
         </section>
         <section class="data-section">

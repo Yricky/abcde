@@ -2,7 +2,7 @@
 use abcde::{
     abc::Abc,
     isa::Isa,
-    module::{self, DecompiledModule},
+    module::{self, DecompiledModule, ModuleFormat},
 };
 use std::process::Command;
 
@@ -32,6 +32,9 @@ fn root(code: &[u8]) -> Method<'static> {
 struct Metadata<'a> {
     requests: Vec<&'a str>,
     imports: Vec<(&'a str, &'a str, u16)>,
+    namespaces: Vec<(&'a str, u16)>,
+    phases: Option<Vec<u8>>,
+    dependency_phases: Option<Vec<u8>>,
     locals: Vec<(&'a str, &'a str)>,
     indirect: Vec<(&'a str, &'a str, u16)>,
     stars: Vec<u16>,
@@ -96,6 +99,11 @@ fn module_record(bytes: &mut Vec<u8>, meta: &Metadata<'_>) -> u32 {
         .iter()
         .map(|(a, b, c)| (string(bytes, a), string(bytes, b), *c))
         .collect();
+    let namespaces: Vec<_> = meta
+        .namespaces
+        .iter()
+        .map(|(n, r)| (string(bytes, n), *r))
+        .collect();
     let locals: Vec<_> = meta
         .locals
         .iter()
@@ -118,7 +126,11 @@ fn module_record(bytes: &mut Vec<u8>, meta: &Metadata<'_>) -> u32 {
         word(bytes, b);
         bytes.extend_from_slice(&c.to_le_bytes());
     }
-    word(bytes, 0); // namespace import count
+    word(bytes, namespaces.len() as u32);
+    for (name, request) in namespaces {
+        word(bytes, name);
+        bytes.extend_from_slice(&request.to_le_bytes());
+    }
     word(bytes, locals.len() as u32);
     for (a, b) in locals {
         word(bytes, a);
@@ -145,7 +157,10 @@ fn fixture_bytes(methods: &[Method<'_>], strings: &[&str], meta: &Metadata<'_>) 
     let deps = if meta.omit_dependencies {
         vec![]
     } else {
-        meta.requests.clone()
+        let mut deps = meta.requests.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        deps.retain(|request| seen.insert(*request));
+        deps
     };
     let class_count = 1 + deps.len();
     let msl_start = 100 + class_count * 4;
@@ -170,6 +185,15 @@ fn fixture_bytes(methods: &[Method<'_>], strings: &[&str], meta: &Metadata<'_>) 
         };
         let mut fields = vec![("moduleRecordIdx", 0), ("isCommonjs", 0)];
         fields.extend(extra.iter().copied());
+        if (if ci == 0 {
+            &meta.phases
+        } else {
+            &meta.dependency_phases
+        })
+        .is_some()
+        {
+            fields.push(("moduleRequestPhaseIdx", 0));
+        }
         uleb(&mut bytes, fields.len() as u32);
         uleb(&mut bytes, if ci == 0 { methods.len() as u32 } else { 0 });
         bytes.push(0);
@@ -264,9 +288,26 @@ fn fixture_bytes(methods: &[Method<'_>], strings: &[&str], meta: &Metadata<'_>) 
             let offset = string(&mut bytes, name);
             patch(&mut bytes, at + 4, offset);
         }
-        let empty = Metadata::default();
+        let empty = Metadata {
+            requests: vec!["external-dep"; meta.dependency_phases.as_ref().map_or(0, Vec::len)],
+            ..Default::default()
+        };
         let offset = module_record(&mut bytes, if ci == 0 { meta } else { &empty });
         patch(&mut bytes, fields[0].0 + 10, offset);
+        if let Some(phases) = if ci == 0 {
+            &meta.phases
+        } else {
+            &meta.dependency_phases
+        } {
+            let offset = bytes.len() as u32;
+            word(&mut bytes, phases.len() as u32);
+            bytes.extend_from_slice(phases);
+            let field = fields
+                .iter()
+                .find(|(_, name)| *name == "moduleRequestPhaseIdx")
+                .unwrap();
+            patch(&mut bytes, field.0 + 10, offset);
+        }
     }
     bytes.resize(bytes.len() + methods.len() * 256 + class_count * 256, 0);
     let size = bytes.len() as u32;
@@ -579,22 +620,62 @@ fn root_implicit_runtime_arguments_are_rejected() {
     }
 }
 #[test]
-fn native_and_unresolved_dependencies_are_rejected() {
+fn native_and_unresolved_dependencies_warn_and_preserve_imports() {
     for request in ["@ohos:hilog", "&absent&1"] {
         let meta = Metadata {
-            requests: vec![request],
+            requests: vec![request, "&side&1"],
+            imports: vec![("value", "value", 0)],
+            locals: vec![("value", "value")],
             omit_dependencies: true,
             ..Default::default()
         };
-        rejects(&[root(&[101])], &[], &meta, "unverified_module_dependency");
+        let result = recover(
+            &[root(&[126, 0, 254, 9, 1, 0, 124, 0, 101])],
+            &["value"],
+            &meta,
+        )
+        .unwrap();
+        let warnings: Vec<_> = result
+            .lowered
+            .diagnostics
+            .iter()
+            .filter(|d| d.contains("unverified_module_dependency"))
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        for request in &meta.requests {
+            assert!(warnings.iter().any(|d| d.contains(request)));
+        }
+        execute(
+            &result,
+            &[
+                (request, "order.push('value'); export const value=42;"),
+                ("&side&1", "order.push('side');"),
+            ],
+            "await subject.evaluate({timeout:2000}); assert.equal(ns.value,42); assert.deepEqual(Array.from(context.order),['value','side']);",
+        );
     }
 }
+
 #[test]
-fn shared_top_level_await_and_lazy_flags_are_rejected_on_root_and_dependency() {
+fn verified_dependencies_do_not_warn() {
+    let meta = Metadata {
+        requests: vec!["&dep&1"],
+        ..Default::default()
+    };
+    let result = recover(&[root(&[101])], &[], &meta).unwrap();
+    assert!(
+        !result
+            .lowered
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("unverified_module_dependency"))
+    );
+}
+#[test]
+fn shared_and_top_level_await_flags_are_rejected_on_root_and_dependency() {
     for (flag, error) in [
         ("isSharedModule", "unsupported_shared_module"),
         ("hasTopLevelAwait", "unsupported_module_top_level_await"),
-        ("moduleRequestPhaseIdx", "unsupported_lazy_module_requests"),
     ] {
         for dependency in [false, true] {
             let mut meta = Metadata::default();
@@ -1707,13 +1788,16 @@ assert.equal(obj.read(),token); assert.equal(ns.Box.prototype.read.call({value:7
 }
 
 #[test]
-fn exception_tdz_guard_cannot_move_between_handlers_or_across_register_copies() {
+fn exception_tdz_guard_cannot_move_between_handlers_or_across_observable_register_copies() {
     // Ark loads Hole outside the try and throws only at its guard inside.
     // Reading the corresponding ESM import early would escape that handler.
     for (code, region) in [
         (vec![126, 0, 254, 9, 2, 0, 100, 100], (2, 5, 0, 7, 0)),
         (vec![126, 0, 254, 9, 2, 0, 100, 100], (0, 2, 0, 7, 0)),
-        (vec![126, 0, 97, 0, 254, 9, 2, 0, 100, 100], (0, 9, 0, 9, 0)),
+        (
+            vec![126, 0, 97, 0, 254, 9, 2, 0, 100, 96, 0, 100],
+            (0, 9, 0, 9, 0),
+        ),
     ] {
         let mut child = method("read", 1, 0, &code);
         child.tries = vec![region];
@@ -2310,7 +2394,7 @@ fn native_method_home_proof_joins_aliases_and_rejects_unknown_inputs() {
 
 #[test]
 fn native_method_kinds_hidden_protocols_and_unsupported_children_fail_closed() {
-    for kind in [1, 2, 3, 4, 5, 6] {
+    for kind in [1, 2, 3, 5, 6] {
         let mut child = class_method("m", 0, 0, &[101]);
         child.kind = kind;
         rejects(
@@ -2885,5 +2969,995 @@ fn class_self_capture_does_not_promote_another_captured_frame() {
             ..Default::default()
         },
         "unsupported_capture_initialization",
+    );
+}
+
+fn async_method<'a>(name: &'a str, args: u32, body: &[u8]) -> Method<'a> {
+    let mut bytes = vec![0xae, 0x61, 0];
+    bytes.extend_from_slice(body);
+    let handler = bytes.len() as u32;
+    bytes.extend_from_slice(&[0x61, 1, 0xce, 0, 0x64]);
+    let mut m = method(name, 2, args, &bytes);
+    m.kind = 4;
+    m.tries = vec![(3, handler - 3, 0, handler, 5)];
+    m
+}
+
+#[test]
+fn async_class_members_and_functions_preserve_native_promise_semantics() {
+    let result = recover(
+        &[
+            class_root(8, 0),
+            class_method("C", 0, 0, &[0x65]),
+            async_method("answer", 0, &[0x03, 0xcd, 0, 0x64]),
+            async_method("echo", 1, &[0x60, 5, 0xcd, 0, 0x64]),
+            async_method("fail", 1, &[0x60, 5, 0xfe, 0]),
+            async_method("empty", 0, &[0x00, 0xcd, 0, 0x64]),
+            async_method("get", 0, &[0x49, 0, 7, 0, 0xcd, 0, 0x64]),
+        ],
+        &["value"],
+        &Metadata {
+            locals: vec![("C", "C")],
+            class_buffers: vec![class_buffer(
+                &[
+                    ("answer", 2, 0),
+                    ("get", 6, 0),
+                    ("echo", 3, 1),
+                    ("fail", 4, 1),
+                    ("empty", 5, 0),
+                ],
+                2,
+            )],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.lowered.async_origins.len(), 5);
+    assert!(
+        result
+            .lowered
+            .async_origins
+            .iter()
+            .all(|o| o.await_offsets.is_empty())
+    );
+    execute(
+        &result,
+        &[],
+        r#"
+await subject.evaluate();
+const C=ns.C, instance=new C();
+assert.equal(await instance.answer(),false);
+for(const f of [C.prototype.answer,C.prototype.get,C.echo,C.fail,C.empty]) {
+  assert.equal(Object.hasOwn(f,'prototype'),false);
+  assert.throws(()=>new f(),{name:'TypeError'});
+}
+assert.equal(C.prototype.answer.name,'answer'); assert.equal(C.prototype.answer.length,0);
+assert.equal(C.echo.name,'echo'); assert.equal(C.echo.length,1);
+assert.equal(await C.empty(),undefined);
+const marker={tag:'rejection'};
+let rejected; assert.doesNotThrow(()=>{rejected=C.fail(marker)});
+await assert.rejects(rejected,e=>e===marker);
+let getter; assert.doesNotThrow(()=>{getter=C.prototype.get.call({get value(){throw marker}})});
+await assert.rejects(getter,e=>e===marker);
+let calls=0; const promise=C.echo({then(resolve){calls++;resolve(37)}});
+assert.equal(calls,0); assert.equal(await promise,37); assert.equal(calls,1);
+"#,
+    );
+
+    let function = recover(
+        &[
+            root(&[0x33, 0, 1, 0, 1, 0x7c, 0, 0x65]),
+            async_method("echo", 1, &[0x60, 5, 0xcd, 0, 0x64]),
+        ],
+        &[],
+        &exports(&["echo"]),
+    )
+    .unwrap();
+    execute(
+        &function,
+        &[],
+        r#"
+await subject.evaluate();
+assert.equal(await ns.echo(42),42); assert.equal(ns.echo.name,'echo'); assert.equal(ns.echo.length,1);
+assert.equal(Object.hasOwn(ns.echo,'prototype'),false); assert.throws(()=>new ns.echo(),{name:'TypeError'});
+"#,
+    );
+}
+
+#[test]
+fn async_protocol_rejects_malformed_carriers_handlers_and_completions() {
+    let good = || async_method("f", 0, &[0x03, 0xcd, 0, 0x64]);
+    let mut cases = Vec::new();
+    let mut m = good();
+    m.tries.clear();
+    cases.push(m);
+    let mut m = good();
+    m.code[5] = 1;
+    cases.push(m); // wrong resolve carrier
+    let mut m = good();
+    m.code[10] = 1;
+    cases.push(m); // wrong reject carrier
+    let mut m = good();
+    m.code[8] = 0;
+    cases.push(m); // handler overwrites carrier
+    let mut m = good();
+    m.tries[0].1 = 1;
+    cases.push(m); // incomplete wrapper
+    let mut m = good();
+    m.code[9] = 0xcd;
+    cases.push(m); // resolve in reject handler
+    cases.push(async_method("f", 0, &[0x60, 0, 0xcd, 0, 0x64])); // escaped carrier
+    cases.push(async_method("f", 0, &[0x61, 0, 0x03, 0xcd, 0, 0x64])); // carrier overwrite
+    cases.push(async_method("f", 0, &[0xcd, 0, 0x64])); // accumulator carrier leakage
+    cases.push(async_method("f", 0, &[0x03, 0x64])); // unresolved return
+    cases.push(async_method("f", 0, &[0x03, 0x65])); // unresolved implicit return
+    cases.push(async_method("f", 0, &[0x03, 0xcd, 0])); // handler normal entry
+    cases.push(async_method("f", 0, &[0x03, 0x4d, 2, 0xcd, 0, 0x64])); // branch
+    cases.push(async_method("f", 0, &[0x03, 0xae, 0xcd, 0, 0x64])); // repeated enter
+    cases.push(async_method("f", 0, &[0x03, 0x73, 0, 2, 0, 0xcd, 0, 0x64])); // implicit callrange reads carrier
+    for call in [vec![0x73, 0, 2, 0], vec![0xfd, 4, 2, 0, 0]] {
+        let mut body = vec![3];
+        body.extend(call);
+        body.extend([205, 1, 100]);
+        let mut m = async_method("f", 0, &body);
+        m.code[2] = 1; // carrier v1 is inside range v0..v2, not an explicit operand
+        let handler = m.tries[0].3 as usize;
+        m.code[handler + 1] = 0;
+        m.code[handler + 3] = 1;
+        cases.push(m);
+    }
+    for protocol in [
+        vec![0xc4, 0],
+        vec![0xc3, 0],
+        vec![0xbf],
+        vec![0xc0],
+        vec![0xb7, 1],
+    ] {
+        let mut body = vec![3];
+        body.extend(protocol);
+        body.extend([205, 0, 100]);
+        cases.push(async_method("f", 0, &body));
+    }
+    let mut m = good();
+    m.code.insert(9, 3);
+    m.tries[0].4 += 1;
+    cases.push(m); // handler side effect/value overwrite
+    let mut m = good();
+    m.tries.push((3, 4, 0, 7, 5));
+    cases.push(m); // user catch/multiple wrappers
+    let mut m = good();
+    m.code.splice(9..9, [96, 0]);
+    m.tries[0].4 += 2;
+    cases.push(m); // wrong exception reload
+    for child in cases {
+        rejects(
+            &[root(&[0x33, 0, 1, 0, 0, 0x7c, 0, 0x65]), child],
+            &[],
+            &exports(&["f"]),
+            "unsupported_async_protocol",
+        );
+    }
+}
+
+#[test]
+fn async_live_import_and_lexical_capture_keep_shared_bindings() {
+    let result = recover(
+        &[
+            root(&[
+                9, 1, 98, 10, 0, 0, 0, 61, 0, 51, 0, 1, 0, 0, 124, 0, 98, 20, 0, 0, 0, 61, 0, 101,
+            ]),
+            async_method(
+                "read",
+                0,
+                &[126, 0, 254, 9, 2, 0, 97, 1, 60, 0, 10, 0, 1, 0xcd, 0, 0x64],
+            ),
+        ],
+        &["value"],
+        &Metadata {
+            requests: vec!["&dep&1"],
+            imports: vec![("value", "value", 0)],
+            locals: vec![("read", "read")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.lowered.async_origins.len(), 1);
+    execute(
+        &result,
+        &[(
+            "&dep&1",
+            "export let value=1; export function change(){value=9}",
+        )],
+        r#"
+await subject.evaluate();
+assert.equal(await ns.read(),21);
+deps.get('&dep&1').namespace.change();
+assert.equal(await ns.read(),29);
+"#,
+    );
+}
+
+#[test]
+fn async_compiler_variants_keep_raw_code_and_original_offsets() {
+    let mut child = async_method("f", 1, &[0x60, 5, 0xfe, 0, 0, 0xcd, 0, 0x64]);
+    let handler = child.tries[0].3 as usize;
+    child.code.splice(handler + 2..handler + 2, [0x60, 1]);
+    child.tries[0].4 += 2;
+    let abc = fixture(
+        &[root(&[0x33, 0, 1, 0, 1, 0x7c, 0, 0x65]), child],
+        &[],
+        &exports(&["f"]),
+    );
+    let isa = Isa::load().unwrap();
+    let code = abc.methods[1].code.as_ref().unwrap();
+    let bytes = code.bytes.read().unwrap();
+    let result = module::decompile(&abc, RECORD, &isa).unwrap();
+    assert_eq!(code.bytes.read().unwrap(), bytes);
+    assert_eq!(code.tries.len(), 1);
+    let origin = &result.lowered.async_origins[0];
+    assert_eq!(origin.enter_offset, 0);
+    assert_eq!(origin.reject_handler, handler as u32);
+    assert_eq!(origin.resolve_offsets, vec![8]);
+    assert_eq!(
+        origin.removed_offsets,
+        vec![
+            0,
+            1,
+            8,
+            handler as u32,
+            handler as u32 + 2,
+            handler as u32 + 4,
+            handler as u32 + 6
+        ]
+    );
+    execute(
+        &result,
+        &[],
+        "await subject.evaluate(); const e={}; await assert.rejects(ns.f(e),x=>x===e);",
+    );
+    let standalone = abcde::decompile(&abc, &abc.methods[1], &isa).unwrap();
+    assert!(
+        standalone.source.starts_with("async function"),
+        "{}",
+        standalone.source
+    );
+    assert_eq!(
+        standalone.lowered.function.flavor,
+        abcde::ir::FunctionFlavor::Async
+    );
+}
+
+#[test]
+fn async_native_definemethod_uses_same_proof() {
+    let result = recover(
+        &[
+            root(&[4, 52, 0, 1, 0, 0, 124, 0, 101]),
+            async_method("m", 0, &[3, 205, 0, 100]),
+        ],
+        &[],
+        &exports(&["m"]),
+    )
+    .unwrap();
+    execute(
+        &result,
+        &[],
+        "await subject.evaluate(); assert.equal(await ns.m(),false); assert.equal(Object.hasOwn(ns.m,'prototype'),false); assert.throws(()=>new ns.m(),{name:'TypeError'});",
+    );
+    rejects(
+        &[root(&[4, 52, 0, 1, 0, 0, 124, 0, 101]), {
+            let mut m = method("m", 0, 0, &[101]);
+            m.kind = 4;
+            m
+        }],
+        &[],
+        &exports(&["m"]),
+        "unsupported_async_protocol",
+    );
+}
+
+#[test]
+fn async_cli_counts_origins_and_complete_module_files() {
+    let input = fixture_bytes(
+        &[
+            class_root(3, 0),
+            class_method("C", 0, 0, &[101]),
+            async_method("answer", 0, &[3, 205, 0, 100]),
+        ],
+        &[],
+        &Metadata {
+            locals: vec![("C", "C")],
+            class_buffers: vec![class_buffer(&[("answer", 2, 0)], 1)],
+            ..Default::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "abcde-async-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let abc = dir.join("module.abc");
+    std::fs::write(&abc, input).unwrap();
+    let ir = dir.join("module.ir.json");
+    let source = dir.join("module.mjs");
+    let output = Command::new(env!("CARGO_BIN_EXE_abcde"))
+        .arg("module")
+        .arg(&abc)
+        .args(["--record", RECORD, "--out"])
+        .arg(&source)
+        .arg("--ir")
+        .arg(&ir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sidecar: serde_json::Value = serde_json::from_slice(&std::fs::read(ir).unwrap()).unwrap();
+    assert_eq!(sidecar["async_origins"].as_array().unwrap().len(), 1);
+    assert_eq!(sidecar["async_origins"][0]["enter_offset"], 0);
+    assert_eq!(
+        sidecar["async_origins"][0]["await_offsets"],
+        serde_json::json!([])
+    );
+    let report = dir.join("report");
+    let output = Command::new(env!("CARGO_BIN_EXE_abcde"))
+        .arg("scan-modules")
+        .arg(&abc)
+        .arg("--out")
+        .arg(&report)
+        .arg("--emit-all")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report.join("summary.json")).unwrap()).unwrap();
+    let counts = &summary["entries"][0]["counts"];
+    assert_eq!(counts["emitted_with_async"], 1, "{summary}");
+    assert_eq!(counts["recovered_async_instances"], 1, "{summary}");
+    assert_eq!(counts["recovered_async_awaits"], 0, "{summary}");
+    assert_eq!(counts["module_files_written"], 1, "{summary}");
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report.join("abc-0/module-0.ir.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["async_origins"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn async_proof_rejects_excluded_key_implicit_carrier_reads_before_lowering() {
+    let isa = Isa::load().unwrap();
+    for excluded_keys in [vec![0xb3, 2, 2, 0], vec![0xfd, 0, 2, 0, 2, 0]] {
+        let mut body = vec![3];
+        body.extend(excluded_keys);
+        body.extend([205, 1, 100]);
+        let mut child = async_method("f", 0, &body);
+        child.registers = 3;
+        child.code[2] = 1; // carrier v1 is internal to keys v0..v2; source object is v2
+        let handler = child.tries[0].3 as usize;
+        child.code[handler + 1] = 0;
+        child.code[handler + 3] = 1;
+        let abc = fixture(
+            &[root(&[51, 0, 1, 0, 0, 124, 0, 101]), child],
+            &[],
+            &exports(&["f"]),
+        );
+        let method = &abc.methods[1];
+        let instructions = method.code.as_ref().unwrap().decode(&isa).unwrap();
+        let error = abcde::async_recovery::recover(method, &instructions)
+            .err()
+            .expect("async proof must itself reject the implicit carrier read");
+        assert!(
+            format!("{error:#}").contains("unproven implicit register range"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn async_root_budget_keeps_analysis_limit_failure_category() {
+    let mut body = vec![0xd5; 100_000]; // nop
+    body.extend([3, 205, 0, 100]);
+    let abc = fixture(
+        &[async_method("large", 0, &body)],
+        &[],
+        &Metadata::default(),
+    );
+    let error = abcde::decompile(&abc, &abc.methods[0], &Isa::load().unwrap())
+        .err()
+        .expect("async instruction proof must be bounded");
+    let outer = error.to_string();
+    assert!(outer.starts_with("async_analysis_limit:"), "{error:#}");
+    assert!(
+        outer.contains("root 0x") && outer.contains("method 0x") && outer.contains("entry pc 0x0"),
+        "{outer}"
+    );
+}
+
+fn recover_arkts(
+    methods: &[Method<'_>],
+    strings: &[&str],
+    meta: &Metadata<'_>,
+) -> anyhow::Result<DecompiledModule> {
+    module::decompile_with_format(
+        &fixture(methods, strings, meta),
+        RECORD,
+        &Isa::load().unwrap(),
+        ModuleFormat::ArkTs,
+    )
+}
+
+#[test]
+fn request_phase_tables_are_raw_checked_and_record_attached() {
+    use abcde::metadata::RequestPhase::{Eager, Lazy};
+    for (flags, phases, expected) in [
+        (vec![], None, vec![Eager, Eager]),
+        (vec![("moduleRequestPhaseIdx", 0)], None, vec![Eager, Eager]),
+        (vec![], Some(vec![0, 0]), vec![Eager, Eager]),
+        (vec![], Some(vec![0, 1]), vec![Eager, Lazy]),
+    ] {
+        let abc = fixture(
+            &[root(&[101])],
+            &[],
+            &Metadata {
+                requests: vec!["&dep&1", "&dep&1"],
+                flags,
+                phases: phases.clone(),
+                ..Default::default()
+            },
+        );
+        let attached = abc.module_record(RECORD).unwrap().unwrap();
+        assert_eq!(attached.request_phases, Some(expected));
+        assert_eq!(attached.phase_table_offset.is_some(), phases.is_some());
+        assert_eq!(attached.module_requests.len(), 2);
+        let raw = abc.module_record_at(attached.offset).unwrap();
+        assert!(raw.request_phases.is_none());
+        assert!(
+            raw.request_phase(0)
+                .unwrap_err()
+                .to_string()
+                .contains("unattached")
+        );
+    }
+    for (phases, expected) in [
+        (vec![2], "unknown_module_request_phase"),
+        (vec![], "module_request_phase_count_mismatch"),
+    ] {
+        rejects(
+            &[root(&[101])],
+            &[],
+            &Metadata {
+                requests: vec!["&dep&1"],
+                phases: Some(phases),
+                ..Default::default()
+            },
+            expected,
+        );
+    }
+    for offset in [1, u32::MAX] {
+        rejects(
+            &[root(&[101])],
+            &[],
+            &Metadata {
+                requests: vec!["&dep&1"],
+                flags: vec![("moduleRequestPhaseIdx", offset)],
+                ..Default::default()
+            },
+            "invalid_module_request_phase_offset",
+        );
+    }
+    // Put the phase table at the end of an otherwise real serialized ABC so
+    // the count is readable but its final phase byte is outside the file.
+    let meta = Metadata {
+        requests: vec!["&dep&1"],
+        phases: Some(vec![1]),
+        ..Default::default()
+    };
+    let original = fixture(&[root(&[101])], &[], &meta);
+    let offset = original
+        .module_record(RECORD)
+        .unwrap()
+        .unwrap()
+        .phase_table_offset
+        .unwrap() as usize;
+    let mut bytes = fixture_bytes(&[root(&[101])], &[], &meta);
+    bytes.truncate(offset + 4);
+    let len = bytes.len() as u32;
+    patch(&mut bytes, 16, len);
+    patch(&mut bytes, 64, len);
+    let abc = Abc::parse(bytes).unwrap();
+    assert!(
+        format!("{:#}", abc.module_record(RECORD).unwrap_err())
+            .contains("truncated_module_request_phases")
+    );
+}
+
+#[test]
+fn all_eager_phase_table_is_byte_identical_and_lazy_dependencies_do_not_block_parent() {
+    let mut meta = Metadata {
+        requests: vec!["&dep&1"],
+        ..Default::default()
+    };
+    let no_table = recover(&[root(&[101])], &[], &meta).unwrap().source;
+    meta.phases = Some(vec![0]);
+    assert_eq!(
+        recover(&[root(&[101])], &[], &meta).unwrap().source,
+        no_table
+    );
+    assert_eq!(
+        recover_arkts(&[root(&[101])], &[], &meta).unwrap().source,
+        no_table
+    );
+    meta.dependency_phases = Some(vec![1]);
+    assert_eq!(
+        recover(&[root(&[101])], &[], &meta).unwrap().source,
+        no_table
+    );
+    meta.phases = Some(vec![1]);
+    rejects(
+        &[root(&[101])],
+        &[],
+        &meta,
+        "unsupported_lazy_module_requests",
+    );
+}
+
+#[test]
+fn lazy_reads_use_regular_import_slots_and_remain_live_effectful_ir() {
+    use abcde::ir::{Expr, Stmt};
+    let meta = Metadata {
+        requests: vec!["&dep&1", "&other&1"],
+        imports: vec![("unused", "other", 1), ("value", "value", 0)],
+        phases: Some(vec![1, 0]),
+        ..Default::default()
+    };
+    for load in [vec![251, 21, 1], vec![251, 22, 1, 0]] {
+        let mut code = load.clone();
+        code.extend([254, 9, 1, 0, 0]); // TDZ proof, then overwrite the value.
+        let second = code.len() as u32;
+        code.extend(load);
+        code.extend([254, 9, 1, 0, 0, 101]);
+        let methods = [root(&code)];
+        let result = recover_arkts(&methods, &["value"], &meta).unwrap();
+        let reads: Vec<_> = result
+            .body
+            .iter()
+            .filter_map(|s| match &s.kind {
+                Stmt::Assign {
+                    value: Expr::LazyImportRead { binding },
+                    ..
+                } => Some((s, binding)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0].0.offsets, vec![0]);
+        assert!(reads[1].0.offsets.contains(&second));
+        for (_, binding) in reads {
+            assert_eq!(binding.local, "__abc_import_1");
+            assert_eq!(binding.module_request_index, 0);
+        }
+        assert_eq!(result.lowered.import_origins.len(), 2);
+        assert!(
+            result
+                .source
+                .contains("import lazy { value as __abc_import_1 } from \"&dep&1\";"),
+            "{}",
+            result.source
+        );
+        assert!(!result.source.contains("import \"&dep&1\";"));
+        assert!(result.source.contains("import \"&other&1\";"));
+        assert_eq!(
+            result.source.matches("__abc_acc = __abc_import_1").count(),
+            2
+        );
+        let abc = fixture(&methods, &["value"], &meta);
+        let error = abcde::decompile(&abc, &abc.methods[0], &Isa::load().unwrap())
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("unsupported_lazy_module_requests"));
+    }
+}
+
+#[test]
+fn lazy_imports_keep_unused_bindings_and_distinct_same_url_phases() {
+    let result = recover_arkts(
+        &[root(&[101])],
+        &[],
+        &Metadata {
+            requests: vec!["&dep&1", "&dep&1"],
+            imports: vec![("eager", "eager", 0), ("lazy", "lazy", 1)],
+            phases: Some(vec![0, 1]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.source.matches("import \"&dep&1\";").count(), 1);
+    assert!(result.source.contains("import { eager as __abc_import_0 }"));
+    assert!(
+        result
+            .source
+            .contains("import lazy { lazy as __abc_import_1 }")
+    );
+    assert_eq!(result.lowered.imports[0].module_request_index, 0);
+    assert_eq!(result.lowered.imports[1].module_request_index, 1);
+    assert_eq!(result.format.extension(), "ts");
+    assert_eq!(
+        result.format.validation(),
+        "oxc_projection_ark_imports_unchecked"
+    );
+}
+
+#[test]
+fn lazy_slot_phase_namespace_sendable_and_tdz_mismatches_are_explicit() {
+    for (load, phase, expected) in [
+        (vec![251, 21, 0], 0, "module_import_phase_mismatch"),
+        (vec![126, 0], 1, "module_import_phase_mismatch"),
+        (vec![251, 21, 1], 1, "invalid_external_module_slot"),
+        (vec![251, 23, 0], 1, "unsupported_instruction"),
+        (vec![251, 24, 0, 0], 1, "unsupported_instruction"),
+    ] {
+        let mut code = load;
+        code.extend([254, 9, 1, 0, 101]);
+        let error = recover_arkts(
+            &[root(&code)],
+            &["value"],
+            &Metadata {
+                requests: vec!["&dep&1"],
+                imports: vec![("value", "value", 0)],
+                phases: Some(vec![phase]),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+    let meta = Metadata {
+        requests: vec!["&dep&1"],
+        imports: vec![("value", "value", 0)],
+        phases: Some(vec![1]),
+        ..Default::default()
+    };
+    let error = recover_arkts(&[root(&[251, 21, 0, 0, 101])], &[], &meta)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("unproven_import_tdz"));
+    for meta in [
+        Metadata {
+            namespaces: vec![("ns", 0)],
+            ..Default::default()
+        },
+        Metadata {
+            indirect: vec![("value", "value", 0)],
+            ..Default::default()
+        },
+        Metadata {
+            stars: vec![0],
+            ..Default::default()
+        },
+    ] {
+        let error = recover_arkts(
+            &[root(&[101])],
+            &[],
+            &Metadata {
+                requests: vec!["&dep&1"],
+                phases: Some(vec![1]),
+                ..meta
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("unsupported_lazy_"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn lazy_loads_throw_at_original_pc_and_catches_keep_preload_register_state() {
+    let mut child = method(
+        "read",
+        1,
+        0,
+        &[
+            98, 7, 0, 0, 0, 97, 0, 251, 21, 0, 254, 9, 2, 0, 97, 0, 101, 96, 0, 100,
+        ],
+    );
+    child.tries = vec![(7, 7, 0, 17, 3)];
+    let meta = Metadata {
+        requests: vec!["&dep&1"],
+        imports: vec![("value", "value", 0)],
+        phases: Some(vec![1]),
+        locals: vec![("read", "read")],
+        ..Default::default()
+    };
+    let methods = [root(&[51, 0, 1, 0, 0, 124, 0, 101]), child];
+    let result = recover_arkts(&methods, &["value"], &meta).unwrap();
+    assert_eq!(result.lowered.import_origins[0].instruction_offset, 7);
+    assert_eq!(
+        result.lowered.exception_origins[0].throw_offsets,
+        vec![7, 10]
+    );
+    assert!(result.source.contains("catch"), "{}", result.source);
+    assert!(
+        result
+            .source
+            .contains("__abc_acc = __abc_v0;\n\t\treturn __abc_acc;"),
+        "{}",
+        result.source
+    );
+    let abc = fixture(&methods, &["value"], &meta);
+    let instructions = abc.methods[1]
+        .code
+        .as_ref()
+        .unwrap()
+        .decode(&Isa::load().unwrap())
+        .unwrap();
+    for i in instructions
+        .iter()
+        .filter(|i| i.name.contains("ldlazymodulevar"))
+    {
+        assert_eq!(abcde::effects::effect(i), abcde::effects::Effect::MayThrow);
+    }
+    // Splitting the load and Hole guard across different handlers is not a
+    // valid source TDZ timing proof, even though module evaluation itself throws.
+    let mut methods = methods;
+    methods[1].tries[0].1 = 3;
+    let error = recover_arkts(&methods, &["value"], &meta).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("unproven_import_tdz"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn lazy_async_live_read_preserves_shared_lexical_capture_and_origins() {
+    let result = recover_arkts(
+        &[
+            root(&[
+                9, 1, 98, 10, 0, 0, 0, 61, 0, 51, 0, 1, 0, 0, 124, 0, 98, 20, 0, 0, 0, 61, 0, 101,
+            ]),
+            async_method(
+                "read",
+                0,
+                &[
+                    251, 22, 0, 0, 254, 9, 2, 0, 97, 1, 60, 0, 10, 0, 1, 0xcd, 0, 0x64,
+                ],
+            ),
+        ],
+        &["value"],
+        &Metadata {
+            requests: vec!["&dep&1"],
+            imports: vec![("value", "value", 0)],
+            phases: Some(vec![1]),
+            locals: vec![("read", "read")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.lowered.async_origins.len(), 1);
+    assert_eq!(result.lowered.import_origins[0].instruction_offset, 3);
+    assert!(!result.lowered.lexical_slots.is_empty());
+    assert!(
+        result.source.contains("async function"),
+        "{}",
+        result.source
+    );
+    assert!(result.source.contains("__abc_lex_"), "{}", result.source);
+    let json = serde_json::to_string(&result.body).unwrap();
+    assert!(json.contains("LazyImportRead"));
+    assert_eq!(
+        result.format.validation(),
+        "oxc_projection_ark_imports_unchecked"
+    );
+}
+
+#[test]
+fn lazy_cli_explicit_format_labels_ts_output_and_request_phases() {
+    let input = fixture_bytes(
+        &[root(&[251, 21, 0, 254, 9, 1, 0, 101])],
+        &["value"],
+        &Metadata {
+            requests: vec!["&dep&1"],
+            imports: vec![("value", "value", 0)],
+            phases: Some(vec![1]),
+            ..Default::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "abcde-lazy-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let abc = dir.join("module.abc");
+    std::fs::write(&abc, input).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_abcde"))
+        .arg("module")
+        .arg(&abc)
+        .args(["--record", RECORD, "--out"])
+        .arg(dir.join("module.ts"))
+        .arg("--ir")
+        .arg(dir.join("module.ir.json"))
+        .args(["--format", "arkts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("module.ir.json")).unwrap()).unwrap();
+    assert_eq!(sidecar["output_kind"], "recovered_arkts_module");
+    assert_eq!(
+        sidecar["validation"],
+        "oxc_projection_ark_imports_unchecked"
+    );
+    assert_eq!(
+        sidecar["metadata"]["request_phases"],
+        serde_json::json!(["Lazy"])
+    );
+    let report = dir.join("report");
+    let output = Command::new(env!("CARGO_BIN_EXE_abcde"))
+        .arg("scan-modules")
+        .arg(&abc)
+        .arg("--out")
+        .arg(&report)
+        .args(["--emit-all", "--format", "arkts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(report.join("abc-0/module-0.ts").exists());
+    assert!(!report.join("abc-0/module-0.mjs").exists());
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(
+        summary["entries"][0]["counts"]["recovered_lazy_requests"],
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lazy_o2_tdz_copy_is_allowed_only_when_handler_cannot_observe_it() {
+    let metadata = Metadata {
+        requests: vec!["&dep&1"],
+        imports: vec![("value", "value", 0)],
+        phases: Some(vec![1]),
+        locals: vec![("read", "read")],
+        ..Default::default()
+    };
+    let root = || root(&[51, 0, 1, 0, 0, 124, 0, 101]);
+    let child = |observed: u8| {
+        let mut child = method(
+            "read",
+            2,
+            0,
+            &[
+                0, 251, 21, 0, 97, 1, 254, 9, 2, 0, 96, 1, 100, 97, 0, 96, observed, 100,
+            ],
+        );
+        child.tries = vec![(1, 12, 0, 13, 5)];
+        child
+    };
+    let result = recover_arkts(&[root(), child(0)], &["value"], &metadata).unwrap();
+    assert_eq!(
+        result.lowered.exception_origins[0].throw_offsets,
+        vec![1, 6]
+    );
+    assert_eq!(result.lowered.import_origins[0].instruction_offset, 1);
+    let error = recover_arkts(&[root(), child(1)], &["value"], &metadata)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("unproven_import_tdz"),
+        "{error:#}"
+    );
+    // A handler call could throw into an enclosing handler that reads the old
+    // register. Until overwrite is proved, such handlers remain unsupported.
+    let mut throwing = child(0);
+    throwing.code.splice(15..15, [41, 0]);
+    throwing.tries[0].4 += 2;
+    let error = recover_arkts(&[root(), throwing], &["value"], &metadata)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("unproven_import_tdz"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn lazy_wide_slot_above_u8_maps_through_regular_import_request_index() {
+    let mut imports = vec![("unused", "unused", 0); 260];
+    imports.push(("value", "value", 1));
+    let metadata = Metadata {
+        requests: vec!["&eager&1", "&lazy&1"],
+        imports,
+        phases: Some(vec![0, 1]),
+        ..Default::default()
+    };
+    let result = recover_arkts(
+        &[root(&[251, 22, 4, 1, 254, 9, 1, 0, 101])],
+        &["value"],
+        &metadata,
+    )
+    .unwrap();
+    assert_eq!(result.lowered.import_origins[0].module_slot, 260);
+    assert_eq!(
+        result.lowered.import_origins[0].import.module_request_index,
+        1
+    );
+    assert!(
+        result
+            .source
+            .contains("import lazy { value as __abc_import_260 }")
+    );
+    let error = recover_arkts(
+        &[root(&[251, 21, 0, 254, 9, 1, 0, 101])],
+        &["value"],
+        &Metadata {
+            requests: vec!["&eager&1"],
+            namespaces: vec![("namespace", 0)],
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}").contains("invalid_external_module_slot"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn lazy_declarations_preserve_phase_sensitive_request_order() {
+    let result = recover_arkts(
+        &[root(&[101])],
+        &[],
+        &Metadata {
+            requests: vec!["&same&1", "&same&1"],
+            imports: vec![("lazy", "lazy", 0), ("eager", "eager", 1)],
+            phases: Some(vec![1, 0]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        result.source.find("import lazy").unwrap()
+            < result.source.find("import \"&same&1\"").unwrap()
+    );
+    let error = recover_arkts(
+        &[root(&[101])],
+        &[],
+        &Metadata {
+            requests: vec!["&dep&1"],
+            phases: Some(vec![1]),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}").contains("unsupported_lazy_request_without_binding"),
+        "{error:#}"
     );
 }

@@ -3,7 +3,7 @@ use crate::{
     abc::{Abc, Method},
     ir::{Expr, Import, Statement, Stmt},
     isa::{Instruction, OperandKind},
-    metadata::{Literal, ModuleRecord},
+    metadata::{Literal, ModuleRecord, RequestPhase},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -68,7 +68,14 @@ pub(crate) fn recover_with_layout(
                 result.literal_buffers += 1;
                 buffers[&key].clone()
             }
-            "ldexternalmodulevar" | "getmodulenamespace" => {
+            "ldexternalmodulevar"
+            | "getmodulenamespace"
+            | "callruntime.ldlazymodulevar"
+            | "callruntime.wideldlazymodulevar" => {
+                let lazy = matches!(
+                    name,
+                    "callruntime.ldlazymodulevar" | "callruntime.wideldlazymodulevar"
+                );
                 if module.is_none() {
                     module = Some(
                         abc.module_record(&method.class_name)?
@@ -77,7 +84,7 @@ pub(crate) fn recover_with_layout(
                 }
                 let module = module.as_ref().unwrap();
                 let slot = u32::try_from(i.operand(0)?)?;
-                let (import, original_name) = if name == "ldexternalmodulevar" {
+                let (import, original_name) = if name != "getmodulenamespace" {
                     let entry = module
                         .imports
                         .get(slot as usize)
@@ -85,6 +92,12 @@ pub(crate) fn recover_with_layout(
                     ensure!(
                         !entry.namespace,
                         "invalid_external_module_slot: namespace entries are not external-value slots"
+                    );
+                    let phase = module.request_phase(u32::from(entry.module_request_index))?;
+                    ensure!(
+                        lazy == (phase == RequestPhase::Lazy),
+                        "module_import_phase_mismatch: {} reads slot {slot} with {phase:?} request phase",
+                        i.name
                     );
                     ensure!(
                         checked_before_effect(instructions, instruction_index)?
@@ -94,6 +107,8 @@ pub(crate) fn recover_with_layout(
                     );
                     (
                         Import {
+                            phase,
+                            module_request_index: u32::from(entry.module_request_index),
                             source: entry.module_request.clone(),
                             imported: Some(entry.import_name.clone()),
                             local: format!("__abc_import_{slot}"),
@@ -105,12 +120,19 @@ pub(crate) fn recover_with_layout(
                         .module_requests
                         .get(slot as usize)
                         .context("invalid_module_request_slot")?;
+                    let phase = module.request_phase(slot)?;
+                    ensure!(
+                        phase == RequestPhase::Eager,
+                        "unsupported_lazy_namespace_import"
+                    );
                     ensure!(
                         abc.is_esm_request(source)?,
                         "unverified_namespace_module: dependency must be a known ES module in this ABC"
                     );
                     (
                         Import {
+                            phase,
+                            module_request_index: slot,
                             source: source.clone(),
                             imported: None,
                             local: format!("__abc_namespace_{slot}"),
@@ -125,7 +147,13 @@ pub(crate) fn recover_with_layout(
                 if !result.imports.iter().any(|e| e.local == import.local) {
                     result.imports.push(import.clone());
                 }
-                let expression = Expr::name(&import.local);
+                let expression = if lazy {
+                    Expr::LazyImportRead {
+                        binding: import.clone(),
+                    }
+                } else {
+                    Expr::name(&import.local)
+                };
                 result.origins.push(BindingOrigin {
                     owner_method: method.offset,
                     instruction_offset: i.offset,
@@ -162,11 +190,67 @@ pub(crate) fn exception_tdz_timing(
     if layout.regions.is_empty() {
         return true;
     }
-    let Some(guard) = instructions.get(index + 1) else {
-        return false;
-    };
-    guard.name == "throw.undefinedifholewithname"
-        && layout.dispatch(instructions[index].offset) == layout.dispatch(guard.offset)
+    let dispatch = layout.dispatch(instructions[index].offset);
+    let mut modified = std::collections::BTreeSet::new();
+    for next in instructions[index + 1..].iter().take(4096) {
+        match next.name.as_str() {
+            "nop" => {}
+            "sta" | "mov" => {
+                let Ok(register) = next.operand(0) else {
+                    return false;
+                };
+                modified.insert(register);
+            }
+            "throw.undefinedifholewithname" | "throw.undefinedifhole" => {
+                if layout.dispatch(next.offset) != dispatch {
+                    return false;
+                }
+                if modified.is_empty() {
+                    return true;
+                }
+                let crate::exception::Dispatch::Handler(handler) = dispatch else {
+                    // Frame-local register writes cannot be seen after unwind.
+                    return true;
+                };
+                let Some(start) = instructions.iter().position(|i| i.offset == handler) else {
+                    return false;
+                };
+                // O2 commonly saves the import in a temporary before its guard.
+                // Prove that the handler cannot observe those copies, including
+                // through a later throw, before moving the TDZ throw to the load.
+                // Branching handlers require a separate dataflow proof.
+                for i in instructions[start..].iter().take(4096) {
+                    if crate::cfg::is_jump(&i.name)
+                        || crate::effects::effect(i) != crate::effects::Effect::Pure
+                    {
+                        return false;
+                    }
+                    let writes_first = matches!(i.name.as_str(), "sta" | "mov");
+                    if i.operands.iter().enumerate().any(|(index, operand)| {
+                        operand.kind == OperandKind::Register
+                            && !(writes_first && index == 0)
+                            && modified.contains(&operand.value)
+                    }) {
+                        return false;
+                    }
+                    if writes_first {
+                        let Ok(register) = i.operand(0) else {
+                            return false;
+                        };
+                        modified.remove(&register);
+                    }
+                    if modified.is_empty()
+                        || matches!(i.name.as_str(), "return" | "returnundefined")
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Ark may load Hole and only throw at the subsequent explicit check. An ES

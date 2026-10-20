@@ -1,6 +1,12 @@
 //! Owned source IR: no source-text expressions, independent of Oxc arena lifetimes.
 use serde::Serialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum FunctionFlavor {
+    Sync,
+    Async,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Expr {
     Undefined,
@@ -9,6 +15,11 @@ pub enum Expr {
     Number(f64),
     String(String),
     Name(String),
+    /// A fresh read of the live import binding. It evaluates the dependency
+    /// before reading its current export and can run user code or throw.
+    LazyImportRead {
+        binding: Import,
+    },
     This,
     Super,
     NewTarget,
@@ -38,12 +49,14 @@ pub enum Expr {
         args: Vec<Expr>,
     },
     Closure {
+        flavor: FunctionFlavor,
         params: Vec<String>,
         body: Vec<Statement>,
         arrow: bool,
     },
     /// Native non-constructable ordinary method; its original home object is unobservable.
     Method {
+        flavor: FunctionFlavor,
         params: Vec<String>,
         body: Vec<Statement>,
     },
@@ -58,6 +71,7 @@ pub enum Expr {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ClassFunction {
+    pub flavor: FunctionFlavor,
     pub params: Vec<String>,
     pub body: Vec<Statement>,
 }
@@ -117,6 +131,7 @@ pub enum Stmt {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Function {
+    pub flavor: FunctionFlavor,
     pub name: String,
     pub params: Vec<String>,
     pub body: Vec<Statement>,
@@ -126,6 +141,8 @@ pub struct Function {
 /// denotes the default export. The local alias is separate from the export name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Import {
+    pub phase: crate::metadata::RequestPhase,
+    pub module_request_index: u32,
     pub source: String,
     pub imported: Option<String>,
     pub local: String,

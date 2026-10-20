@@ -5,7 +5,7 @@ use crate::{
     ir::{Expr, Import, Statement, Stmt},
     isa::{Instruction, Isa},
     lower::Lowered,
-    metadata::ModuleRecord,
+    metadata::{ModuleRecord, RequestPhase},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -308,7 +308,36 @@ fn validate_body(body: &[Statement], slots: &BTreeSet<u32>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum ModuleFormat {
+    EcmaScript,
+    ArkTs,
+}
+impl ModuleFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::EcmaScript => "mjs",
+            Self::ArkTs => "ts",
+        }
+    }
+    pub fn output_kind(self) -> &'static str {
+        match self {
+            Self::EcmaScript => "recovered_es_module",
+            Self::ArkTs => "recovered_arkts_module",
+        }
+    }
+    /// Oxc has no Ark lazy-import AST/parser support. Ark output validates a
+    /// normal-import projection; an Ark compiler must validate the dialect.
+    pub fn validation(self) -> &'static str {
+        match self {
+            Self::EcmaScript => "oxc_parse_and_semantic",
+            Self::ArkTs => "oxc_projection_ark_imports_unchecked",
+        }
+    }
+}
+
 pub struct DecompiledModule {
+    pub format: ModuleFormat,
     pub source: String,
     pub record_name: String,
     pub entry_method: u32,
@@ -331,27 +360,58 @@ pub(crate) fn check_record(abc: &Abc, record: &str) -> Result<()> {
         abc.record_field(record, "hasTopLevelAwait")?.unwrap_or(0) == 0,
         "unsupported_module_top_level_await"
     );
-    ensure!(
-        abc.record_field(record, "moduleRequestPhaseIdx")?
-            .unwrap_or(0)
-            == 0,
-        "unsupported_lazy_module_requests"
-    );
     Ok(())
 }
 
 /// Restores a supported record as a real ES module, with live export aliases.
 /// Dependencies retain serialized requests and must be linked by the caller.
+/// Dependencies not verified as same-ABC ESM are reported as diagnostics.
 pub fn decompile(abc: &Abc, record_name: &str, isa: &Isa) -> Result<DecompiledModule> {
+    decompile_with_format(abc, record_name, isa, ModuleFormat::EcmaScript)
+}
+
+pub fn decompile_with_format(
+    abc: &Abc,
+    record_name: &str,
+    isa: &Isa,
+    format: ModuleFormat,
+) -> Result<DecompiledModule> {
     check_record(abc, record_name)?;
     let metadata = abc
         .module_record(record_name)?
         .context("missing_module_record")?;
-    for request in &metadata.module_requests {
+    ensure!(
+        format == ModuleFormat::ArkTs || !metadata.has_lazy_requests(),
+        "unsupported_lazy_module_requests: select ArkTs output for import lazy declarations"
+    );
+    for entry in &metadata.imports {
         ensure!(
-            abc.is_esm_request(request)?,
-            "unverified_module_dependency: request must resolve to same-ABC ESM"
+            !entry.namespace
+                || metadata.request_phase(u32::from(entry.module_request_index))?
+                    == RequestPhase::Eager,
+            "unsupported_lazy_namespace_import"
         );
+    }
+    for entry in &metadata.indirect_exports {
+        ensure!(
+            metadata.request_phase(u32::from(entry.module_request_index))? == RequestPhase::Eager,
+            "unsupported_lazy_indirect_export"
+        );
+    }
+    for entry in &metadata.star_exports {
+        ensure!(
+            metadata.request_phase(u32::from(entry.module_request_index))? == RequestPhase::Eager,
+            "unsupported_lazy_star_export"
+        );
+    }
+    let mut dependency_diagnostics = Vec::new();
+    for request in &metadata.module_requests {
+        if !abc.is_esm_request(request)? {
+            dependency_diagnostics.push(format!(
+                "warning: unverified_module_dependency: request {request:?} could not be verified as same-ABC ESM; original request retained, dependency linking and runtime semantics must be supplied by the caller"
+            ));
+            continue;
+        }
         let target = if request.starts_with("@normalized:N&&&") {
             &request[15..]
         } else {
@@ -379,10 +439,13 @@ pub fn decompile(abc: &Abc, record_name: &str, isa: &Isa) -> Result<DecompiledMo
         initialized: BTreeSet::new(),
     };
     let mut lowered = crate::lower::lower_module(abc, entry, &instructions, isa, &state)?;
+    lowered.diagnostics.extend(dependency_diagnostics);
     // Instantiation resolves every static import, including bindings never read
     // by bytecode. Dropping these would hide missing/ambiguous export errors.
     for entry in &metadata.imports {
         let import = Import {
+            phase: metadata.request_phase(u32::from(entry.module_request_index))?,
+            module_request_index: u32::from(entry.module_request_index),
             source: entry.module_request.clone(),
             imported: (!entry.namespace).then(|| entry.import_name.clone()),
             local: if entry.namespace {
@@ -406,9 +469,10 @@ pub fn decompile(abc: &Abc, record_name: &str, isa: &Isa) -> Result<DecompiledMo
         body.pop();
     }
     validate_body(&body, &state.slots)?;
-    let source = crate::emit::emit_module(&body, &lowered.imports, &metadata)
+    let source = crate::emit::emit_module_with_format(&body, &lowered.imports, &metadata, format)
         .context("ast_validation_failed")?;
     Ok(DecompiledModule {
+        format,
         source,
         record_name: record_name.into(),
         entry_method: entry.offset,

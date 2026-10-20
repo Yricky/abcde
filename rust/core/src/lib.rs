@@ -1,4 +1,5 @@
 pub mod abc;
+pub mod async_recovery;
 pub mod bindings;
 pub mod browse;
 pub mod cfg;

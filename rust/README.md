@@ -84,6 +84,12 @@ rust/target/release/abcde scan-modules sample.hap --out /tmp/abc-module-report
 # 保存每个完整恢复的模块；用实际 .mjs 文件数衡量模块覆盖率
 rust/target/release/abcde scan-modules sample.hap --out /tmp/abc-module-files --emit-all
 
+# 恢复 Ark import lazy；输出 .ts，需要 Ark 编译器/运行时
+rust/target/release/abcde module sample.hap --entry ets/modules.abc \
+  --record 'exact-record-name' --format arkts --out module.ts --ir module.ir.json
+rust/target/release/abcde scan-modules sample.hap --format arkts \
+  --out /tmp/abc-ark-module-files --emit-all
+
 # 全量扫描全部 ABC、全部方法；默认只保存每个 ABC 的前 20 个成功样本
 rust/target/release/abcde scan sample.hap --out /tmp/abc-report
 
@@ -132,22 +138,28 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 - `getmodulenamespace` 按 **module request 索引**恢复 namespace import。仅接受能在同一 ABC 中验证为 ESM 的目标；native、CommonJS、JSON、跨 HAP 或未解析的目标不会被错误转换成通用 ES namespace。
 - `newlexenv`、`newlexenvwithname`、`ldlexvar`、`stlexvar`、`poplexenv` 与 Hole 检查经过 CFG 数据流分析。记录分配点、深度、槽位、初始化状态及内部环境值；合流要求环境栈一致，不能证明值可用时拒绝。可表示的局部槽位输出 `let`，原始名称保留为 sidecar 提示，不凭名称猜捕获关系。`newlexenv` 写入累加器的内部对象不能泄漏到普通 JS 运算。
 
-- `definefunc` 用真实 MSL MethodId 查找子方法并递归降低，直接构造匿名普通函数/箭头函数 AST。FunctionKind 按 bits 8–15 解码（已修复此前误读索引区编号的问题）。目前仅接受 FUNCTION=1、NC_FUNCTION=2；不把 async/generator/sendable 当作普通函数。
-- `definemethod` 的普通方法（serialized FunctionKind 0）恢复为原生 object method，再提取函数值；保留动态 this、arguments、不可构造性、无 own prototype、每次创建的独立身份及 name/length。所有子函数体仍递归验证。仅在创建点可证明 home object 是对象时接受；原始 home object 的直接 super/内部读取尚未恢复，相关函数继续拒绝。`definegettersetterbyvalue` 的安装和名称变化协议、async/generator 方法尚未接入。
+- `definefunc` 用真实 MSL MethodId 查找子方法并递归降低，直接构造匿名普通函数/箭头函数 AST。FunctionKind 按 bits 8–15 解码（已修复此前误读索引区编号的问题）。接受 FUNCTION=1、NC_FUNCTION=2，以及通过下述无 await 协议证明的 ASYNC_FUNCTION=4；异步函数生成原生 async AST。generator、async arrow、concurrent/sendable 继续拒绝。
+- `definemethod` 的普通方法（serialized FunctionKind 0）及经证明的无 await 异步方法（kind 4）恢复为原生 object method，再提取函数值；保留动态 this、arguments、不可构造性、无 own prototype、每次创建的独立身份及 name/length。所有子函数体仍递归验证。仅在创建点可证明 home object 是对象时接受；原始 home object 的直接 super/内部读取尚未恢复，相关函数继续拒绝。`definegettersetterbyvalue` 的安装和名称变化协议、generator 及带 await 方法尚未接入。
 - 捕获采用“所属方法 + 环境分配点 + 槽位”的共享 `let` 绑定，保留父子/兄弟函数之间的后续写入及不同父函数调用的独立性。普通闭包仍只接受创建时已初始化的外层槽位；类自身槽位额外接受下述经证明的创建后立即提交模式。拒绝捕获环境中的 Hole/internal 写入和 CFG 环上的重复分配。`poplexenv` 后返回的函数仍可引用已捕获绑定。
 - 箭头函数通过已恢复的词法槽位获取捕获值；活跃的隐式 this/new.target/FunctionObject、arguments 用法仍拒绝。已证明无用的隐藏参数复制会删除。普通嵌套函数保留动态 this、arguments 和可构造性。
 - 嵌套函数的 `.name` 按 MethodLiteral 规则解码，`.length` 使用 definefunc 的显式操作数；用 `Object.defineProperties` 和无原型描述符设置元信息，输出诊断说明依赖未被替换的标准 intrinsic。显式 ESCallType annotation 暂时拒绝，缺失时采用运行时默认的三个隐藏参数。
 - 子函数 imports 合并到同 record 的模块片段中，保持活绑定；跨 record 定义暂不接受。递归展开限制为 16 层、128 个方法实例、10 万条嵌套指令；循环方法引用报错，不生成占位函数。
 
-`decompile` / `scan` 的成功输出仍是**方法体恢复结果**。没有 import 的结果标为 `strict_callable_method_body`，带 import 的结果标为 `es_module_method_fragment`。后者不是完整模块：没有恢复初始化顺序、side-effect-only imports 或导出变量状态。顶层方法仍是调用投影，需调用者提供原始调用环境；嵌套 definefunc 已保留受支持的函数种类和经证明的捕获。派生类仅支持下述经验证的构造协议；尚未恢复独立扫描时缺失的外层环境、延迟初始化/循环捕获、async/generator 状态机和 TypeScript 类型。调用者需提供原有 this、实参、全局环境及依赖链接方式。函数和局部参数采用合成名称，部分结果仍带有较多寄存器临时变量。
+`decompile` / `scan` 的成功输出仍是**方法体恢复结果**。没有 import 的结果标为 `strict_callable_method_body`，带 import 的结果标为 `es_module_method_fragment`。后者不是完整模块：没有恢复初始化顺序、side-effect-only imports 或导出变量状态。顶层方法仍是调用投影，需调用者提供原始调用环境；嵌套 definefunc 已保留受支持的函数种类和经证明的捕获。派生类仅支持下述经验证的构造协议；尚未恢复独立扫描时缺失的外层环境、延迟初始化/循环捕获、await/generator 状态机和 TypeScript 类型。调用者需提供原有 this、实参、全局环境及依赖链接方式。函数和局部参数采用合成名称，部分结果仍带有较多寄存器临时变量。
 
 `module` / `scan-modules` 新增独立的 `recovered_es_module` 输出：选择 record 的唯一 `func_main_0`，按首次 `stmodulevar` 的实际位置生成 `let`，后续写入及嵌套函数共享同一绑定。保留 local export 别名、named/default/namespace imports、未读取的静态导入、indirect/star exports 和原始请求顺序。模块 API 为 `abcde::module::decompile(&abc, record_name, &isa)`，sidecar 包含模块元数据及带 owner 的槽位来源。
 
-当前模块恢复接受普通 ESM、经证明可结构化的初始化控制流和已支持的闭包/类树。对模块槽分别分析“必定初始化”和“可能初始化”，异常边使用抛错指令前的状态；每条正常完成路径必须初始化全部 local export。首次赋值保留在实际位置，且生成结果必须是模块顶层唯一的原生 let 声明；不会提前声明为 undefined。分支后合流的首次初始化可以恢复，条件初始化、多首次赋值点、块内导出声明、早期 return 和初始化器状态机仍拒绝。子函数写入要求其创建路径上该槽已初始化，可能未初始化的读取必须有可证明的 Hole 检查。依赖必须能在同一 ABC 验证为普通 ESM；shared、lazy、top-level await、native/CommonJS/JSON 和未知目标明确拒绝。输出保留原始请求，需要调用者提供对应模块及 loader；尚未自动导出整包依赖图。
+当前模块恢复接受普通 ESM、经证明可结构化的初始化控制流和已支持的闭包/类树。对模块槽分别分析“必定初始化”和“可能初始化”，异常边使用抛错指令前的状态；每条正常完成路径必须初始化全部 local export。首次赋值保留在实际位置，且生成结果必须是模块顶层唯一的原生 let 声明；不会提前声明为 undefined。分支后合流的首次初始化可以恢复，条件初始化、多首次赋值点、块内导出声明、早期 return 和初始化器状态机仍拒绝。子函数写入要求其创建路径上该槽已初始化，可能未初始化的读取必须有可证明的 Hole 检查。无法在同一 ABC 验证为普通 ESM 的请求保留原字符串，并产生 `unverified_module_dependency` 警告；namespace 对象读取仍须验证目标 ESM。模块自身的 shared、top-level await 等不支持形态继续拒绝；lazy 请求按下述输出格式处理。依赖包含 lazy 请求不再直接阻断父模块。输出保留原始请求，需要调用者提供对应模块及 loader；尚未自动导出整包依赖图。
+
+模块 lazy 恢复读取拥有者 record 的 `moduleRequestPhaseIdx` 原始阶段表（`u32 count + count × u8`），校验偏移、长度、预算、请求数量及 0/1 阶段值。`ModuleRecord.request_phases` 按请求索引保存，`Import` 同时记录请求索引和阶段，因此同一 URL 的 eager/lazy 请求保持独立。裸 `module_record_at` 没有拥有者信息，其阶段保持未附加状态；命名 `module_record` 才能提供完整阶段。
+
+普通 `callruntime.ldlazymodulevar` / `callruntime.wideldlazymodulevar` 按 regular import 槽位恢复为显式 `LazyImportRead`，保留活绑定、重复读取及结果未使用的读取；操作属于 `MayThrow`，异常状态使用原始指令前状态。Hole 检查之间只允许经过已证明安全的复制；catch 能观察到中间临时寄存器时仍拒绝。子函数、类方法和已支持的无 await async 函数共用同一导入绑定。
+
+`--format esm` 是默认格式，继续输出普通 `.mjs` 并拒绝模块自身的 lazy 请求。`--format arkts` 使用 `decompile_with_format(..., ModuleFormat::ArkTs)`，输出 `recovered_arkts_module` / `.ts`，按请求顺序生成 `import lazy`，保留未读取的 lazy 绑定且不为 lazy 请求生成 eager bare import。导入声明由 AST 按语句装配；Oxc 验证普通导入投影，sidecar 明确标记 `oxc_projection_ark_imports_unchecked`，完整 Ark 语法另外由 es2abc 验证。服务端会为自身包含 lazy 请求的模块选择 Ark 输出，页面显示对应扩展和请求阶段。此格式不是 Node 可执行的标准 ESM，也没有进行 eager 降级。sendable lazy、lazy namespace/间接导出/star export 继续明确拒绝；自定义 lazy `.mjs` loader、await 和类型恢复不在本阶段内。
 
 属性定义覆盖 `definepropertybyname`、`definefieldbyname`、`callruntime.definefieldbyvalue/index`，恢复 writable/enumerable/configurable 均为 true 的 own data property，保留 ACC 和异常行为。`stownbyname/value/index` 及已存在的 wide 形式仅在同一基本块可证明 receiver 是未逃逸的新对象时接受，数组仅接受 index stores；未知 receiver、类/prototype 和 nameset 变体仍拒绝。使用标准 `Object.defineProperty` / `Object.setPrototypeOf`，描述符无原型，避免继承的 get/set 干扰；与原有 Reflect.apply/defineProperties 一样，要求 intrinsic 未被应用替换。
 
-类恢复支持 `defineclasswithbuffer`：数据流明确证明 superclass 寄存器来自 `ldhole` 时，生成不带 extends 的真实 class AST；证明为普通 JS 值时生成 `class extends`，保留父表达式的一次求值、`extends null` 和无效父值在定义时抛错的行为。完整校验 class literal 的 key/method/affiliate 三元组与实例成员数，构造器接受 FunctionKind 0/1，普通成员接受 0；实例方法放在 prototype，静态方法放在类对象。保留类不可直接调用、方法不可构造、构造器返回值处理、动态 this、prototype/constructor 链及不可枚举成员描述符。name 来自方法元数据，length 来自指令/affiliate，必要时用无原型描述符恢复。
+类恢复支持 `defineclasswithbuffer`：数据流明确证明 superclass 寄存器来自 `ldhole` 时，生成不带 extends 的真实 class AST；证明为普通 JS 值时生成 `class extends`，保留父表达式的一次求值、`extends null` 和无效父值在定义时抛错的行为。完整校验 class literal 的 key/method/affiliate 三元组与实例成员数，构造器接受 FunctionKind 0/1，成员接受 0 或经过无 await 协议证明的 4；实例方法放在 prototype，静态方法放在类对象。保留类不可直接调用、方法不可构造、构造器返回值处理、动态 this、prototype/constructor 链及不可枚举成员描述符。name 来自方法元数据，length 来自指令/affiliate，必要时用无原型描述符恢复。
 
 类的构造器和成员沿用创建点的词法环境与模块状态，可以共享已验证的外层绑定。除下述受限类自身槽位外，其他尚未初始化的外层捕获、未验证的 super 协议、访问器、动态 computed/private/sendable 类协议继续拒绝；静态 name/length/prototype、实例 constructor 和同侧重复 literal key 因特殊布局暂不接受。未支持的成员不会被丢弃。sidecar 的 `classes` 记录定义者、创建偏移、构造器、`derived`、实例/静态成员数及捕获环境；展开类仍受统一递归深度、实例数和指令预算约束。
 
@@ -159,7 +171,9 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 普通函数、受支持的嵌套函数及类成员现在可以恢复受限的原生 `try/catch`。先校验异常表的指令边界、catch-all 形式及区间关系，按原始表顺序查询 first-match handler；结构化过程另行证明单入口、闭合区域、正常 continuation 与嵌套分派等价。handler 的 `code_size` 可以为 0，其执行范围由 CFG 决定。异常边独立于普通 successor，每个 ThrowSite 保留原始 PC；catch 接收抛出的原值，失败的 RHS 不提交寄存器写入，调用已发生的共享修改不回滚。
 
-异常路径也参与词法环境合流，环境栈不一致、未证明的 TDZ、普通跳转进入 handler、跨区域不兼容的分派、循环和未知操作效果继续拒绝。`finally` completion 和 async/await 协议尚未实现。模块初始化器也可恢复经证明的 try/catch，包括普通类定义外围的词法环境清理与原样重抛；只有成功路径会提交类定义结果和后续模块初始化。尚未证明效果的 protected opcode 仍拒绝。sidecar 的 `exception_origins` 记录 owner 方法、protected 起止 PC、handler、抛错指令及证明种类，展开实例与根方法覆盖分别统计。
+异常路径也参与词法环境合流，环境栈不一致、未证明的 TDZ、普通跳转进入 handler、跨区域不兼容的分派、循环和未知操作效果继续拒绝。`finally` completion、await 及带用户 catch 的 async 协议尚未实现。模块初始化器也可恢复经证明的 try/catch，包括普通类定义外围的词法环境清理与原样重抛；只有成功路径会提交类定义结果和后续模块初始化。尚未证明效果的 protected opcode 仍拒绝。sidecar 的 `exception_origins` 记录 owner 方法、protected 起止 PC、handler、抛错指令及证明种类，展开实例与根方法覆盖分别统计。
+
+无 await 的 async 恢复覆盖 kind 4 普通函数、实例/静态类方法及受支持的 `definemethod`。`async_recovery` 在普通 CFG、效果及词法分析前证明唯一局部 carrier、直线业务体、完整保护区和独立 reject handler，随后使用保留原始 PC 的指令视图，原始 ABC 不变。只删除已证明的 enter/save/resolve 和编译器 reject 包装，返回值和异常交由原生 async 语义处理。支持已核对的 O0 隐式返回尾部与 O2 异常暂存/重载形态；await、业务分支、额外用户 catch、carrier 逃逸以及其他函数种类仍明确拒绝。`async_origins` 记录 owner、enter/resolve/reject 和移除指令的原始 PC；`emitted_with_async` 统计完整模块，`recovered_async_instances` 按展开实例计数，本阶段 `recovered_async_awaits` 为 0。
 
 尚未验证的 opcode、异常区域和活跃隐藏参数会产生明确错误，包含方法、指令名和偏移，不输出伪运行时辅助函数或空实现。暂不做 minify：压缩不能代替语义恢复。
 
@@ -288,7 +302,7 @@ Rust 0.7.0 使用同一 HAP/ABC，并逐 ID 比较第六阶段全部 449,617 个
 
 154 项测试通过（比第六阶段增加 22 项），2 个既有外部样本探针默认忽略。Clippy denied-warnings、格式检查、独立规格及正确性复审均通过。8 个真实 HAP 方法执行验证通过：7 个单层 catch 覆盖 URI 解码、JSON 回退、getter/callback 异常、动态 this 和成功标志；1 个两层 catch 方法用合成 ESM 依赖验证内层回退与外层异常。真实 finally 样例仍明确拒绝。
 
-余下异常方法按指令形态盘点：8,152 个带 async 入口的方法全部未恢复；139 个匹配已观察 finally 模式的方法全部未恢复；其他异常方法仍有 22,063 个失败。分类仅用于下一阶段选样，不是源码结构证明，其他类别也可能包含未识别的 finally。try 内的类定义、未恢复的外层环境、super 协议、未知 opcode 和模块初始化 CFG 仍限制覆盖。
+余下异常方法按指令形态盘点：当时 8,152 个带 async 入口的方法全部未恢复（无 await 支持见后续 7B1 回归）；139 个匹配已观察 finally 模式的方法全部未恢复；其他异常方法仍有 22,063 个失败。分类仅用于下一阶段选样，不是源码结构证明，其他类别也可能包含未识别的 finally。try 内的类定义、未恢复的外层环境、super 协议、未知 opcode 和模块初始化 CFG 仍限制覆盖。
 
 异常分析额外限制为 512 个 region、100 万次表项与指令组合检查、4,096 个 ThrowSite，以及结构化器的 512 个块；超过预算明确拒绝。导入值的 TDZ 检查在异常方法中要求相邻且具有同一有效 handler。已支持类成员中的 catch，不代表已经支持在 try 内定义类。
 
@@ -296,7 +310,7 @@ Rust 0.7.0 使用同一 HAP/ABC，并逐 ID 比较第六阶段全部 449,617 个
 
 后续异步工作仍按 异常与异步恢复方案 推进：
 
-1. 7B1：普通 async 无 await，验证 enter/resolve/reject 整函数协议，生成原生 async 函数。
+1. 7B1 已实现：kind 4 直线无 await 函数及类方法，证明 enter/resolve/reject 协议并生成原生 async。下一步扩展可证明的分支。
 2. 7B2：单 await，再推进多 await/分支，验证拒绝分派和共享绑定；建立匹配 Ark VM 的调度差分验证。
 3. 7C/7D：completion 与 finally，再组合 async/finally、类及闭包。模块初始化 CFG、try 内类定义与更复杂的 super 协议继续单独验证。
 
@@ -395,3 +409,38 @@ Rust 0.8.0 将上下文发现从完整函数生成中分离，使用同一 HAP/A
 当前主要首失败为依赖未验证 5,847、异常控制流 2,167、方法 home object 未证明 1,862、类体 super 协议 1,598、内部值 1,312，以及派生控制流等限制。下一阶段宜按完整模块收益继续拆分 home object / getter-setter 安装和异常控制流；通用延迟捕获仍需要独立的时序证明。
 
 聚合数据和源码哈希见类自引用捕获报告。全部生成文件及逐项明细保存在仓库外。完整模块输出不保证其所有依赖均可恢复或脱离原平台运行；未恢复原始 TypeScript 类型，也未进行全包 Ark VM 差分执行。
+
+
+## 第十二阶段：无 await 的 async 模块恢复（2026-10-19）
+
+kind 4 普通函数、实例/静态类方法和受支持的 `definemethod` 接入同一协议证明，生成原生 async AST。仅接受直线业务体、唯一局部 carrier 和单个编译器 reject 包装；异常原值、Promise adoption、不可构造性、动态 this、name/length 以及共享捕获继续验证。await、分支、用户 catch、async arrow/concurrent/sendable 和异步构造器仍拒绝。
+
+| 同一真实 ABC 指标 | 本轮之前 | 7B1 |
+| --- | ---: | ---: |
+| 完整模块文件 / record | 9,564 / 25,607 | 9,602 / 25,607 |
+| 新增完整模块 / 旧成功模块回退 | — | 38 / 0 |
+| 带 async 的完整模块 / 展开实例 | 0 / 0 | 38 / 69 |
+| 已恢复 await | 0 | 0 |
+| 旧成功模块源码逐字节一致 | — | 9,564 |
+
+这里的 baseline 包含此前依赖检查降为警告等已有工作树改动，因此不与上一阶段的 8,774 直接归因比较。全部 9,602 个 `.mjs` 和配套 IR 实际落盘，输出均通过 Oxc 校验；不把单独方法片段计为完整模块。
+
+295 项工作区测试通过、5 项已有测试忽略；Clippy、格式检查、规格和代码审查通过。三份新增的零导入真实模块执行通过，分别验证普通 async 函数、实例方法和调用另一个对象方法的异步包装；后者使用构造参数传入受控对象验证返回、抛错、getter 抛错与 thenable 时序，没有模拟模块依赖。
+
+本机 DevEco 的 es2abc（ABC 13.0.1.0）以 O0/O2 编译源级 fixture，再反编译完整模块，并在 Node 中对照原 JS 执行。可复用命令如下（输出目录须不存在）：
+
+```sh
+python3 validation/probes/async_roundtrip.py /path/to/es2abc target/debug/abcde /tmp/new-async-roundtrip
+node validation/probes/async_real_modules.cjs /tmp/abcde-async-7b1-modules-final/abc-0
+```
+
+编译器哈希、参数、真实样本回归和限制见 7B1 报告。这是 Node 中的源码行为对照，未进行 Ark VM 差分；不代表原始 TS 类型或整个 HAP 运行环境已还原。
+
+
+### Lazy 模块恢复回归（2026-10-19）
+
+使用 `commercial-sample.hap` 全量扫描 24,039 个 record：普通 ESM 成功 4,470（原 3,555，新增 915）；Ark 格式成功 7,776（新增 4,221，其中自身 lazy 模块 3,306）。两种格式的结果不能相加。净新增由依赖 lazy 检查拆分 911、自身 lazy 支持 3,306、TDZ 安全复制证明 4 组成。原先 3,555 个成功模块无退化，源码逐字节一致。
+
+实际写出的 7,776 份 Ark 源码全部通过 es2abc 编译。O0/O2 编译器往返验证 4/4 通过；Rust 测试 308 通过（5 项可选私有样本测试跳过），Clippy、fmt、前端构建通过。编译通过不代表已经验证依赖链接或 Ark VM 运行时等价。
+
+详情和复现命令见内部回归记录，设计及边界见内部回归记录。

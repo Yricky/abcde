@@ -135,6 +135,10 @@ pub fn effect(i: &Instruction) -> Effect {
         | "dec"
         | "tryldglobalbyname"
         | "ldglobalvar"
+        // Lazy access evaluates the target module before reading its live
+        // export; preserve dispatch at the original load PC.
+        | "callruntime.ldlazymodulevar"
+        | "callruntime.wideldlazymodulevar"
         | "ldexternalmodulevar"
         | "ldlocalmodulevar" => MayThrow,
         _ => Unproven,
