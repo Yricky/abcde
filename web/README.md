@@ -37,3 +37,5 @@ python3 scripts/check_contract.py --url http://127.0.0.1:5173
 2026-10-19 的生产内嵌服务 CUA 检查已覆盖真实 HAP 目录、完整模块源码、恢复失败诊断/结构入口、方法反汇编和调试 JSON、方法名搜索跳转、字符串扫描取消、资源类型全库过滤、多限定条件和关联 WebP 预览，以及关闭 HAP 返回首页。Monaco 只读，检查期间未记录浏览器 warning/error。记录与截图位于 `/tmp/abcdecoder-real-ui/`。此项检查使用路径输入；不包含系统文件选择框的实际选取，也没有改写原始 HAP 来触发文件变化。
 
 同日最终 Release 服务补验：成功模块的附加恢复诊断可展开；真实 `string` 引用扫描返回匹配项并明确显示跳过的 2 个 UTF-16 引用及诊断，结果仍可跳转方法。相关截图为 `/tmp/abcdecoder-real-ui/source-diagnostic-release.jpg`、`partial-search-release.jpg`，记录为 `final-release-report.json`。
+
+模块源码页支持“完整源码 / 简化源码”选择，默认完整源码。两份内容由 Rust 返回，前端不解析或改写源码；切换保留在模块标签状态中，无额外请求，复制按钮使用当前显示内容。简化不可用时禁用对应选项，独立显示简化诊断，完整恢复状态不受影响。浏览器契约测试覆盖切换、复制、标签/结构页往返、不同标签独立状态和简化失败回退。

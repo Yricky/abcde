@@ -79,6 +79,9 @@ pub fn effect(i: &Instruction) -> Effect {
         "defineclasswithbuffer"
         | "definegettersetterbyvalue"
         | "async.await"
+        // Interpreter checks abrupt completion before SET_ACC. Specifier
+        // string proof is separate; loading/rejection remains asynchronous.
+        | "dynamicimport"
         | "throw"
         | "throw.undefinedifhole"
         | "throw.undefinedifholewithname"
@@ -137,6 +140,7 @@ pub fn effect(i: &Instruction) -> Effect {
         | "isin"
         | "instanceof"
         | "neg"
+        | "tonumeric"
         | "not"
         | "inc"
         | "dec"

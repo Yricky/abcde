@@ -5,6 +5,7 @@ pub mod browse;
 pub mod cfg;
 pub mod classes;
 pub mod context;
+mod dynamic_import;
 pub mod effects;
 pub mod emit;
 pub mod exception;
@@ -16,7 +17,9 @@ pub mod lower;
 pub mod metadata;
 pub mod module;
 pub mod properties;
+mod readable_names;
 mod reader;
+pub mod simplify;
 pub mod source;
 
 use anyhow::{Context, Result};

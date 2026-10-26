@@ -30,6 +30,8 @@ pub fn emit_with_imports(function: &ir::Function, imports: &[ir::Import]) -> Res
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
         allow_lazy: false,
+        readable: false,
+        names: Default::default(),
     };
     let mut program = emitter.program(function)?;
     let mut body = emitter.ast.vec_with_capacity(imports.len() + 1);
@@ -64,10 +66,37 @@ pub fn emit_module_with_format(
     metadata: &crate::metadata::ModuleRecord,
     format: crate::module::ModuleFormat,
 ) -> Result<String> {
+    emit_module_style(body, imports, metadata, format, false)
+}
+
+/// Readable view only: the original IR and complete-source emitter are unchanged.
+pub fn emit_simplified_module(
+    body: &[ir::Statement],
+    imports: &[ir::Import],
+    metadata: &crate::metadata::ModuleRecord,
+    format: crate::module::ModuleFormat,
+) -> Result<String> {
+    let body = crate::simplify::simplify(body);
+    emit_module_style(&body, imports, metadata, format, true)
+}
+
+fn emit_module_style(
+    body: &[ir::Statement],
+    imports: &[ir::Import],
+    metadata: &crate::metadata::ModuleRecord,
+    format: crate::module::ModuleFormat,
+    readable: bool,
+) -> Result<String> {
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
         allow_lazy: format == crate::module::ModuleFormat::ArkTs,
+        readable,
+        names: if readable {
+            crate::readable_names::module_names(body, imports, metadata)
+        } else {
+            Default::default()
+        },
     };
     let a = emitter.ast;
     let mut statements = a.vec();
@@ -148,7 +177,7 @@ pub fn emit_module_with_format(
                 None,
                 a.vec1(a.export_specifier(
                     SPAN,
-                    emitter.export_name(&name),
+                    emitter.export_name(emitter.local_name(&name)),
                     emitter.export_name(&export.export_name),
                     ImportOrExportKind::Value,
                 )),
@@ -267,9 +296,14 @@ pub fn validate(source: &str) -> Result<()> {
 struct Emitter<'a> {
     ast: AstBuilder<'a>,
     allow_lazy: bool,
+    readable: bool,
+    names: std::collections::BTreeMap<String, String>,
 }
 
 impl<'a> Emitter<'a> {
+    fn local_name<'b>(&'b self, name: &'b str) -> &'b str {
+        self.names.get(name).map(String::as_str).unwrap_or(name)
+    }
     fn export_name(&self, name: &str) -> ModuleExportName<'a> {
         if is_identifier_name(name) {
             self.ast
@@ -288,8 +322,9 @@ impl<'a> Emitter<'a> {
             );
         }
         let a = self.ast;
-        self.check_name(&import.local)?;
-        let local = a.binding_identifier(SPAN, a.ident(&import.local));
+        let name = self.local_name(&import.local);
+        self.check_name(name)?;
+        let local = a.binding_identifier(SPAN, a.ident(name));
         let specifier = match import.imported.as_deref() {
             None => a.import_declaration_specifier_import_namespace_specifier(SPAN, local),
             Some("default") => a.import_declaration_specifier_import_default_specifier(SPAN, local),
@@ -326,6 +361,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn binding(&self, name: &str) -> Result<BindingPattern<'a>> {
+        let name = self.local_name(name);
         self.check_name(name)?;
         Ok(self
             .ast
@@ -493,16 +529,32 @@ impl<'a> Emitter<'a> {
         })
     }
 
+    fn member(&self, object: &Expr, key: &Expr) -> Result<MemberExpression<'a>> {
+        if self.readable
+            && let Expr::String(name) = key
+            && is_identifier_name(name)
+        {
+            return Ok(self.ast.member_expression_static(
+                SPAN,
+                self.expr(object)?,
+                self.ast.identifier_name(SPAN, self.ast.str(name)),
+                false,
+            ));
+        }
+        Ok(self
+            .ast
+            .member_expression_computed(SPAN, self.expr(object)?, self.expr(key)?, false))
+    }
+
     fn target(&self, value: &Expr) -> Result<SimpleAssignmentTarget<'a>> {
         let a = self.ast;
         Ok(match value {
             Expr::Name(name) => {
+                let name = self.local_name(name);
                 self.check_name(name)?;
                 a.simple_assignment_target_assignment_target_identifier(SPAN, a.ident(name))
             }
-            Expr::Property { object, key } => a
-                .member_expression_computed(SPAN, self.expr(object)?, self.expr(key)?, false)
-                .into(),
+            Expr::Property { object, key } => self.member(object, key)?.into(),
             _ => bail!("assignment/update target must be a name or property"),
         })
     }
@@ -579,6 +631,103 @@ impl<'a> Emitter<'a> {
         ))
     }
 
+    /// Ark's forwarding opcode copies frame arguments, not an iterable. A fresh
+    /// own iterator adapts the untouched strict arguments object to native super
+    /// without observing Array/arguments/IteratorPrototype hooks. Only the
+    /// standard Symbol.iterator key is an intrinsic dependency.
+    fn super_forward_all_args(&self) -> Result<Expression<'a>> {
+        let a = self.ast;
+        let args = Expr::name("__abc_forward_args");
+        let index = Expr::name("__abc_forward_index");
+        let statement = ir::Statement::synthetic;
+        let next = Expr::Closure {
+            flavor: ir::FunctionFlavor::Sync,
+            params: vec![],
+            arrow: true,
+            body: vec![
+                statement(Stmt::If {
+                    condition: Expr::binary(
+                        "<",
+                        index.clone(),
+                        Expr::property(args.clone(), Expr::String("length".into())),
+                    ),
+                    then_body: vec![
+                        statement(Stmt::Let {
+                            name: "__abc_forward_value".into(),
+                            value: Some(Expr::property(args, index.clone())),
+                        }),
+                        statement(Stmt::Expr(Expr::Update {
+                            op: "++".into(),
+                            value: Box::new(index),
+                        })),
+                        statement(Stmt::Return(Some(Expr::Object(vec![
+                            ("done".into(), Expr::Bool(false)),
+                            ("value".into(), Expr::name("__abc_forward_value")),
+                        ])))),
+                    ],
+                    else_body: vec![],
+                }),
+                statement(Stmt::Return(Some(Expr::Object(vec![
+                    ("done".into(), Expr::Bool(true)),
+                    ("value".into(), Expr::Undefined),
+                ])))),
+            ],
+        };
+        let iterator = Expr::Closure {
+            flavor: ir::FunctionFlavor::Sync,
+            params: vec![],
+            arrow: true,
+            body: vec![statement(Stmt::Return(Some(Expr::Object(vec![(
+                "next".into(),
+                next,
+            )]))))],
+        };
+        let key = self.expr(&Expr::property(
+            Expr::name("Symbol"),
+            Expr::String("iterator".into()),
+        ))?;
+        let iterable = a.expression_object(
+            SPAN,
+            a.vec1(a.object_property_kind_object_property(
+                SPAN,
+                PropertyKind::Init,
+                key.into(),
+                self.expr(&iterator)?,
+                false,
+                false,
+                true,
+            )),
+        );
+        let mut body = self.statements(&[statement(Stmt::Let {
+            name: "__abc_forward_index".into(),
+            value: Some(Expr::Number(0.0)),
+        })])?;
+        body.push(a.statement_return(SPAN, Some(iterable)));
+        let factory = a.expression_arrow_function(
+            SPAN,
+            false,
+            false,
+            NONE,
+            self.parameters(&["__abc_forward_args".into()])?,
+            NONE,
+            a.function_body(SPAN, a.vec(), body),
+        );
+        let iterable = a.expression_call(
+            SPAN,
+            factory,
+            NONE,
+            self.arguments(&[Expr::name("arguments")])?,
+            false,
+        );
+        Ok(a.expression_call(
+            SPAN,
+            a.expression_super(SPAN),
+            NONE,
+            a.vec1(a.argument_spread_element(SPAN, iterable)),
+            false,
+        ))
+    }
+
     fn expr(&self, expr: &Expr) -> Result<Expression<'a>> {
         let a = self.ast;
         Ok(match expr {
@@ -588,6 +737,7 @@ impl<'a> Emitter<'a> {
             Expr::Number(value) => self.number(*value),
             Expr::String(value) => a.expression_string_literal(SPAN, a.str(value), None),
             Expr::Name(name) => {
+                let name = self.local_name(name);
                 self.check_name(name)?;
                 a.expression_identifier(SPAN, a.ident(name))
             }
@@ -598,17 +748,20 @@ impl<'a> Emitter<'a> {
                         && binding.imported.is_some(),
                     "invalid_lazy_import_binding"
                 );
-                self.check_name(&binding.local)?;
-                a.expression_identifier(SPAN, a.ident(&binding.local))
+                let name = self.local_name(&binding.local);
+                self.check_name(name)?;
+                a.expression_identifier(SPAN, a.ident(name))
             }
             Expr::This => a.expression_this(SPAN),
             Expr::Super => a.expression_super(SPAN),
+            Expr::SuperForwardAllArgs => self.super_forward_all_args()?,
             Expr::NewTarget => a.expression_meta_property(
                 SPAN,
                 a.identifier_name(SPAN, a.ident("new")),
                 a.identifier_name(SPAN, a.ident("target")),
             ),
             Expr::Await(value) => a.expression_await(SPAN, self.expr(value)?),
+            Expr::DynamicImport(value) => a.expression_import(SPAN, self.expr(value)?, None, None),
             Expr::Unary { op, value } => a.expression_unary(
                 SPAN,
                 match op.as_str() {
@@ -642,9 +795,7 @@ impl<'a> Emitter<'a> {
                     _ => a.expression_binary(SPAN, left, binary_operator(op)?, right),
                 }
             }
-            Expr::Property { object, key } => a
-                .member_expression_computed(SPAN, self.expr(object)?, self.expr(key)?, false)
-                .into(),
+            Expr::Property { object, key } => self.member(object, key)?.into(),
             Expr::Call { callee, args } => {
                 a.expression_call(SPAN, self.expr(callee)?, NONE, self.arguments(args)?, false)
             }
@@ -766,8 +917,13 @@ impl<'a> Emitter<'a> {
             Expr::Object(values) => {
                 let mut properties = a.vec_with_capacity(values.len());
                 for (key, value) in values {
-                    // Computed keys also prevent __proto__ from changing the prototype.
-                    let key = a.expression_string_literal(SPAN, a.str(key), None).into();
+                    // __proto__ must remain a data property, including in readable output.
+                    let computed = !self.readable || key == "__proto__";
+                    let key = if !computed && is_identifier_name(key) {
+                        a.property_key_static_identifier(SPAN, a.str(key))
+                    } else {
+                        a.expression_string_literal(SPAN, a.str(key), None).into()
+                    };
                     properties.push(a.object_property_kind_object_property(
                         SPAN,
                         PropertyKind::Init,
@@ -775,7 +931,7 @@ impl<'a> Emitter<'a> {
                         self.expr(value)?,
                         false,
                         false,
-                        true,
+                        computed,
                     ));
                 }
                 a.expression_object(SPAN, properties)
@@ -851,6 +1007,8 @@ mod tests {
             let emitter = Emitter {
                 ast: AstBuilder::new(&allocator),
                 allow_lazy: false,
+                readable: false,
+                names: Default::default(),
             };
             let expression = emitter.expr(&closure).unwrap();
             let (params, body) = match &expression {

@@ -11,7 +11,10 @@ const FIXTURES: [&[u8]; 2] = [
 
 #[test]
 fn real_compiler_properties_match_source_at_o0_and_o2() {
-    for bytes in FIXTURES {
+    for (bytes, readable) in FIXTURES
+        .into_iter()
+        .flat_map(|bytes| [(bytes, false), (bytes, true)])
+    {
         let abc = Abc::parse(bytes.to_vec()).unwrap();
         let isa = Isa::load().unwrap();
         let mut generated = String::new();
@@ -22,8 +25,15 @@ fn real_compiler_properties_match_source_at_o0_and_o2() {
                 .iter()
                 .find(|m| m.name.ends_with(&format!("#{name}")))
                 .unwrap();
-            let result =
+            let mut result =
                 abcde::decompile(&abc, method, &isa).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            if readable {
+                result.source = abcde::emit::emit_with_imports(
+                    &abcde::simplify::function(&result.lowered.function),
+                    &result.lowered.imports,
+                )
+                .unwrap();
+            }
             generated.push_str(&result.source);
             functions.push(format!("{name}: {}", result.lowered.function.name));
         }

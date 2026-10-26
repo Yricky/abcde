@@ -203,10 +203,17 @@ pub fn recover(
                     .overrides
                     .insert(i.offset, definition(abc, method, code, i, enumerable)?);
                 result.definitions += 1;
+                // Fixed-name definitions on a private ordinary object do not
+                // call setters or coerce a key. They cannot expose unrelated
+                // allocations (e.g. the outer array of [{name, builder}]).
+                let private_named_definition =
+                    matches!(name, "definepropertybyname" | "definefieldbyname")
+                        && matches!(&receiver, Value::Object(id, Kind::Object)
+                            if state.fresh.contains(id));
                 // A stored allocation can later be reached through its container,
                 // including nested stores; discard every alias of the stored value.
                 state.escape(&state.acc.clone());
-                if !matches!(name, "stownbyname" | "stownbyindex") {
+                if !matches!(name, "stownbyname" | "stownbyindex") && !private_named_definition {
                     state.fresh.clear();
                 }
                 continue;
@@ -223,6 +230,9 @@ pub fn recover(
                     state.allocation(i.offset, Kind::Class);
                     state.fresh.insert(i.offset * 2 + 1);
                 }
+                // Creating a closure does not execute its body. Allocations
+                // published to captured lexical slots already lost freshness.
+                "definefunc" => state.acc = Value::Unknown,
                 "definemethod" => {
                     let reference = i
                         .operands

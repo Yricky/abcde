@@ -536,9 +536,22 @@ impl State {
                     abcde::module::decompile_with_format(abc, record, isa, format)
                 };
                 ctx.check()?;
-                let (source, source_format, source_extension, source_validation, diagnostic) =
-                    match recovered {
-                        Ok(value) => (
+                let (
+                    source,
+                    source_format,
+                    source_extension,
+                    source_validation,
+                    diagnostic,
+                    simplified_source,
+                    simplification_diagnostic,
+                ) = match recovered {
+                    Ok(value) => {
+                        let (simplified_source, simplification_diagnostic) =
+                            match value.simplified_source() {
+                                Ok(source) => (Some(source), None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                        (
                             Some(value.source),
                             Some(if value.format == abcde::module::ModuleFormat::ArkTs {
                                 "arkts"
@@ -552,9 +565,20 @@ impl State {
                             } else {
                                 Some(value.lowered.diagnostics.join("\n"))
                             },
-                        ),
-                        Err(error) => (None, None, None, None, Some(format!("{error:#}"))),
-                    };
+                            simplified_source,
+                            simplification_diagnostic,
+                        )
+                    }
+                    Err(error) => (
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(format!("{error:#}")),
+                        None,
+                        None,
+                    ),
+                };
                 let mut fields = Vec::new();
                 for field in &class.fields {
                     fields.push(json!({"name":abc.string(field.name_offset)?,"value":field.value}));
@@ -594,7 +618,7 @@ impl State {
                 let import_bindings = metadata.as_ref().map(|m| &m.imports);
                 let phase_table_offset = metadata.as_ref().and_then(|m| m.phase_table_offset);
                 Ok(
-                    json!({"id":record,"name":name,"directory":directory,"source":source,"source_format":source_format,"source_extension":source_extension,"source_validation":source_validation,"diagnostic":diagnostic,"imports":imports,"import_bindings":import_bindings,"request_phases":request_phases,"phase_table_offset":phase_table_offset,"exports":exports,"fields":fields,"methods":methods,"method_count":method_count}),
+                    json!({"id":record,"name":name,"directory":directory,"source":source,"simplified_source":simplified_source,"simplification_diagnostic":simplification_diagnostic,"source_format":source_format,"source_extension":source_extension,"source_validation":source_validation,"diagnostic":diagnostic,"imports":imports,"import_bindings":import_bindings,"request_phases":request_phases,"phase_table_offset":phase_table_offset,"exports":exports,"fields":fields,"methods":methods,"method_count":method_count}),
                 )
             }
             "methods" => {

@@ -102,15 +102,19 @@ pub(crate) enum Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Value {
     Unknown,
+    Function,
     This(u32),
     Object,
     Primitive,
     Undefined,
+    // A certified outer receiver; it need not be this function's native this.
+    CapturedThis,
 }
 
 pub(crate) struct Recovery {
     pub instructions: Vec<Instruction>,
     pub overrides: std::collections::BTreeMap<u32, Vec<crate::ir::Statement>>,
+    pub captured_receiver: Option<(u32, u32)>,
 }
 
 /// Fuse only the compiler's effect-free gap between constructing the superclass
@@ -123,6 +127,7 @@ pub(crate) fn recover(
     instructions: &[Instruction],
     graph: &crate::cfg::Graph,
     role: Role,
+    capture: &crate::lexical::Capture,
 ) -> Result<Recovery> {
     use crate::ir::{Expr, Statement, Stmt};
     use crate::isa::AccEffect;
@@ -131,19 +136,91 @@ pub(crate) fn recover(
     let mut result = Recovery {
         instructions: instructions.to_vec(),
         overrides: BTreeMap::new(),
+        captured_receiver: None,
     };
     let derived = role == Role::DerivedConstructor;
     ensure!(
-        !derived || instructions.iter().all(|i| !crate::cfg::is_jump(&i.name)),
-        "unsupported_derived_control_flow: jumps require receiver and return dataflow proof"
+        !derived
+            || graph
+                .blocks
+                .iter()
+                .enumerate()
+                .all(|(at, block)| block.successors.iter().all(|&next| next > at)),
+        "unsupported_derived_control_flow: receiver proof requires forward-only control flow"
     );
     let hidden_this = i64::from(code.num_vregs + 2);
     let mut registers = BTreeMap::new();
+    let forwarding = instructions
+        .iter()
+        .any(|i| i.name == "callruntime.supercallforwardallargs");
+    if forwarding {
+        registers.insert(i64::from(code.num_vregs), Value::Function);
+    }
     registers.insert(hidden_this, Value::This(if derived { 0 } else { 1 }));
+    // An owned captured receiver starts as Ark Hole. Its only permitted stores
+    // are the erased compiler seed and the result of the unique native super.
+    let captured_slot = if derived {
+        instructions.windows(2).find_map(|pair| {
+            (pair[0].name == "lda"
+                && pair[0].operand(0).ok() == Some(hidden_this)
+                && pair[1].name == "stlexvar"
+                && pair[1].operand(0).ok() == Some(0))
+            .then(|| pair[1].operand(1).ok())
+            .flatten()
+        })
+    } else {
+        None
+    };
+    if captured_slot.is_some() {
+        ensure!(
+            instructions
+                .iter()
+                .filter(|i| matches!(
+                    i.name.as_str(),
+                    "newlexenv"
+                        | "newlexenvwithname"
+                        | "wide.newlexenv"
+                        | "wide.newlexenvwithname"
+                        | "poplexenv"
+                ))
+                .count()
+                == 1
+                && instructions
+                    .iter()
+                    .position(|i| matches!(i.name.as_str(), "newlexenv" | "newlexenvwithname"))
+                    .is_some_and(|n| n < instructions
+                        .iter()
+                        .position(|i| i.name == "stlexvar")
+                        .unwrap()),
+            "unsupported_super_protocol: captured receiver requires one owned environment"
+        );
+    }
+    if let Some(slot) = captured_slot {
+        result.captured_receiver = Some((
+            instructions
+                .iter()
+                .find(|i| matches!(i.name.as_str(), "newlexenv" | "newlexenvwithname"))
+                .unwrap()
+                .offset,
+            u32::try_from(slot)?,
+        ));
+    }
+    let outer_receivers = if instructions.iter().any(|i| {
+        matches!(
+            i.name.strip_prefix("wide.").unwrap_or(&i.name),
+            "newlexenv" | "newlexenvwithname" | "poplexenv"
+        )
+    }) {
+        BTreeSet::new()
+    } else {
+        capture.proven_receiver_slots()
+    };
+    let mut receiver_slot = Value::This(0);
     let mut acc = Value::Unknown;
     let mut epoch = if derived { 0 } else { 1 };
     let starts: BTreeSet<_> = graph.blocks.iter().map(|b| b.offset).collect();
     let mut removed = BTreeSet::new();
+    let mut forwarding_prefix = true;
     let get =
         |registers: &BTreeMap<i64, Value>, n| registers.get(&n).copied().unwrap_or(Value::Unknown);
     let erase = |result: &mut Recovery, index: usize| {
@@ -152,243 +229,424 @@ pub(crate) fn recover(
         result.instructions[index].operands.clear();
         result.instructions[index].acc = AccEffect::None;
     };
-    for (index, i) in instructions.iter().enumerate() {
-        if removed.contains(&index) {
-            continue;
+    // Forward edges make physical block order a topological order. A join keeps
+    // only equal facts, and must never forget a possible internal Hole alias.
+    let mut exits = Vec::<(BTreeMap<i64, Value>, Value, u32, Value)>::new();
+    let mut saved_registers = 0usize;
+    for (block_index, block) in graph.blocks.iter().enumerate() {
+        if derived && block_index != 0 {
+            let predecessors: Vec<_> = graph.blocks[..block_index]
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.successors.contains(&block_index))
+                .map(|(n, _)| n)
+                .collect();
+            let first = *predecessors
+                .first()
+                .context("unsupported_derived_control_flow: unreachable constructor block")?;
+            (registers, acc, epoch, receiver_slot) = exits[first].clone();
+            for previous in predecessors.into_iter().skip(1) {
+                let (incoming, incoming_acc, incoming_epoch, incoming_slot) = &exits[previous];
+                ensure!(
+                    epoch == *incoming_epoch && receiver_slot == *incoming_slot,
+                    "unsupported_derived_control_flow: inconsistent super initialization at join"
+                );
+                for r in registers.keys().chain(incoming.keys()) {
+                    let left = get(&registers, *r);
+                    let right = get(incoming, *r);
+                    ensure!(
+                        left == right
+                            || !matches!(left, Value::This(0) | Value::Function)
+                                && !matches!(right, Value::This(0) | Value::Function),
+                        "unsupported_derived_control_flow: internal receiver alias differs at join"
+                    );
+                }
+                ensure!(
+                    acc == *incoming_acc
+                        || acc != Value::This(0) && *incoming_acc != Value::This(0),
+                    "unsupported_derived_control_flow: internal accumulator receiver differs at join"
+                );
+                registers.retain(|r, value| incoming.get(r) == Some(value));
+                if acc != *incoming_acc {
+                    acc = Value::Unknown;
+                }
+            }
         }
-        let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-        if starts.contains(&i.offset) && index != 0 {
-            if derived {
+        for index in block.instructions.clone() {
+            let i = &instructions[index];
+            if removed.contains(&index) {
+                continue;
+            }
+            let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            let forward_all = name == "callruntime.supercallforwardallargs";
+            if forwarding && !matches!(name, "mov" | "sta" | "lda") && !forward_all {
+                ensure!(
+                    (!matches!(i.acc, AccEffect::Read | AccEffect::ReadWrite)
+                        || acc != Value::Function)
+                        && i.operands.iter().all(|o| o.kind != OperandKind::Register
+                            || get(&registers, o.value) != Value::Function),
+                    "unsupported_super_protocol: constructor function escapes"
+                );
+            }
+            if forward_all {
+                ensure!(
+                    forwarding_prefix && get(&registers, i.operand(0)?) == Value::Function,
+                    "unsupported_super_protocol: forwarding requires original constructor and untouched arguments"
+                );
+            } else if forwarding_prefix {
+                forwarding_prefix = match name {
+                    "nop" => true,
+                    "mov" | "sta" => (0..i64::from(code.num_vregs)).contains(&i.operand(0)?),
+                    "lda" => true,
+                    _ => false,
+                };
+            }
+            if starts.contains(&i.offset) && index != 0 && !derived {
+                registers.clear();
+                registers.insert(hidden_this, Value::This(1));
+                acc = Value::Unknown;
+            }
+            if derived
+                && captured_slot.is_some()
+                && matches!(
+                    name,
+                    "definefunc" | "definemethod" | "defineclasswithbuffer"
+                )
+            {
+                ensure!(
+                    matches!(receiver_slot, Value::This(1..)),
+                    "unsupported_super_protocol: closure captures uninitialized receiver"
+                );
+            }
+            if derived
+                && acc == Value::This(0)
+                && matches!(i.acc, AccEffect::Read | AccEffect::ReadWrite)
+                && !matches!(name, "sta" | "stlexvar" | "throw.ifsupernotcorrectcall")
+            {
                 anyhow::bail!(
-                    "unsupported_derived_control_flow: this/return provenance requires straight-line constructor"
+                    "unsupported_super_protocol: uninitialized accumulator receiver escapes"
                 );
             }
-            registers.clear();
-            registers.insert(hidden_this, Value::This(1));
-            acc = Value::Unknown;
-        }
-        if derived && (name.starts_with("ldthisby") || name.starts_with("stthisby")) {
-            ensure!(
-                epoch != 0 && get(&registers, hidden_this) == Value::This(epoch),
-                "unsupported_super_protocol: implicit receiver is uninitialized or stale"
-            );
-        }
-        if derived && matches!(name, "callrange" | "callthisrange" | "newobjrange") {
-            let count = i.operand(usize::from(!i.name.starts_with("wide.")))?
-                + i64::from(name == "callthisrange");
-            let start = i.operands.last().context("receiver range")?.value;
-            ensure!(
-                (0..=65536).contains(&count)
-                    && start >= 0
-                    && start + count <= i64::from(code.num_vregs + code.num_args),
-                "register range out of bounds"
-            );
-            for n in start..start + count {
+            if derived && (name.starts_with("ldthisby") || name.starts_with("stthisby")) {
                 ensure!(
-                    get(&registers, n) != Value::This(0),
-                    "unsupported_super_protocol: uninitialized receiver escapes through register range"
+                    epoch != 0 && get(&registers, hidden_this) == Value::This(epoch),
+                    "unsupported_super_protocol: implicit receiver is uninitialized or stale"
                 );
             }
-        }
-        if name == "supercallthisrange" {
-            ensure!(
-                derived,
-                "unsupported_super_context: constructor call outside derived constructor"
-            );
-            let tail = instructions
-                .get(index + 1..index + 5)
-                .context("unsupported_super_protocol: truncated binding sequence")?;
-            ensure!(
-                tail[0].name == "sta"
-                    && tail[1].name == "lda"
-                    && tail[2].name == "throw.ifsupernotcorrectcall"
-                    && tail[2].operand(0)? == 1
-                    && tail[3].name == "lda"
-                    && tail[3].operand(0)? == tail[0].operand(0)?,
-                "unsupported_super_protocol: expected saved result, this check, restored result"
-            );
-            ensure!(
-                tail.iter().all(|x| !starts.contains(&x.offset)),
-                "unsupported_super_protocol: branch enters binding sequence"
-            );
-            let saved = tail[0].operand(0)?;
-            ensure!(
-                saved < i64::from(code.num_vregs) && saved >= 0,
-                "unsupported_super_protocol: invalid result register"
-            );
-            ensure!(
-                get(&registers, tail[1].operand(0)?) == Value::This(epoch),
-                "unsupported_super_protocol: duplicate check does not test current this binding"
-            );
-            ensure!(
-                saved != tail[1].operand(0)?,
-                "unsupported_super_protocol: saved result overwrites receiver"
-            );
-            let count = i.operand(usize::from(!i.name.starts_with("wide.")))?;
-            let start = i.operands.last().context("super arguments")?.value;
-            ensure!(
-                (0..=65535).contains(&count)
-                    && start >= 0
-                    && start + count <= i64::from(code.num_vregs + code.num_args),
-                "super register range out of bounds"
-            );
-            for n in start..start + count {
+            if derived && matches!(name, "callrange" | "callthisrange" | "newobjrange") {
+                let count = i.operand(usize::from(!i.name.starts_with("wide.")))?
+                    + i64::from(name == "callthisrange");
+                let start = i.operands.last().context("receiver range")?.value;
                 ensure!(
-                    get(&registers, n) != Value::This(0),
-                    "unsupported_super_protocol: uninitialized receiver passed to super"
+                    (0..=65536).contains(&count)
+                        && start >= 0
+                        && start + count <= i64::from(code.num_vregs + code.num_args),
+                    "register range out of bounds"
+                );
+                for n in start..start + count {
+                    ensure!(
+                        !matches!(get(&registers, n), Value::This(0) | Value::Function),
+                        "unsupported_super_protocol: uninitialized receiver escapes through register range"
+                    );
+                }
+            }
+            if name == "supercallthisrange" || forward_all {
+                ensure!(
+                    derived,
+                    "unsupported_super_context: constructor call outside derived constructor"
+                );
+                let tail = instructions
+                    .get(index + 1..index + 4)
+                    .context("unsupported_super_protocol: truncated binding sequence")?;
+                ensure!(
+                    tail[0].name == "sta"
+                        && (tail[1].name == "lda"
+                            || (captured_slot.is_some() && tail[1].name == "ldlexvar"))
+                        && tail[2].name == "throw.ifsupernotcorrectcall"
+                        && tail[2].operand(0)? == 1,
+                    "unsupported_super_protocol: expected saved result, this check, restored result"
+                );
+                // Erasing the old receiver load changes ACC. It must be overwritten
+                // before any subsequent observation (O2 may load a branch operand).
+                ensure!(
+                    instructions
+                        .get(index + 4)
+                        .is_some_and(|next| next.acc == AccEffect::Write
+                            && (!forward_all
+                                || next.name == "lda"
+                                    && next.operand(0).ok() == tail[0].operand(0).ok())),
+                    "unsupported_super_protocol: expected saved result or overwritten accumulator"
+                );
+                ensure!(
+                    tail.iter().all(|x| !starts.contains(&x.offset)),
+                    "unsupported_super_protocol: branch enters binding sequence"
+                );
+                let saved = tail[0].operand(0)?;
+                ensure!(
+                    saved < i64::from(code.num_vregs) && saved >= 0,
+                    "unsupported_super_protocol: invalid result register"
+                );
+                ensure!(
+                    (if tail[1].name == "ldlexvar" {
+                        ensure!(
+                            tail[1].operand(0)? == 0 && Some(tail[1].operand(1)?) == captured_slot,
+                            "unsupported_super_protocol: duplicate check tests foreign slot"
+                        );
+                        receiver_slot
+                    } else {
+                        get(&registers, tail[1].operand(0)?)
+                    }) == Value::This(epoch),
+                    "unsupported_super_protocol: duplicate check does not test current this binding"
+                );
+                ensure!(
+                    tail[1].name == "ldlexvar" || saved != tail[1].operand(0)?,
+                    "unsupported_super_protocol: saved result overwrites receiver"
+                );
+                if !forward_all {
+                    let count = i.operand(usize::from(!i.name.starts_with("wide.")))?;
+                    let start = i.operands.last().context("super arguments")?.value;
+                    ensure!(
+                        (0..=65535).contains(&count)
+                            && start >= 0
+                            && start + count <= i64::from(code.num_vregs + code.num_args),
+                        "super register range out of bounds"
+                    );
+                    for n in start..start + count {
+                        ensure!(
+                            !matches!(get(&registers, n), Value::This(0) | Value::Function),
+                            "unsupported_super_protocol: uninitialized receiver passed to super"
+                        );
+                    }
+                }
+                if captured_slot.is_some() {
+                    ensure!(
+                        epoch == 0,
+                        "unsupported_super_protocol: captured receiver has multiple super calls"
+                    );
+                }
+                forwarding_prefix = false;
+                epoch += 1;
+                acc = Value::This(epoch);
+                // Keep the saved result and restored accumulator; remove only the old
+                // receiver read and guard already performed by native super().
+                for at in [index + 2, index + 3] {
+                    erase(&mut result, at);
+                    removed.insert(at);
+                }
+                continue;
+            }
+            if name.contains("supercall") {
+                anyhow::bail!(
+                    "unsupported_super_protocol: unverified forwarding or captured constructor"
                 );
             }
-            epoch += 1;
-            acc = Value::This(epoch);
-            // Keep the saved result and restored accumulator; remove only the old
-            // receiver read and guard already performed by native super().
-            for at in [index + 2, index + 3] {
-                erase(&mut result, at);
-                removed.insert(at);
-            }
-            continue;
-        }
-        if name.contains("supercall") {
-            anyhow::bail!(
-                "unsupported_super_protocol: unverified forwarding or captured constructor"
-            );
-        }
-        if name == "throw.ifsupernotcorrectcall" {
-            ensure!(
-                derived && i.operand(0)? == 0,
-                "unsupported_super_protocol: unpaired duplicate check or invalid mode"
-            );
-            match acc {
-                Value::This(0) if epoch == 0 => {
-                    result.overrides.insert(
-                        i.offset,
-                        vec![Statement::at(
+            if name == "throw.ifsupernotcorrectcall" {
+                ensure!(
+                    (derived || acc == Value::CapturedThis) && i.operand(0)? == 0,
+                    "unsupported_super_protocol: unpaired duplicate check or invalid mode"
+                );
+                match acc {
+                    Value::This(0) if epoch == 0 => {
+                        result.overrides.insert(
                             i.offset,
-                            Stmt::Assign {
-                                target: Expr::name("__abc_acc"),
-                                value: Expr::This,
-                            },
-                        )],
-                    );
-                    result.instructions[index].name = "nop".into();
-                    result.instructions[index].operands.clear();
-                    result.instructions[index].acc = AccEffect::None;
-                    // This path always throws; no successful return can follow.
-                    acc = Value::Object;
+                            vec![Statement::at(
+                                i.offset,
+                                Stmt::Assign {
+                                    target: Expr::name("__abc_acc"),
+                                    value: Expr::This,
+                                },
+                            )],
+                        );
+                        result.instructions[index].name = "nop".into();
+                        result.instructions[index].operands.clear();
+                        result.instructions[index].acc = AccEffect::None;
+                        // This path always throws; no successful return can follow.
+                        acc = Value::Object;
+                    }
+                    Value::This(n) if n == epoch => erase(&mut result, index),
+                    Value::Object | Value::Primitive | Value::CapturedThis => {
+                        erase(&mut result, index)
+                    }
+                    _ => anyhow::bail!("unsupported_super_protocol: unchecked receiver provenance"),
                 }
-                Value::This(n) if n == epoch => erase(&mut result, index),
-                Value::Object | Value::Primitive => erase(&mut result, index),
-                _ => anyhow::bail!("unsupported_super_protocol: unchecked receiver provenance"),
+                continue;
             }
-            continue;
-        }
-        if matches!(
-            name,
-            "ldsuperbyname" | "ldsuperbyvalue" | "stsuperbyname" | "stsuperbyvalue"
-        ) {
-            ensure!(
-                role != Role::Function,
-                "unsupported_super_context: missing class home object"
-            );
-            let receiver = if name == "ldsuperbyname" {
-                acc
-            } else {
-                let position = if name == "stsuperbyname" { 2 } else { 1 };
-                get(&registers, i.operand(position)?)
-            };
-            if name.ends_with("byvalue") {
-                let key = if name == "ldsuperbyvalue" {
+            if matches!(
+                name,
+                "ldsuperbyname" | "ldsuperbyvalue" | "stsuperbyname" | "stsuperbyvalue"
+            ) {
+                ensure!(
+                    role != Role::Function,
+                    "unsupported_super_context: missing class home object"
+                );
+                let receiver = if name == "ldsuperbyname" {
                     acc
                 } else {
-                    get(&registers, i.operand(2)?)
+                    let position = if name == "stsuperbyname" { 2 } else { 1 };
+                    get(&registers, i.operand(position)?)
                 };
+                if name.ends_with("byvalue") {
+                    let key = if name == "ldsuperbyvalue" {
+                        acc
+                    } else {
+                        get(&registers, i.operand(2)?)
+                    };
+                    ensure!(
+                        matches!(key, Value::Primitive | Value::Undefined),
+                        "unsupported_super_key: coercion ordering requires a proven primitive key"
+                    );
+                }
                 ensure!(
-                    matches!(key, Value::Primitive | Value::Undefined),
-                    "unsupported_super_key: coercion ordering requires a proven primitive key"
+                    receiver == Value::This(epoch) && epoch != 0,
+                    "unsupported_super_receiver: receiver is not proven native this"
                 );
             }
+            match name {
+                "ldlexvar"
+                    if captured_slot.is_some()
+                        && i.operand(0)? == 0
+                        && Some(i.operand(1)?) == captured_slot =>
+                {
+                    ensure!(
+                        matches!(receiver_slot, Value::This(1..)),
+                        "unsupported_super_protocol: read of uninitialized captured receiver"
+                    );
+                    acc = receiver_slot;
+                }
+                "ldlexvar"
+                    if !derived && outer_receivers.contains(&(i.operand(0)?, i.operand(1)?)) =>
+                {
+                    acc = Value::CapturedThis
+                }
+                "stlexvar"
+                    if captured_slot.is_some()
+                        && i.operand(0)? == 0
+                        && Some(i.operand(1)?) == captured_slot =>
+                {
+                    ensure!(
+                        acc == Value::This(epoch),
+                        "unsupported_super_protocol: arbitrary captured receiver assignment"
+                    );
+                    if epoch == 0 {
+                        ensure!(
+                            index > 0
+                                && instructions[index - 1].name == "lda"
+                                && instructions[index - 1].operand(0)? == hidden_this,
+                            "unsupported_super_protocol: invalid captured receiver seed"
+                        );
+                        erase(&mut result, index);
+                    } else {
+                        ensure!(
+                            receiver_slot == Value::This(0),
+                            "unsupported_super_protocol: captured receiver reassignment"
+                        );
+                        receiver_slot = acc;
+                    }
+                }
+                "stlexvar" if derived && acc == Value::This(0) => anyhow::bail!(
+                    "unsupported_super_protocol: internal receiver escapes to lexical slot"
+                ),
+                "mov" | "sta" => {
+                    let value = if name == "mov" {
+                        get(&registers, i.operand(1)?)
+                    } else {
+                        acc
+                    };
+                    let target = i.operand(0)?;
+                    if value == Value::Function {
+                        ensure!(
+                            (0..i64::from(code.num_vregs)).contains(&target),
+                            "unsupported_super_protocol: constructor function escapes"
+                        );
+                        erase(&mut result, index);
+                    }
+                    if derived && (value == Value::This(0) || target == hidden_this) {
+                        ensure!(
+                            target < i64::from(code.num_vregs) || target == hidden_this,
+                            "unsupported_super_protocol: internal this escapes to argument"
+                        );
+                        ensure!(
+                            value == Value::This(epoch),
+                            "unsupported_super_protocol: stale or arbitrary this assignment"
+                        );
+                        erase(&mut result, index);
+                    }
+                    registers.insert(target, value);
+                }
+                "lda" | "ldthis" => {
+                    let source = if name == "ldthis" {
+                        hidden_this
+                    } else {
+                        i.operand(0)?
+                    };
+                    acc = if derived && source == i64::from(code.num_vregs + 1) {
+                        Value::Object
+                    } else {
+                        get(&registers, source)
+                    };
+                    if acc == Value::Function {
+                        erase(&mut result, index);
+                    }
+                    if derived && acc == Value::This(0) {
+                        ensure!(
+                            epoch == 0
+                                && instructions.get(index + 1).is_some_and(|next| {
+                                    !starts.contains(&next.offset)
+                                        && (next.name == "throw.ifsupernotcorrectcall"
+                                            && next.operand(0).ok() == Some(0)
+                                            || captured_slot.is_some()
+                                                && next.name == "stlexvar"
+                                                && next.operand(0).ok() == Some(0)
+                                                && next.operand(1).ok() == captured_slot)
+                                }),
+                            "unsupported_super_protocol: unguarded or stale uninitialized this read"
+                        );
+                        erase(&mut result, index);
+                    }
+                }
+                "createemptyobject"
+                | "createobjectwithbuffer"
+                | "createemptyarray"
+                | "createarraywithbuffer"
+                | "newobjrange"
+                | "defineclasswithbuffer"
+                | "definefunc"
+                | "definemethod" => acc = Value::Object,
+                "ldai" | "fldai" | "lda.str" | "ldnull" | "ldtrue" | "ldfalse" | "ldnan"
+                | "ldinfinity" => acc = Value::Primitive,
+                "ldundefined" => acc = Value::Undefined,
+                "return" if derived => ensure!(
+                    matches!(acc, Value::Object | Value::Primitive | Value::This(1..)),
+                    "unsupported_derived_return: result may be undefined or an uninitialized receiver"
+                ),
+                "returnundefined" if derived => anyhow::bail!(
+                    "unsupported_derived_return: implicit return lacks proven compiler receiver check"
+                ),
+                _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => {
+                    acc = Value::Unknown
+                }
+                _ => {}
+            }
+            // Reads of uninitialized aliases through arithmetic, arguments, property
+            // operations, or lexical stores cannot expose Ark's internal Hole in JS.
+            if derived && !matches!(name, "mov" | "sta" | "lda" | "ldthis") {
+                for operand in &i.operands {
+                    if operand.kind == OperandKind::Register {
+                        ensure!(
+                            get(&registers, operand.value) != Value::This(0),
+                            "unsupported_super_protocol: uninitialized receiver escapes"
+                        );
+                    }
+                }
+            }
+        }
+        if derived {
+            saved_registers += registers.len();
             ensure!(
-                receiver == Value::This(epoch) && epoch != 0,
-                "unsupported_super_receiver: receiver is not proven native this"
+                saved_registers <= 1_000_000,
+                "constructor_dataflow_state_budget"
             );
-        }
-        match name {
-            "mov" | "sta" => {
-                let value = if name == "mov" {
-                    get(&registers, i.operand(1)?)
-                } else {
-                    acc
-                };
-                let target = i.operand(0)?;
-                if derived && (value == Value::This(0) || target == hidden_this) {
-                    ensure!(
-                        target < i64::from(code.num_vregs) || target == hidden_this,
-                        "unsupported_super_protocol: internal this escapes to argument"
-                    );
-                    ensure!(
-                        value == Value::This(epoch),
-                        "unsupported_super_protocol: stale or arbitrary this assignment"
-                    );
-                    erase(&mut result, index);
-                }
-                registers.insert(target, value);
-            }
-            "lda" | "ldthis" => {
-                let source = if name == "ldthis" {
-                    hidden_this
-                } else {
-                    i.operand(0)?
-                };
-                acc = if derived && source == i64::from(code.num_vregs + 1) {
-                    Value::Object
-                } else {
-                    get(&registers, source)
-                };
-                if derived && acc == Value::This(0) {
-                    ensure!(
-                        epoch == 0
-                            && instructions
-                                .get(index + 1)
-                                .is_some_and(|next| next.name == "throw.ifsupernotcorrectcall"
-                                    && next.operand(0).ok() == Some(0)
-                                    && !starts.contains(&next.offset)),
-                        "unsupported_super_protocol: unguarded or stale uninitialized this read"
-                    );
-                    erase(&mut result, index);
-                }
-            }
-            "createemptyobject"
-            | "createobjectwithbuffer"
-            | "createemptyarray"
-            | "createarraywithbuffer"
-            | "newobjrange"
-            | "defineclasswithbuffer"
-            | "definefunc"
-            | "definemethod" => acc = Value::Object,
-            "ldai" | "fldai" | "lda.str" | "ldnull" | "ldtrue" | "ldfalse" | "ldnan"
-            | "ldinfinity" => acc = Value::Primitive,
-            "ldundefined" => acc = Value::Undefined,
-            "return" if derived => ensure!(
-                matches!(acc, Value::Object | Value::Primitive | Value::This(1..)),
-                "unsupported_derived_return: result may be undefined or an uninitialized receiver"
-            ),
-            "returnundefined" if derived => anyhow::bail!(
-                "unsupported_derived_return: implicit return lacks proven compiler receiver check"
-            ),
-            _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => acc = Value::Unknown,
-            _ => {}
-        }
-        // Reads of uninitialized aliases through arithmetic, arguments, property
-        // operations, or lexical stores cannot expose Ark's internal Hole in JS.
-        if derived && !matches!(name, "mov" | "sta" | "lda" | "ldthis") {
-            for operand in &i.operands {
-                if operand.kind == OperandKind::Register {
-                    ensure!(
-                        get(&registers, operand.value) != Value::This(0),
-                        "unsupported_super_protocol: uninitialized receiver escapes"
-                    );
-                }
-            }
+            exits.push((registers.clone(), acc, epoch, receiver_slot));
         }
     }
     Ok(result)

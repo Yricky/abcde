@@ -143,6 +143,40 @@ fn handler_metadata_size_is_not_control_flow_extent() {
 }
 
 #[test]
+fn multiple_normal_exits_can_join_when_catch_returns_early() {
+    // Two normal exits (8 and 10) join at 12; the catch returns at 18.
+    let result = recover(
+        &[
+            96, 3, 41, 0, 96, 4, 79, 4, 77, 4, 77, 2, 98, 17, 0, 0, 0, 100, 100,
+        ],
+        0,
+        2,
+        &[],
+        &[(0, 8, 0, 18, 0)],
+    )
+    .unwrap();
+    execute(
+        &result,
+        "let calls=0;const marker={};for(const cond of [true,false]){assert.equal($FN(()=>{calls++},cond),17);assert.equal($FN(()=>{calls++;throw marker},cond),marker);}assert.equal(calls,4);",
+    );
+    assert_eq!(result.lowered.exception_origins[0].throw_offsets, vec![2]);
+    // A call on one normal exit is outside the protected range. Pulling it
+    // into this try would change its dispatch, so the new join rule rejects it.
+    let error = recover(
+        &[
+            96, 3, 41, 0, 96, 4, 79, 4, 41, 0, 77, 2, 98, 17, 0, 0, 0, 100, 100,
+        ],
+        0,
+        2,
+        &[],
+        &[(0, 8, 0, 18, 0)],
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("source nesting changes dispatch"));
+}
+
+#[test]
 fn rejects_handler_ordinary_entry_and_single_block_backedge() {
     rejects(
         &[1, 77, 2, 100],
@@ -158,6 +192,17 @@ fn rejects_handler_ordinary_entry_and_single_block_backedge() {
         &[(0, 6, 0, 6, 0)],
         "cyclic/backward",
     );
+}
+
+#[test]
+fn empty_catch_can_share_a_void_return_with_normal_completion() {
+    // call arg0; jump to the same returnundefined used as catch entry.
+    let result = recover(&[96, 3, 41, 0, 77, 2, 101], 0, 1, &[], &[(0, 4, 0, 6, 0)]).unwrap();
+    execute(
+        &result,
+        "let calls=0;assert.equal($FN(()=>{calls++;return 9}),undefined);assert.equal($FN(()=>{calls++;throw 7}),undefined);assert.equal(calls,2);",
+    );
+    assert_eq!(result.lowered.exception_origins[0].throw_offsets, vec![2]);
 }
 
 #[test]

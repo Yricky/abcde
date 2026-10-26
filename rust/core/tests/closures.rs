@@ -320,7 +320,7 @@ fn dead_hidden_register_copies_do_not_prevent_closure_recovery() {
 }
 
 #[test]
-fn deferred_initialization_and_hole_resets_are_rejected() {
+fn unguarded_deferred_initialization_and_hole_resets_are_rejected() {
     for code in [
         vec![
             9, 1, 51, 0, 1, 0, 0, 97, 0, 98, 5, 0, 0, 0, 61, 0, 96, 0, 100,

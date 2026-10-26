@@ -228,9 +228,7 @@ pub(crate) fn exception_tdz_timing(
                         // needs a separate proof for its exceptional prestate.
                         || (effect == crate::effects::Effect::MayThrow
                             && layout.dispatch(i.offset) != crate::exception::Dispatch::Propagate)
-                        // The explicit operand loop below cannot establish
-                        // liveness for implicit argument-register ranges.
-                        || i.name.contains("range")
+                        || range_observes(i, &modified)
                     {
                         return false;
                     }
@@ -260,6 +258,39 @@ pub(crate) fn exception_tdz_timing(
         }
     }
     false
+}
+
+// Known call/new ranges only read their register operands. The start register
+// alone is not enough: prove that none of the skipped TDZ copies is any actual
+// argument or explicit receiver. Unknown or malformed ranges stay barriers.
+fn range_observes(i: &Instruction, modified: &std::collections::BTreeSet<i64>) -> bool {
+    let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+    if !name.contains("range") {
+        return false;
+    }
+    if !matches!(
+        name,
+        "callrange" | "callthisrange" | "newobjrange" | "supercallthisrange"
+    ) {
+        return true;
+    }
+    let Ok(count) = i.operand(usize::from(!i.name.starts_with("wide."))) else {
+        return true;
+    };
+    let Some(start) = i.operands.last().map(|o| o.value) else {
+        return true;
+    };
+    let Some(end) = count
+        .checked_add(i64::from(name == "callthisrange"))
+        .and_then(|count| start.checked_add(count))
+    else {
+        return true;
+    };
+    count < 0
+        || start < 0
+        || end < start
+        || end > 65536
+        || modified.range(start..end).next().is_some()
 }
 
 /// Ark may load Hole and only throw at the subsequent explicit check. An ES
@@ -329,4 +360,96 @@ fn array(values: &[Literal]) -> Result<Expr> {
             .map(|value| scalar(value, false))
             .collect::<Result<_>>()?,
     ))
+}
+
+#[cfg(test)]
+mod tdz_range_tests {
+    use super::*;
+    use crate::isa::{AccEffect, Operand};
+
+    fn instruction(offset: u32, name: &str, args: &[i64]) -> Instruction {
+        Instruction {
+            offset,
+            size: 1,
+            name: name.into(),
+            acc: AccEffect::None,
+            operands: args
+                .iter()
+                .map(|&value| Operand {
+                    name: "test".into(),
+                    kind: OperandKind::Register,
+                    value,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn catch_ranges_must_not_observe_the_copies_skipped_by_a_tdz_throw() {
+        for (name, args) in [
+            ("callrange", vec![0, 4, 11]),
+            ("callthisrange", vec![0, 4, 11]),
+            ("newobjrange", vec![0, 4, 11]),
+            ("wide.callthisrange", vec![4, 11]),
+        ] {
+            let mut instructions = vec![
+                instruction(0, "ldexternalmodulevar", &[0]),
+                instruction(1, "sta", &[8]),
+                instruction(2, "throw.undefinedifholewithname", &[0]),
+                instruction(3, "return", &[]),
+                instruction(4, "lda", &[2]),
+                instruction(5, name, &args),
+                instruction(6, "return", &[]),
+            ];
+            let layout = crate::exception::ExceptionLayout {
+                regions: vec![crate::exception::Region {
+                    start: 0,
+                    end: 3,
+                    handler: 4,
+                    handler_end: 7,
+                }],
+            };
+            assert!(
+                exception_tdz_timing(&layout, &instructions, 0),
+                "dead copy across {name}"
+            );
+            // The argument is not the encoded range-start operand, but is read.
+            instructions[1].operands[0].value = 12;
+            assert!(
+                !exception_tdz_timing(&layout, &instructions, 0),
+                "live argument across {name}"
+            );
+            instructions[1].operands[0].value = 11;
+            assert!(
+                !exception_tdz_timing(&layout, &instructions, 0),
+                "live receiver/start across {name}"
+            );
+        }
+        let modified = std::collections::BTreeSet::from([8]);
+        assert!(range_observes(
+            &instruction(0, "unknownrange", &[0, 4, 11]),
+            &modified
+        ));
+        assert!(range_observes(
+            &instruction(0, "callthisrange", &[0, i64::MAX, 11]),
+            &modified
+        ));
+        let last = std::collections::BTreeSet::from([15]);
+        assert!(range_observes(
+            &instruction(0, "callthisrange", &[0, 4, 11]),
+            &last
+        ));
+        assert!(range_observes(
+            &instruction(0, "wide.callthisrange", &[4, 11]),
+            &last
+        ));
+        assert!(!range_observes(
+            &instruction(0, "callrange", &[0, 4, 11]),
+            &last
+        ));
+        assert!(!range_observes(
+            &instruction(0, "callthisrange", &[0, 4, 11]),
+            &std::collections::BTreeSet::from([16])
+        ));
+    }
 }

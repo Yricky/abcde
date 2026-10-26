@@ -17,6 +17,8 @@ def main():
     changed = False
     serial = 0
     method = dict(id='100', name='render', class_name='record/One', offset=100, kind='method', no_code=False)
+    full_source = 'const __temporary = 42;\nexport const actual = 42;'
+    simplified_source = 'export const actual = 42;'
     modules = [dict(id=f'record/Record{i}', name=f'Record{i}', directory='record', method_count=2) for i in range(101)]
     entries = [dict(index=i, name=f'assets/file{i}.txt', size=20, compressed_size=10, compression=8, is_directory=False) for i in range(101)]
     entries[0]['name'] = 'ets/modules.abc'
@@ -40,7 +42,12 @@ def main():
             return listing([item for item in modules if request.get('query', '').lower() in item['name'].lower()])
         if op == 'module':
             item = next(item for item in modules if item['id'] == request['record'])
-            return dict(item, source=None if item['id']=='record/Record1' else 'export const actual = 42;', diagnostic='unsupported_capture: contract failure' if item['id']=='record/Record1' else 'intrinsic assumptions: contract diagnostic', imports=['@ohos.test'], exports=[], fields=[], methods=[method, dict(method,id='200',name='external',no_code=True)])
+            return dict(item, source=None if item['id']=='record/Record1' else full_source,
+                        simplified_source=None if item['id'] in ['record/Record1','record/Record2'] else simplified_source,
+                        simplification_diagnostic='simplification failed: contract diagnostic' if item['id']=='record/Record2' else None,
+                        diagnostic='unsupported_capture: contract failure' if item['id']=='record/Record1' else 'intrinsic assumptions: contract diagnostic',
+                        source_format='esm',source_extension='mjs',source_validation='oxc',
+                        imports=['@ohos.test'], exports=[], fields=[], methods=[method, dict(method,id='200',name='external',no_code=True)])
         if op == 'methods':
             return listing([method, dict(method,id='200',name='external',no_code=True)])
         if op == 'method':
@@ -92,7 +99,7 @@ def main():
         route.fulfill(json={'id':task_id,'status':'complete','result':result(body)})
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
-        ctx=browser.new_context(viewport={'width':1440,'height':1000})
+        ctx=browser.new_context(viewport={'width':1440,'height':1000},permissions=['clipboard-read','clipboard-write'])
         ctx.route(re.compile(re.escape(args.url.rstrip('/')) + r'/api/'),route)
         view=ctx.new_page()
         pane=view.locator('.tab-pane:visible')
@@ -126,9 +133,29 @@ def main():
             view.get_by_role('treeitem',name='record',exact=True).click()
             pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record0$')).first.click()
             expect(pane.locator('.view-lines')).to_contain_text('actual = 42')
+            mode=pane.get_by_role('combobox',name='源码显示')
+            expect(mode).to_have_value('full')
+            expect(mode.locator('option')).to_have_text(['完整源码','简化源码'])
+            expect(pane.locator('.view-lines')).to_contain_text('__temporary')
             assert pane.locator('.monaco-editor textarea').first.evaluate('(element)=>element.readOnly')
             before=len(requests)
+            mode.select_option('simplified')
+            expect(pane.locator('.view-lines')).not_to_contain_text('__temporary')
+            button('复制代码').click()
+            expect(pane.locator('.copy-feedback')).to_have_text('已复制')
+            assert view.evaluate('navigator.clipboard.readText()')==simplified_source
+            mode.select_option('full')
+            expect(pane.locator('.view-lines')).to_contain_text('__temporary')
+            button('复制代码').click()
+            expect(pane.locator('.copy-feedback')).to_have_text('已复制')
+            assert view.evaluate('navigator.clipboard.readText()')==full_source
+            mode.select_option('simplified')
+            tab('结构信息').click();tab('模块源码').click()
+            expect(mode).to_have_value('simplified')
+            expect(pane.locator('.view-lines')).not_to_contain_text('__temporary')
             tab('ets/modules.abc').click();tab('Record0.mjs').click();view.wait_for_timeout(200)
+            expect(mode).to_have_value('simplified')
+            expect(pane.locator('.view-lines')).not_to_contain_text('__temporary')
             expect(pane.locator('.view-lines')).to_contain_text('actual = 42')
             assert pane.locator('.monaco-editor').bounding_box()['width']>0
             assert len(requests)==before,(before,len(requests),requests[before:])
@@ -143,7 +170,22 @@ def main():
             pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record1$')).click()
             expect(view.get_by_text('没有生成完整源码',exact=True)).to_be_visible()
             expect(pane.locator('.diagnostic')).to_contain_text('unsupported_capture')
+            expect(mode).to_have_value('full')
+            # Playwright's enabled check retargets options inside a label to the
+            # enclosing select; inspect the native option state directly.
+            expect(mode.locator('option[value=simplified]')).to_have_js_property('disabled',True)
             button('查看结构与方法').click();expect(pane.locator('.table-link').filter(has_text='render')).to_be_visible()
+            tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record2')
+            pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record2$')).click()
+            expect(mode).to_have_value('full')
+            expect(mode.locator('option[value=simplified]')).to_have_js_property('disabled',True)
+            expect(pane.locator('.view-lines')).to_contain_text('__temporary')
+            expect(pane.locator('.status-label')).to_have_text('恢复完成')
+            view.get_by_text('简化诊断',exact=True).click()
+            expect(pane.locator('.source-diagnostic').filter(has_text='简化诊断')).to_contain_text('simplification failed')
+            tab('Record0.mjs').click();tab('模块源码').click()
+            expect(mode).to_have_value('simplified')
+            expect(pane.locator('.view-lines')).not_to_contain_text('__temporary')
             tab('ets/modules.abc').click();button('ABC 信息').click();expect(view.get_by_text('13.0.1.0',exact=True)).to_be_visible();button('检查校验和').click();expect(view.get_by_text(re.compile('校验和一致'))).to_be_visible()
             button('搜索方法和字符串').click();view.get_by_role('textbox',name='搜索内容').fill('absent');button('查找').click();expect(view.get_by_text('没有匹配结果',exact=True)).to_be_visible()
             view.get_by_role('textbox',name='搜索内容').fill('partial');button('查找').click();expect(pane.locator('.search-page [role=alert]')).to_contain_text('部分引用无法读取，结果可能不完整');expect(pane.locator('.search-result')).to_have_count(1)
@@ -187,7 +229,7 @@ def main():
             button('设置').click();button('浅色').click();view.get_by_role('slider',name='代码字号').fill('16');button('完成').click();view.reload();expect(button('打开文件')).to_be_visible();expect(view.locator('html')).to_have_attribute('data-theme','light');button('设置').click();expect(view.get_by_role('slider',name='代码字号')).to_have_value('16')
             assert not errors,errors
             assert len(closed)>=3,closed
-            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','read-only Monaco, view switching, No Code, null source diagnostic','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
+            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
             (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
             print(json.dumps(report,ensure_ascii=False,indent=2))
         except Exception:

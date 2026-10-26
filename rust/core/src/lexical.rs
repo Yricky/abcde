@@ -23,6 +23,8 @@ struct Frame {
     site: u32,
     size: u32,
     slots: BTreeMap<u32, u8>,
+    // Private constructor proof: native super's result, with all writes checked.
+    receiver_slots: BTreeSet<u32>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
@@ -106,6 +108,22 @@ pub struct Capture {
     frames: Vec<Frame>,
 }
 impl Capture {
+    /// A receiver certificate is stronger than initialization: undefined is an
+    /// ordinary initialized value but still fails Ark's receiver guard.
+    pub(crate) fn proven_receiver_slots(&self) -> BTreeSet<(i64, i64)> {
+        self.frames
+            .iter()
+            .rev()
+            .enumerate()
+            .flat_map(|(depth, frame)| {
+                frame
+                    .receiver_slots
+                    .iter()
+                    .map(move |&slot| (depth as i64, i64::from(slot)))
+            })
+            .collect()
+    }
+
     /// Only class bodies receive this private post-publication snapshot. Ordinary
     /// closure discovery and the owner's instruction states keep the real TDZ.
     pub(crate) fn for_class(
@@ -273,6 +291,9 @@ pub struct Slot {
     pub slot: u32,
     pub binding: String,
     pub name_hint: Option<String>,
+    /// Shared owner readiness flag required by deferred-capture templates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initialized_binding: Option<String>,
 }
 #[derive(Default)]
 pub struct Recovery {
@@ -282,6 +303,31 @@ pub struct Recovery {
     pub environment_count: usize,
     pub captures: BTreeMap<u32, Capture>,
     pub derived_classes: BTreeSet<u32>,
+}
+
+impl Recovery {
+    pub(crate) fn certify_constructor_receiver(
+        &mut self,
+        owner: u32,
+        receiver: Option<(u32, u32)>,
+    ) -> Result<()> {
+        let Some((site, slot)) = receiver else {
+            return Ok(());
+        };
+        for capture in self.captures.values_mut() {
+            let frame = capture
+                .frames
+                .iter_mut()
+                .find(|f| f.owner == owner && f.site == site)
+                .context("unsupported_super_protocol: missing captured receiver environment")?;
+            ensure!(
+                frame.slots.get(&slot) == Some(&VALUE),
+                "unsupported_super_protocol: captured receiver is not initialized"
+            );
+            frame.receiver_slots.insert(slot);
+        }
+        Ok(())
+    }
 }
 
 fn relevant(name: &str) -> bool {
@@ -319,11 +365,25 @@ pub fn recover_with_capture(
     graph: &Graph,
     capture: &Capture,
 ) -> Result<Recovery> {
+    let code = method.code.as_ref().context("no code")?;
+    let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
+    recover_with_capture_layout(abc, method, instructions, graph, capture, &layout)
+}
+
+pub(crate) fn recover_with_capture_layout(
+    abc: &Abc,
+    method: &Method,
+    instructions: &[Instruction],
+    graph: &Graph,
+    capture: &Capture,
+    layout: &crate::exception::ExceptionLayout,
+) -> Result<Recovery> {
     let mut result = Recovery::default();
     if !instructions.iter().any(|i| relevant(&i.name)) {
         return Ok(result);
     }
     let code = method.code.as_ref().context("no code")?;
+    let guarded_loads = guarded_deferred_loads(layout, instructions)?;
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -372,6 +432,7 @@ pub fn recover_with_capture(
                 &mut state,
                 false,
                 &mut BTreeSet::new(),
+                &guarded_loads,
             )
             .with_context(|| format!("lexical_analysis at 0x{:x}", i.offset))?;
         }
@@ -425,8 +486,16 @@ pub fn recover_with_capture(
                     state.frame(u32::try_from(i.operand(0)?)?, u32::try_from(i.operand(1)?)?)?;
                 internal_stores.insert((frame.owner, frame.site));
             }
-            if let Some(statements) = step(method.offset, code, i, &mut state, true, &mut bindings)
-                .with_context(|| format!("lexical_recovery at 0x{:x}", i.offset))?
+            if let Some(statements) = step(
+                method.offset,
+                code,
+                i,
+                &mut state,
+                true,
+                &mut bindings,
+                &guarded_loads,
+            )
+            .with_context(|| format!("lexical_recovery at 0x{:x}", i.offset))?
             {
                 result.overrides.insert(i.offset, statements);
             }
@@ -487,10 +556,40 @@ pub fn recover_with_capture(
                 })
                 .context("capture allocation block")?;
             ensure!(
-                !block_in_cycle(graph, index),
+                !discovery_block_in_cycle(graph, index),
                 "unsupported_loop_capture: captured environment can be allocated repeatedly"
             );
         }
+    }
+    // Readiness is needed only when an owner binding was captured before it
+    // became definitely initialized. Existing initialized-capture code keeps
+    // its scalar storage and template contract unchanged.
+    let ready_slots: BTreeSet<_> = bindings
+        .iter()
+        .copied()
+        .filter(|&(owner, site, slot)| {
+            owner == method.offset
+                && result.captures.values().any(|capture| {
+                    capture.frames.iter().any(|frame| {
+                        frame.owner == owner
+                            && frame.site == site
+                            && frame.slots.get(&slot).copied().unwrap_or(HOLE) != VALUE
+                    })
+                })
+        })
+        .collect();
+    let unused_flags: BTreeSet<_> = bindings
+        .iter()
+        .filter(|&&(owner, site, slot)| {
+            owner == method.offset && !ready_slots.contains(&(owner, site, slot))
+        })
+        .map(|&(owner, site, slot)| initialized_name(owner, site, slot))
+        .collect();
+    for statements in result.overrides.values_mut() {
+        statements.retain(|statement| {
+            !matches!(&statement.kind,
+            Stmt::Assign { target: Expr::Name(name), .. } if unused_flags.contains(name))
+        });
     }
     for (owner, site, slot) in bindings {
         let binding = slot_name(owner, site, slot);
@@ -499,12 +598,25 @@ pub fn recover_with_capture(
                 name: binding.clone(),
                 value: None,
             }));
+            if ready_slots.contains(&(owner, site, slot)) {
+                result.declarations.push(Statement::synthetic(Stmt::Let {
+                    name: initialized_name(owner, site, slot),
+                    value: Some(Expr::Bool(false)),
+                }));
+            }
         }
         result.slots.push(Slot {
             owner_method: owner,
             environment_offset: site,
             slot,
             binding,
+            initialized_binding: (ready_slots.contains(&(owner, site, slot))
+                || capture.frames.iter().any(|f| {
+                    f.owner == owner
+                        && f.site == site
+                        && f.slots.get(&slot).copied().unwrap_or(HOLE) != VALUE
+                }))
+            .then(|| initialized_name(owner, site, slot)),
             name_hint: if owner == method.offset {
                 hints.remove(&(site, slot))
             } else {
@@ -515,22 +627,82 @@ pub fn recover_with_capture(
     Ok(result)
 }
 
-fn block_in_cycle(graph: &Graph, start: usize) -> bool {
-    let mut pending = graph.blocks[start].successors.clone();
-    let mut seen = BTreeSet::new();
-    while let Some(index) = pending.pop() {
-        if index == start {
-            return true;
-        }
-        if seen.insert(index) {
-            pending.extend(&graph.blocks[index].successors);
-        }
-    }
-    false
-}
-
 fn slot_name(owner: u32, site: u32, slot: u32) -> String {
     format!("__abc_lex_{owner:x}_{site:x}_{slot}")
+}
+
+// Only move the explicit guard across compiler-proven, unobservable copies.
+// The shared import proof also checks handler liveness and dispatch identity.
+fn guarded_deferred_loads(
+    layout: &crate::exception::ExceptionLayout,
+    instructions: &[Instruction],
+) -> Result<BTreeSet<u32>> {
+    instructions
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.name.strip_prefix("wide.").unwrap_or(&i.name) == "ldlexvar")
+        .filter_map(|(index, i)| {
+            match crate::bindings::checked_before_effect(instructions, index) {
+                Ok(true)
+                    if crate::bindings::exception_tdz_timing(layout, instructions, index)
+                        && same_tdz_region(layout, instructions, index) =>
+                {
+                    Some(Ok(i.offset))
+                }
+                Err(error) => Some(Err(error)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn same_tdz_region(
+    layout: &crate::exception::ExceptionLayout,
+    instructions: &[Instruction],
+    index: usize,
+) -> bool {
+    let Some(guard) = instructions[index + 1..].iter().find(|i| {
+        matches!(
+            i.name.as_str(),
+            "throw.undefinedifholewithname" | "throw.undefinedifhole"
+        )
+    }) else {
+        return false;
+    };
+    // ldlexvar itself is Pure in the original CFG. An interval containing only
+    // the load can be omitted by exception contraction even if a later guard
+    // dispatches to the same handler from a different serialized interval.
+    // Keep the moved runtime check inside every interval containing its guard.
+    let load = instructions[index].offset;
+    layout.regions.iter().all(|region| {
+        (region.start <= load && load < region.end)
+            == (region.start <= guard.offset && guard.offset < region.end)
+    })
+}
+
+pub(crate) fn initialized_name(owner: u32, site: u32, slot: u32) -> String {
+    format!("__abc_lex_ready_{owner:x}_{site:x}_{slot}")
+}
+
+// Trigger the engine's native ReferenceError without consulting an application
+// global or introducing an observable Hole sentinel. The unreachable declaration
+// intentionally establishes this helper's TDZ.
+fn native_tdz() -> Expr {
+    Expr::call(
+        Expr::Closure {
+            flavor: crate::ir::FunctionFlavor::Sync,
+            params: vec![],
+            body: vec![
+                Statement::synthetic(Stmt::Return(Some(Expr::name("__abc_uninitialized")))),
+                Statement::synthetic(Stmt::Let {
+                    name: "__abc_uninitialized".into(),
+                    value: None,
+                }),
+            ],
+            arrow: true,
+        },
+        vec![],
+    )
 }
 
 fn step(
@@ -540,6 +712,7 @@ fn step(
     state: &mut State,
     validate: bool,
     bindings: &mut BTreeSet<(u32, u32, u32)>,
+    guarded_loads: &BTreeSet<u32>,
 ) -> Result<Option<Vec<Statement>>> {
     for operand in &i.operands {
         if operand.kind == OperandKind::Register {
@@ -576,6 +749,7 @@ fn step(
                 site: i.offset,
                 size,
                 slots: BTreeMap::new(),
+                receiver_slots: BTreeSet::new(),
             });
             state.acc = ENV;
             return Ok(Some(vec![]));
@@ -595,13 +769,13 @@ fn step(
             let (depth, slot) = (index(0)?, index(1)?);
             let value = state.acc;
             let frame = state.frame(depth, slot)?;
+            ensure!(
+                name != "stlexvar" || !frame.receiver_slots.contains(&slot),
+                "unsupported_super_protocol: captured receiver write invalidates constructor certificate"
+            );
             let site = frame.site;
             let frame_owner = frame.owner;
             if validate && frame_owner != owner {
-                ensure!(
-                    frame.slots.get(&slot).copied().unwrap_or(HOLE) == VALUE,
-                    "unsupported_capture_initialization: outer slot is not initialized at closure creation"
-                );
                 ensure!(
                     name != "stlexvar" || value == VALUE,
                     "unsupported_capture_initialization: outer slot reset to Hole/internal value"
@@ -609,6 +783,37 @@ fn step(
             }
             if name == "ldlexvar" {
                 let kind = frame.slots.get(&slot).copied().unwrap_or(HOLE);
+                if frame_owner != owner && kind != VALUE {
+                    ensure!(
+                        !validate
+                            || (kind & !(HOLE | VALUE) == 0 && guarded_loads.contains(&i.offset)),
+                        "unsupported_capture_initialization: deferred outer read needs an immediate effect-free TDZ guard with equivalent exception dispatch"
+                    );
+                    // This is a runtime check, never a claim that creation initialized
+                    // the owner slot. Keep the frame's state unchanged for descendants.
+                    state.acc = VALUE;
+                    bindings.insert((frame_owner, site, slot));
+                    return Ok(Some(vec![
+                        Statement::at(
+                            i.offset,
+                            Stmt::If {
+                                condition: Expr::unary(
+                                    "!",
+                                    Expr::name(initialized_name(frame_owner, site, slot)),
+                                ),
+                                then_body: vec![Statement::at(i.offset, Stmt::Expr(native_tdz()))],
+                                else_body: vec![],
+                            },
+                        ),
+                        Statement::at(
+                            i.offset,
+                            Stmt::Assign {
+                                target: Expr::name(ACC),
+                                value: Expr::name(slot_name(frame_owner, site, slot)),
+                            },
+                        ),
+                    ]));
+                }
                 state.acc = kind;
                 if kind == VALUE {
                     bindings.insert((frame_owner, site, slot));
@@ -618,13 +823,29 @@ fn step(
                     ));
                 }
             } else {
+                let was_initialized = frame.slots.get(&slot).copied().unwrap_or(HOLE) == VALUE;
                 frame.slots.insert(slot, value);
                 if value == VALUE {
                     bindings.insert((frame_owner, site, slot));
-                    return Ok(assign(
-                        Expr::name(slot_name(frame_owner, site, slot)),
-                        Expr::name(ACC),
-                    ));
+                    let mut statements = vec![Statement::at(
+                        i.offset,
+                        Stmt::Assign {
+                            target: Expr::name(slot_name(frame_owner, site, slot)),
+                            value: Expr::name(ACC),
+                        },
+                    )];
+                    // An initialized captured slot cannot return to Hole. Such
+                    // templates need only their existing scalar binding contract.
+                    if frame_owner == owner || !was_initialized {
+                        statements.push(Statement::at(
+                            i.offset,
+                            Stmt::Assign {
+                                target: Expr::name(initialized_name(frame_owner, site, slot)),
+                                value: Expr::Bool(true),
+                            },
+                        ));
+                    }
+                    return Ok(Some(statements));
                 }
             }
             return Ok(Some(vec![]));
@@ -770,6 +991,8 @@ pub(crate) fn discover(
     visits: &mut usize,
 ) -> Result<Discovery> {
     let code = method.code.as_ref().context("no code")?;
+    let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
+    let guarded_loads = guarded_deferred_loads(&layout, instructions)?;
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -854,6 +1077,7 @@ pub(crate) fn discover(
             &mut state.lexical,
             true,
             &mut BTreeSet::new(),
+            &guarded_loads,
         )?;
         Ok(())
     };
@@ -1063,6 +1287,7 @@ mod class_self_tests {
         };
         let capture = Capture {
             frames: vec![Frame {
+                receiver_slots: BTreeSet::new(),
                 owner: 42,
                 site: 0,
                 size: 1,
@@ -1125,6 +1350,89 @@ mod class_self_tests {
             capture
                 .for_class(&method, &instructions, &normal_cycle, 5)
                 .1
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod deferred_guard_tests {
+    use super::*;
+    use crate::abc::{Catch, TryRegion};
+
+    fn proof(bytes: &[u8], start: u32, length: u32, handler: u32) -> BTreeSet<u32> {
+        let code = Code {
+            num_vregs: 2,
+            num_args: 3,
+            bytes: bytes.to_vec().into(),
+            tries: vec![TryRegion {
+                start,
+                length,
+                catches: vec![Catch {
+                    type_index: 0,
+                    handler_pc: handler,
+                    code_size: 0,
+                }],
+            }],
+        };
+        let instructions = crate::isa::Isa::load().unwrap().decode(bytes).unwrap();
+        let layout = crate::exception::ExceptionLayout::new(&code, &instructions).unwrap();
+        guarded_deferred_loads(&layout, &instructions).unwrap()
+    }
+
+    #[test]
+    fn moving_deferred_check_preserves_handler_register_prestate_and_dispatch() {
+        // ldlexvar; sta r0; explicit guard; return; handler reads r0.
+        // Moving the throw would leave r0's previous value visible to this catch.
+        assert!(proof(&[60, 0, 97, 0, 254, 9, 0, 0, 100, 96, 0, 100], 0, 8, 9).is_empty());
+        // Overwriting the copy before any use makes its previous value unobservable.
+        assert!(
+            proof(
+                &[60, 0, 97, 0, 254, 9, 0, 0, 100, 97, 0, 96, 0, 100],
+                0,
+                8,
+                9
+            )
+            .contains(&0)
+        );
+        // A guard protected by a handler cannot be moved to an unprotected load.
+        assert!(proof(&[60, 0, 254, 9, 0, 0, 100, 101], 2, 4, 7).is_empty());
+        // Neither calls nor branches may separate a deferred load from its guard.
+        assert!(proof(&[60, 0, 41, 0, 254, 9, 0, 0, 100, 101], 0, 8, 9).is_empty());
+        assert!(proof(&[60, 0, 77, 2, 254, 9, 0, 0, 100, 101], 0, 8, 9).is_empty());
+    }
+
+    #[test]
+    fn adjacent_regions_with_the_same_handler_do_not_authorize_a_moved_throw() {
+        let instructions = crate::isa::Isa::load()
+            .unwrap()
+            .decode(&[60, 0, 254, 9, 0, 0, 100, 101])
+            .unwrap();
+        let layout = crate::exception::ExceptionLayout {
+            regions: vec![
+                crate::exception::Region {
+                    start: 0,
+                    end: 2,
+                    handler: 7,
+                    handler_end: 7,
+                },
+                crate::exception::Region {
+                    start: 2,
+                    end: 6,
+                    handler: 7,
+                    handler_end: 7,
+                },
+            ],
+        };
+        assert_eq!(layout.dispatch(0), layout.dispatch(2));
+        assert!(crate::bindings::exception_tdz_timing(
+            &layout,
+            &instructions,
+            0
+        ));
+        assert!(
+            guarded_deferred_loads(&layout, &instructions)
+                .unwrap()
                 .is_empty()
         );
     }

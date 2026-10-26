@@ -5,6 +5,7 @@ import type { Tab } from "./workspace";
 
 export type AbcSection = "modules" | "info" | "search";
 export type ModuleSection = "source" | "structure";
+export type ModuleSourceMode = "full" | "simplified";
 export type MethodSection = "asm" | "source" | "debug";
 export type PackageMode = "overview" | "signature" | "manifest";
 
@@ -30,6 +31,7 @@ export type AbcTabData = TabDataBase & {
 export type ModuleTabData = TabDataBase & {
   kind: "module";
   section: ModuleSection;
+  sourceMode: ModuleSourceMode;
   detail: TaskHandle<"module">;
   methodFilter: string;
 };
@@ -97,6 +99,7 @@ export function createModuleTabData(tab: Tab): ModuleTabData {
     kind: "module",
     tab,
     section: "source",
+    sourceMode: "full",
     detail,
     methodFilter: "",
     dispose() {

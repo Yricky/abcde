@@ -783,6 +783,21 @@ kbd {
   min-width: 0;
   flex: 1;
 }
+.module-source-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.module-source-mode select {
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 3px 6px;
+}
 .code-shell {
   display: flex;
   flex-direction: column;

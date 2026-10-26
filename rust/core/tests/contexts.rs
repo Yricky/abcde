@@ -302,8 +302,9 @@ fn index(methods: &[Method<'_>], meta: &Metadata<'_>) -> (Abc, Isa, ContextIndex
     (abc, isa, index)
 }
 fn factory_code() -> Vec<u8> {
+    // getiterator stays unsupported for source lowering but permits context discovery.
     vec![
-        9, 1, 96, 4, 61, 0, 98, 1, 0, 0, 0, 30, 0, 51, 0, 2, 0, 0, 97, 0, 51, 0, 3, 0, 1, 100,
+        9, 1, 96, 4, 61, 0, 98, 1, 0, 0, 0, 103, 0, 51, 0, 2, 0, 0, 97, 0, 51, 0, 3, 0, 1, 100,
     ]
 }
 #[test]
@@ -329,6 +330,7 @@ fn unsupported_parent_does_not_erase_captured_templates_or_binding_identity() {
             .unwrap();
         let template = index.lower_template(&abc, &isa, &context.id).unwrap();
         assert_eq!(template.required_lexical.len(), 1);
+        assert!(template.required_lexical[0].initialized_binding.is_none());
         let b = template.required_lexical[0].binding.clone();
         if let Some(existing) = &binding {
             assert_eq!(existing, &b);
@@ -1039,4 +1041,50 @@ fn cross_record_writer_blocks_guarded_module_use_but_not_pure_template() {
         .find(|c| c.method == abc.methods[3].offset)
         .unwrap();
     assert!(index.lower_template(&abc, &isa, &plain.id).is_ok());
+}
+
+#[test]
+fn deferred_template_explicitly_requires_runtime_readiness_without_claiming_initialization() {
+    let (abc, isa, index) = index(
+        &[
+            root(&[9, 1, 51, 0, 1, 0, 0, 100]),
+            method("read", 0, 0, &[60, 0, 254, 9, 0, 0, 100]),
+        ],
+        &Metadata::default(),
+    );
+    let context = index
+        .contexts
+        .iter()
+        .find(|c| c.method == abc.methods[1].offset)
+        .unwrap();
+    assert!(context.capture.facts()[0].initialized_slots.is_empty());
+    let template = index.lower_template(&abc, &isa, &context.id).unwrap();
+    assert!(
+        template.context.capture.facts()[0]
+            .initialized_slots
+            .is_empty()
+    );
+    let requirement = &template.required_lexical[0];
+    let flag = requirement
+        .initialized_binding
+        .as_ref()
+        .expect("deferred template must expose readiness dependency");
+    let source = abcde::emit::emit(&template.lowered.function).unwrap();
+    let full = abcde::decompile(&abc, &abc.methods[0], &isa).unwrap();
+    let script = format!(
+        "const assert=require('node:assert/strict');let {binding};let {flag}=false;{source}\nassert.throws({read},{{name:'ReferenceError'}});{binding}=undefined;{flag}=true;assert.equal({read}(),undefined);{binding}=53;assert.equal({read}(),53);{full_source}\nassert.throws({factory}(),{{name:'ReferenceError'}});",
+        binding = requirement.binding,
+        read = template.lowered.function.name,
+        full_source = full.source,
+        factory = full.lowered.function.name,
+    );
+    let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

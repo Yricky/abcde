@@ -22,8 +22,13 @@ pub enum Expr {
     },
     This,
     Super,
+    /// Validated default-derived-constructor protocol: forwards the caller's
+    /// actual argument list, without consulting any application iterator.
+    SuperForwardAllArgs,
     NewTarget,
     Await(Box<Expr>),
+    /// Native dynamic import with a proven string specifier.
+    DynamicImport(Box<Expr>),
     Unary {
         op: String,
         value: Box<Expr>,

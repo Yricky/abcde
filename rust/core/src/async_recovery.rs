@@ -230,7 +230,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 && result < i64::from(code.num_vregs)
                 && mode >= 0
                 && mode < i64::from(code.num_vregs)
-                && is_one(&tail[8], instructions, index, &layout)?
+                && is_one(&tail[8], instructions, &layout)?
                 && tail[9].operand(1)? == mode
                 && tail[11].operand(0)? == result
                 && crate::cfg::jump_target(&tail[10])? == tail[13].offset,
@@ -527,43 +527,206 @@ fn dead_before_read(
 }
 
 // es2abc may hoist the THROW-mode constant when a function awaits twice.
-// Admit only a single unconditional local definition before any control split.
-fn is_one(
-    i: &Instruction,
-    instructions: &[Instruction],
-    await_index: usize,
-    layout: &ExceptionLayout,
-) -> Result<bool> {
+// Compiler constants may be defined after guards and early returns. Only the
+// reaching value at this exact comparison matters; exception paths participate.
+fn is_one(i: &Instruction, instructions: &[Instruction], layout: &ExceptionLayout) -> Result<bool> {
     if i.name == "ldai" {
         return Ok(i.operand(0)? == 1);
     }
     if i.name != "lda" {
         return Ok(false);
     }
-    let register = i.operand(0)?;
-    let writes: Vec<_> = instructions
+    constant_one_at(instructions, layout, i.offset, i.operand(0)?)
+}
+
+/// A later register reuse is harmless unless control flow brings it back to
+/// this comparison. Track definite numeric-one facts on normal and exceptional
+/// edges; a failed write sends its prestate, with an unknown exception ACC.
+fn constant_one_at(
+    instructions: &[Instruction],
+    layout: &ExceptionLayout,
+    query: u32,
+    register: i64,
+) -> Result<bool> {
+    use std::collections::{BTreeMap, VecDeque};
+    let positions: BTreeMap<_, _> = instructions
         .iter()
         .enumerate()
-        .filter(|(_, i)| writes_register(i, register))
+        .map(|(n, i)| (i.offset, n))
         .collect();
-    if writes.len() != 1 {
-        return Ok(false);
+    // (ACC is numeric 1, register is numeric 1); None means unreachable.
+    let mut entries = vec![None; instructions.len()];
+    entries[0] = Some((false, false));
+    let mut pending = VecDeque::from([0usize]);
+    let mut queued = vec![false; instructions.len()];
+    queued[0] = true;
+    let mut steps = 0usize;
+    while let Some(index) = pending.pop_front() {
+        queued[index] = false;
+        steps += 1;
+        ensure!(
+            steps <= instructions.len().saturating_mul(8),
+            "async_analysis_limit: reaching constant budget"
+        );
+        let i = &instructions[index];
+        let (mut acc_one, mut register_one) = entries[index].unwrap();
+        let mut successors = Vec::with_capacity(3);
+        if crate::effects::effect(i) != crate::effects::Effect::Pure
+            && let crate::exception::Dispatch::Handler(handler) = layout.dispatch(i.offset)
+        {
+            successors.push((
+                *positions
+                    .get(&handler)
+                    .context("invalid constant-proof handler")?,
+                (false, register_one),
+            ));
+        }
+        match i.name.as_str() {
+            "ldai" => acc_one = i.operand(0)? == 1,
+            "lda" => acc_one = i.operand(0)? == register && register_one,
+            "sta" if i.operand(0)? == register => register_one = acc_one,
+            "mov" if i.operand(0)? == register => {
+                register_one = i.operand(1)? == register && register_one;
+            }
+            _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => acc_one = false,
+            _ => {}
+        }
+        let state = (acc_one, register_one);
+        if crate::cfg::is_jump(&i.name) {
+            let target = crate::cfg::jump_target(i)?;
+            successors.push((
+                *positions
+                    .get(&target)
+                    .context("invalid constant-proof branch")?,
+                state,
+            ));
+        }
+        if !crate::cfg::is_exit(&i.name) && i.name != "jmp" && index + 1 < instructions.len() {
+            successors.push((index + 1, state));
+        }
+        for (next, incoming) in successors {
+            let joined =
+                entries[next].map_or(incoming, |old| (old.0 && incoming.0, old.1 && incoming.1));
+            if entries[next] != Some(joined) {
+                entries[next] = Some(joined);
+                if !queued[next] {
+                    pending.push_back(next);
+                    queued[next] = true;
+                }
+            }
+        }
     }
-    let (index, write) = writes[0];
-    Ok(index > 0
-        && index < await_index
-        && write.name == "sta"
-        && instructions[index - 1].name == "ldai"
-        && instructions[index - 1].operand(0)? == 1
-        && instructions[..index].iter().all(|i| {
-            !crate::cfg::is_jump(&i.name)
-                && !crate::cfg::is_exit(&i.name)
-                && (crate::effects::effect(i) == crate::effects::Effect::Pure
-                    || (i.name == "asyncfunctionenter"
-                        && layout.dispatch(i.offset) == crate::exception::Dispatch::Propagate))
-        })
-        && !instructions
-            .iter()
-            .filter(|i| crate::cfg::is_jump(&i.name))
-            .any(|i| crate::cfg::jump_target(i).ok() == Some(write.offset)))
+    let index = *positions
+        .get(&query)
+        .context("invalid constant-proof query")?;
+    Ok(entries[index].is_some_and(|(_, value)| value))
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+    use crate::isa::Operand;
+
+    fn instructions(ops: &[(&str, &[i64], AccEffect)]) -> Vec<Instruction> {
+        ops.iter()
+            .enumerate()
+            .map(|(pc, (name, args, acc))| Instruction {
+                offset: pc as u32,
+                size: 1,
+                name: (*name).into(),
+                acc: *acc,
+                operands: args
+                    .iter()
+                    .map(|&value| Operand {
+                        name: "test".into(),
+                        kind: OperandKind::Register,
+                        value,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn later_clobber_is_safe_only_if_it_cannot_flow_back_to_the_query() {
+        use AccEffect::*;
+        let mut ops = instructions(&[
+            ("ldai", &[1], Write),
+            ("sta", &[3], Read),
+            ("lda", &[3], Write),
+            ("ldundefined", &[], Write),
+            ("sta", &[3], Read),
+            ("return", &[], Read),
+        ]);
+        let layout = ExceptionLayout::default();
+        assert!(constant_one_at(&ops, &layout, 2, 3).unwrap());
+        ops[5].name = "jmp".into();
+        ops[5].acc = None;
+        ops[5].operands = vec![Operand {
+            name: "target".into(),
+            kind: OperandKind::Signed,
+            value: -3,
+        }];
+        assert!(!constant_one_at(&ops, &layout, 2, 3).unwrap());
+    }
+
+    #[test]
+    fn exceptional_edges_use_the_prestate_and_cannot_hide_a_clobber() {
+        use AccEffect::*;
+        let mut ops = instructions(&[
+            ("ldai", &[1], Write),
+            ("sta", &[3], Read),
+            ("ldundefined", &[], Write),
+            ("callarg0", &[], ReadWrite),
+            ("sta", &[3], Read),
+            ("return", &[], Read),
+            ("lda", &[3], Write),
+            ("return", &[], Read),
+        ]);
+        let layout = ExceptionLayout {
+            regions: vec![crate::exception::Region {
+                start: 3,
+                end: 5,
+                handler: 6,
+                handler_end: 8,
+            }],
+        };
+        // A thrown call cannot commit the following store; the handler keeps 1.
+        assert!(constant_one_at(&ops, &layout, 6, 3).unwrap());
+        // Move the clobber before the throwing call: the same catch now sees unknown.
+        ops[3].name = "sta".into();
+        ops[3].acc = Read;
+        ops[3].operands = vec![Operand {
+            name: "register".into(),
+            kind: OperandKind::Register,
+            value: 3,
+        }];
+        ops[4].name = "callarg0".into();
+        ops[4].acc = ReadWrite;
+        ops[4].operands.clear();
+        assert!(!constant_one_at(&ops, &layout, 6, 3).unwrap());
+    }
+
+    #[test]
+    fn a_forward_path_bypassing_reinitialization_invalidates_the_join() {
+        use AccEffect::*;
+        let mut ops = instructions(&[
+            ("ldai", &[1], Write),
+            ("sta", &[3], Read),
+            ("ldundefined", &[], Write),
+            ("sta", &[3], Read),
+            ("lda", &[9], Write),
+            ("jeqz", &[3], Read),
+            ("ldai", &[1], Write),
+            ("sta", &[3], Read),
+            ("lda", &[3], Write),
+            ("return", &[], Read),
+        ]);
+        let layout = ExceptionLayout::default();
+        assert!(!constant_one_at(&ops, &layout, 8, 3).unwrap());
+        ops[5].name = "nop".into();
+        ops[5].acc = None;
+        ops[5].operands.clear();
+        assert!(constant_one_at(&ops, &layout, 8, 3).unwrap());
+    }
 }

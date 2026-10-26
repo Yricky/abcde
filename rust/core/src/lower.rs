@@ -241,6 +241,17 @@ fn lower_inner(
         vec![]
     };
     let instructions = normalized_instructions.as_deref().unwrap_or(instructions);
+    if let Some(i) = instructions
+        .iter()
+        .find(|i| i.name == "callruntime.definesendableclass")
+    {
+        bail!(
+            "unsupported_sendable_class: {} at 0x{:x}: shared-class field metadata and sendable environment semantics have no verified source lowering; a Hole heritage is a valid no-superclass marker",
+            i.name,
+            i.offset
+        );
+    }
+
     ensure!(
         code.num_args >= 3,
         "unsupported calling convention: fewer than three implicit arguments"
@@ -259,15 +270,19 @@ fn lower_inner(
         crate::exception::ExceptionLayout::new(code, instructions)?
     };
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
-    let class_recovery = crate::classes::recover(abc, method, code, instructions, &graph, role)?;
+    crate::dynamic_import::verify(instructions, &graph)?;
+    let class_recovery =
+        crate::classes::recover(abc, method, code, instructions, &graph, role, capture)?;
     let dead_copies = dead_hidden_copies(code, instructions)?;
-    let mut lexical = crate::lexical::recover_with_capture(
+    let mut lexical = crate::lexical::recover_with_capture_layout(
         abc,
         method,
         &class_recovery.instructions,
         &graph,
         capture,
+        &layout,
     )?;
+    lexical.certify_constructor_receiver(method.offset, class_recovery.captured_receiver)?;
     let mut bindings = crate::bindings::recover_with_layout(abc, method, instructions, &layout)?;
     let properties = crate::properties::recover(abc, method, instructions, &graph)?;
     let mut property_definitions = properties.definitions;
@@ -660,6 +675,33 @@ fn lower_inner(
     let mut names = BTreeSet::new();
     collect_statements(&body, &mut names);
     let mut declarations = lexical.declarations;
+    // A descendant can capture a never-initialized slot which its owner never
+    // otherwise mentions. Materialize storage in the owner, not in the child.
+    let mut declared: BTreeSet<String> = declarations
+        .iter()
+        .filter_map(|s| {
+            if let Stmt::Let { name, .. } = &s.kind {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for slot in lexical
+        .slots
+        .iter()
+        .filter(|slot| slot.owner_method == method.offset)
+    {
+        for (name, value) in std::iter::once((slot.binding.clone(), None)).chain(
+            slot.initialized_binding
+                .iter()
+                .map(|name| (name.clone(), Some(Expr::Bool(false)))),
+        ) {
+            if declared.insert(name.clone()) {
+                declarations.push(Statement::synthetic(Stmt::Let { name, value }));
+            }
+        }
+    }
     for name in names {
         if name == ACC || name.starts_with("__abc_v") {
             declarations.push(Statement::synthetic(Stmt::Let { name, value: None }));
@@ -968,6 +1010,10 @@ fn lower_instruction(
         "lda.str" => assign(Expr::String(string()?)),
         "lda" => assign(v(0)?),
         "async.await" => assign(Expr::Await(Box::new(acc()))),
+        "dynamicimport" => {
+            diagnostics.insert("Dynamic imports preserve their original string requests; resolution requires the original module context and a compatible host loader.".into());
+            assign(Expr::DynamicImport(Box::new(acc())))
+        }
         "sta" => {
             let target = v(0)?;
             ensure!(
@@ -1005,9 +1051,16 @@ fn lower_instruction(
                     .collect::<Result<_>>()?,
             ))
         }
+        "callruntime.supercallforwardallargs" => {
+            diagnostics.insert("Default constructor argument forwarding uses the standard Symbol.iterator key; Symbol must not be replaced by application code. Application Array/arguments iterator hooks are not used.".into());
+            assign(Expr::SuperForwardAllArgs)
+        }
         "getunmappedargs" => assign(Expr::name("arguments")),
         "typeof" => assign(Expr::unary("typeof", acc())),
         "neg" => assign(Expr::unary("-", acc())),
+        // Two native negations perform ToNumeric once, then restore its value,
+        // including BigInt and -0, without calling an application Number global.
+        "tonumeric" => assign(Expr::unary("-", Expr::unary("-", acc()))),
         "not" => assign(Expr::unary("~", acc())),
         "istrue" | "callruntime.istrue" => assign(Expr::unary("!", Expr::unary("!", acc()))),
         "isfalse" | "callruntime.isfalse" => assign(Expr::unary("!", acc())),
@@ -1192,8 +1245,14 @@ fn structure_exceptions(
         .collect();
     for r in &layout.regions {
         let handler = index[&r.handler];
+        // Compilers merge an empty catch with a terminal void return. This
+        // continuation observes neither the normal ACC nor the caught value.
+        let shared_void_return = original[handler].statements.is_empty()
+            && matches!(original[handler].end, End::Return(None));
         ensure!(
-            handler != 0 && original.iter().all(|b| !successors(b).contains(&handler)),
+            handler != 0
+                && (shared_void_return
+                    || original.iter().all(|b| !successors(b).contains(&handler))),
             "unsupported_exception_region: handler has ordinary entry"
         );
     }
@@ -1236,6 +1295,9 @@ fn structure_exceptions(
         entry: usize,
         stop: usize,
     ) -> Result<Vec<Statement>> {
+        if entry == stop && nodes.is_empty() {
+            return Ok(vec![]);
+        }
         ensure!(
             nodes.first().copied() == Some(entry),
             "unsupported_exception_region: nonforward region entry"
@@ -1332,18 +1394,23 @@ fn structure_exceptions(
         // operation under a different handler (checked via pending below).
         let handler_reach = reachable(&blocks, handler, n, &removed)?;
         let mut common = handler_reach;
+        let mut normal_common: Option<BTreeSet<usize>> = None;
         for &exit in &exits {
-            common = common
-                .intersection(&reachable(&blocks, exit, n, &removed)?)
-                .copied()
-                .collect();
+            let exit_reach = reachable(&blocks, exit, n, &removed)?;
+            common = common.intersection(&exit_reach).copied().collect();
+            normal_common = Some(normal_common.map_or_else(
+                || exit_reach.clone(),
+                |previous| previous.intersection(&exit_reach).copied().collect(),
+            ));
         }
         let stop = if exits.is_empty() {
             n
         } else if let Some(&join) = common.first() {
             join
-        } else if exits.len() == 1 {
-            *exits.first().unwrap()
+        } else if let Some(&join) = normal_common.as_ref().and_then(|set| set.first()) {
+            // A catch may return/throw instead of reaching the normal join.
+            // Keep the same ownership, closed-region and dispatch checks below.
+            join
         } else {
             bail!("unsupported_exception_region: ambiguous continuation");
         };
@@ -1467,6 +1534,19 @@ fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
         set.insert(i);
         pd[i] = set;
     }
+    fn linear_suffix(blocks: &[LoweredBlock], mut at: usize, stop: usize) -> bool {
+        // Forward-only edges were proved above. Exception splitting can turn
+        // one shared return arm into several Goto blocks; no branching suffix
+        // may be duplicated and the caller still limits every block to 2 copies.
+        while at != stop && at < blocks.len() {
+            match blocks[at].end {
+                End::Goto(next) => at = next,
+                End::Return(_) | End::Throw(_) | End::Done => return stop == blocks.len(),
+                End::Branch(..) => return false,
+            }
+        }
+        at == stop
+    }
     fn path(
         blocks: &[LoweredBlock],
         pd: &[BTreeSet<usize>],
@@ -1481,16 +1561,12 @@ fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
         let mut out = Vec::new();
         while at != stop && at < blocks.len() {
             let b = &blocks[at];
-            // Short-circuit tests may share a leaf (e.g. null and undefined
-            // both select the same optional-chain result). It can occur in
-            // mutually exclusive emitted arms without being their immediate
-            // postdominator. Permit one extra copy only when the leaf goes
-            // straight to this path's proved join. Forward-only edges prevent
-            // reentry; each runtime path still executes the leaf once. At most
-            // two copies per block bounds output growth by the original IR.
-            if visits[at] != 0
-                && !(visits[at] == 1 && matches!(b.end, End::Goto(next) if next == stop))
-            {
+            // Short-circuit tests may share a branch-free suffix, split into
+            // blocks by exception tracking. Mutually exclusive emitted arms
+            // may each contain it when it reaches this join or the virtual exit.
+            // Forward-only edges prevent reentry; each runtime path executes it
+            // once, and two copies per block bound growth by the original IR.
+            if visits[at] != 0 && !(visits[at] == 1 && linear_suffix(blocks, at, stop)) {
                 return None;
             }
             visits[at] += 1;
@@ -1582,9 +1658,10 @@ fn collect_expr(e: &Expr, names: &mut BTreeSet<String>) {
         Expr::LazyImportRead { binding } => {
             names.insert(binding.local.clone());
         }
-        Expr::Await(value) | Expr::Unary { value, .. } | Expr::Update { value, .. } => {
-            collect_expr(value, names)
-        }
+        Expr::Await(value)
+        | Expr::DynamicImport(value)
+        | Expr::Unary { value, .. }
+        | Expr::Update { value, .. } => collect_expr(value, names),
         Expr::Binary { left, right, .. } => {
             collect_expr(left, names);
             collect_expr(right, names);

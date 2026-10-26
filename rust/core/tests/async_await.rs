@@ -20,18 +20,26 @@ fn compiler_await_methods_match_source_runtime() {
             include_bytes!("fixtures/async-await/input-o2.abc").as_slice(),
         ),
     ] {
-        assert_source_runtime(bytes, level);
+        assert_source_runtime(bytes, level, false);
+        assert_source_runtime(bytes, level, true);
     }
 }
 
-fn assert_source_runtime(bytes: &[u8], level: &str) {
+fn assert_source_runtime(bytes: &[u8], level: &str, readable: bool) {
     let abc = Abc::parse(bytes.to_vec()).unwrap();
     let isa = Isa::load().unwrap();
     let mut generated = String::new();
     let mut names = Vec::new();
     for method in abc.methods.iter().filter(|m| m.function_kind() == 4) {
-        let result = abcde::decompile(&abc, method, &isa)
+        let mut result = abcde::decompile(&abc, method, &isa)
             .unwrap_or_else(|e| panic!("{level} {}: {e:#}", method.name));
+        if readable {
+            result.source = abcde::emit::emit_with_imports(
+                &abcde::simplify::function(&result.lowered.function),
+                &result.lowered.imports,
+            )
+            .unwrap();
+        }
         assert!(result.source.contains("await"));
         assert!(!result.lowered.async_origins[0].await_offsets.is_empty());
         if method.name.ends_with("caught") {
@@ -192,7 +200,7 @@ fn user_catch_dispatch_and_resume_scratch_are_proved() {
 }
 
 #[test]
-fn hoisted_resume_constant_cannot_be_skipped_by_an_exception() {
+fn late_resume_constant_requires_dominance_on_exception_edges() {
     let abc = Abc::parse(include_bytes!("fixtures/async-await/input-o2.abc").to_vec()).unwrap();
     let isa = Isa::load().unwrap();
     let method = abc
@@ -212,8 +220,8 @@ fn hoisted_resume_constant_cannot_be_skipped_by_an_exception() {
         .position(|i| i.name == "callthis1")
         .unwrap();
     // Move the same unique ldai 1 / sta definition after a property getter.
-    // A user exception edge can bypass such a definition, so it is not a
-    // proven constant even though no ordinary branch precedes it.
+    // First allow this late definition: the original wrapper exits on error,
+    // so its exceptional path cannot reach a later await.
     for (from, to) in [(constant, call - 1), (constant + 1, call)] {
         let mut moved = instructions[from].clone();
         moved.offset = instructions[to].offset;
@@ -223,9 +231,40 @@ fn hoisted_resume_constant_cannot_be_skipped_by_an_exception() {
         instructions[from].operands.clear();
         instructions[from].acc = abcde::isa::AccEffect::None;
     }
-    let error = abcde::async_recovery::recover(method, &instructions)
+    abcde::async_recovery::recover(method, &instructions).unwrap();
+    // Add a genuine user exception edge that skips the definition and resumes
+    // at the await. Definite numeric-one must now fail at the comparison.
+    let mut changed_abc =
+        Abc::parse(include_bytes!("fixtures/async-await/input-o2.abc").to_vec()).unwrap();
+    let changed = changed_abc
+        .methods
+        .iter_mut()
+        .find(|m| m.name.ends_with("twice"))
+        .unwrap();
+    let getter = instructions[..call - 1]
+        .iter()
+        .find(|i| i.name == "ldobjbyname")
+        .unwrap();
+    let await_pc = instructions
+        .iter()
+        .find(|i| i.name == "asyncfunctionawaituncaught")
+        .unwrap()
+        .offset;
+    changed.code.as_mut().unwrap().tries.insert(
+        0,
+        abcde::abc::TryRegion {
+            start: getter.offset,
+            length: instructions[call - 1].offset - getter.offset,
+            catches: vec![abcde::abc::Catch {
+                type_index: 0,
+                handler_pc: await_pc,
+                code_size: 0,
+            }],
+        },
+    );
+    let error = abcde::async_recovery::recover(changed, &instructions)
         .err()
-        .expect("effectful prefix must not certify a hoisted constant");
+        .expect("exception bypass must not certify a late constant");
     assert!(error.to_string().contains("resume mode"), "{error:#}");
 }
 

@@ -25,6 +25,16 @@ function load(force = false) {
   if (force || task.state.value === "idle") void task.execute(scope());
 }
 load();
+const sourceMode = computed(() =>
+  tab.sourceMode === "simplified" && module.value?.simplified_source != null
+    ? "simplified"
+    : "full",
+);
+const displayedSource = computed(() =>
+  sourceMode.value === "simplified"
+    ? module.value?.simplified_source
+    : module.value?.source,
+);
 const methods = computed(() => {
   const query = tab.methodFilter.trim().toLowerCase();
   const items = module.value?.methods ?? [];
@@ -69,6 +79,23 @@ const methods = computed(() => {
       @retry="load(true)"
     />
     <template v-if="module">
+      <label v-if="tab.section === 'source'" class="module-source-mode">
+        源码显示
+        <select v-model="tab.sourceMode" aria-label="源码显示">
+          <option value="full">完整源码</option>
+          <option
+            value="simplified"
+            :disabled="module.simplified_source == null"
+          >简化源码</option>
+        </select>
+      </label>
+      <details
+        v-if="tab.section === 'source' && module.simplification_diagnostic"
+        class="source-diagnostic"
+      >
+        <summary>简化诊断</summary>
+        <pre class="json-block">{{ module.simplification_diagnostic }}</pre>
+      </details>
       <details
         v-if="
           tab.section === 'source' &&
@@ -82,11 +109,12 @@ const methods = computed(() => {
       </details>
       <div v-if="tab.section === 'source'" class="source-layout">
         <CodeEditor
-          v-if="module.source !== null"
-          :source="module.source"
+          v-if="displayedSource != null"
+          :key="sourceMode"
+          :source="displayedSource"
           :filename="`${module.name}.${module.source_extension ?? 'mjs'}`"
           :model-key="
-            JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source'])
+            JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source', sourceMode])
           "
           :theme="theme"
           :font-size="fontSize"

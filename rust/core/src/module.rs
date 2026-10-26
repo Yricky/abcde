@@ -346,6 +346,18 @@ pub struct DecompiledModule {
     pub lowered: Lowered,
 }
 
+impl DecompiledModule {
+    /// Produce an independently validated readable view without changing source or IR.
+    pub fn simplified_source(&self) -> Result<String> {
+        crate::emit::emit_simplified_module(
+            &self.body,
+            &self.lowered.imports,
+            &self.metadata,
+            self.format,
+        )
+    }
+}
+
 pub(crate) fn check_record(abc: &Abc, record: &str) -> Result<()> {
     ensure!(
         abc.record_field(record, "isCommonjs")? == Some(0)

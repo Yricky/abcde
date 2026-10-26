@@ -34,6 +34,8 @@ export type MethodBrief = {
 };
 export type ModuleDetail = ModuleBrief & {
   source: string | null;
+  simplified_source: string | null;
+  simplification_diagnostic: string | null;
   source_format: "esm" | "arkts" | null;
   source_extension: "mjs" | "ts" | null;
   source_validation: string | null;

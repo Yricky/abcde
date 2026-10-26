@@ -60,6 +60,15 @@ fn async_module_source_is_returned_through_workspace() {
     assert!(source.contains("async function"), "{source}");
     assert!(source.contains("export"), "{source}");
     abcde::emit::validate(source).unwrap();
+    let simplified = module["simplified_source"]
+        .as_str()
+        .expect("simplified module source");
+    assert!(simplified.contains("async function"), "{simplified}");
+    assert!(simplified.contains("export { answer };"), "{simplified}");
+    assert!(source.contains("__abc_module_0 as answer"), "{source}");
+    assert!(simplified.contains("export"), "{simplified}");
+    abcde::emit::validate(simplified).unwrap();
+    assert!(module["simplification_diagnostic"].is_null());
     assert_eq!(module["exports"]["local"][0]["export_name"], "answer");
     assert_eq!(module["method_count"], 2);
     workspace.shutdown();
@@ -79,6 +88,26 @@ fn lazy_module_source_and_phase_metadata_are_returned_through_workspace() {
         .as_str()
         .expect("complete Ark module source");
     assert!(source.contains("import lazy"), "{source}");
+    let simplified = module["simplified_source"]
+        .as_str()
+        .expect("simplified Ark module source");
+    assert!(simplified.contains("import lazy { value }"), "{simplified}");
+    assert!(
+        simplified.contains("export { eagerValue };"),
+        "{simplified}"
+    );
+    // Validate the ordinary-import projection of this controlled fixture;
+    // Oxc does not parse Ark's lazy import keyword.
+    let projection = simplified
+        .lines()
+        .map(|line| match line.strip_prefix("import lazy ") {
+            Some(import) => format!("import {import}"),
+            None => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    abcde::emit::validate(&projection).unwrap();
+    assert!(module["simplification_diagnostic"].is_null());
     assert_eq!(module["source_format"], "arkts");
     assert_eq!(module["source_extension"], "ts");
     assert_eq!(
@@ -107,6 +136,8 @@ fn lazy_bindings_remain_available_when_body_recovery_fails() {
         json!({"operation":"module","session":opened["id"],"record":"&lazy_unsupported&1"}),
     );
     assert!(module["source"].is_null());
+    assert_eq!(module.get("simplified_source"), Some(&Value::Null));
+    assert_eq!(module.get("simplification_diagnostic"), Some(&Value::Null));
     assert!(
         module["diagnostic"]
             .as_str()
