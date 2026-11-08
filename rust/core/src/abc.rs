@@ -7,6 +7,10 @@ use std::{
     mem::size_of,
 };
 
+/// Container versions validated by both indexed parsing and on-demand browsing.
+pub(crate) const SUPPORTED_ABC_VERSIONS: &[[u8; 4]] =
+    &[[12, 0, 6, 0], [13, 0, 1, 0], [24, 0, 0, 0]];
+
 /// Charge materialized payloads and collection elements before allocating them.
 /// Four input sizes allow normal per-record Rust overhead, while repeated pointers
 /// cannot multiply a small file into unbounded retained code or index tables.
@@ -184,8 +188,8 @@ impl Abc {
         let checksum = r.u32()?; // Retained; structural opening does not hash every payload.
         let version: [u8; 4] = r.take(4)?.try_into()?;
         ensure!(
-            matches!(version, [12, 0, 6, 0] | [13, 0, 1, 0]),
-            "unsupported ABC version {}.{}.{}.{}; supported: 12.0.6.0, 13.0.1.0 (bundled ISA 24.0.0.0)",
+            SUPPORTED_ABC_VERSIONS.contains(&version),
+            "unsupported ABC version {}.{}.{}.{}; supported: 12.0.6.0, 13.0.1.0, 24.0.0.0 (bundled ISA 24.0.0.0)",
             version[0],
             version[1],
             version[2],

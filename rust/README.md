@@ -126,7 +126,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 ## 当前支持范围
 
-- ABC 版本明确允许 `12.0.6.0`（人工二进制 fixture）和 `13.0.1.0`（真实 HAP 验证）。指令 schema 来自仓库 `modules/abcde/.../isa.json`，其版本标签为 `24.0.0.0`；这不代表已验证所有历史版本。
+- ABC 版本明确允许 `12.0.6.0`、`13.0.1.0` 和 `24.0.0.0`，完整解析器与按需浏览器共用白名单；未知版本及未验证的小版本仍拒绝。ABC 24 已用真实 es2abc O0/O2 样本验证容器、浏览、解码及普通模块恢复，覆盖导入导出、闭包、类和 receiver 调用。指令 schema 已是 `24.0.0.0`，新增的 6 个 `callthis*withname` 指令可正确解码、保留原始名称，但源码 lowering 尚未实现；版本适配不等于全指令/全运行时协议支持。 真实 O0/O2 的 `.mjs → ABC24` 回编译、双 ABC HAP 入口和 394 项工作区测试通过，详见 ABC24 基础适配报告。
 - 原始值、字符串、寄存器与参数、算术/比较/位运算、ToBoolean、自增自减、空对象/数组、属性读写、普通调用、显式 receiver 调用、构造调用、return/throw。
 - `jmp`、`jeqz`、`jnez`：按 Ark interpreter 的布尔值/数值判断语义处理，不替换成宽松相等判断。自增自减保留 BigInt/ToNumeric 行为。
 - 无环 CFG 尝试恢复 `if/else`；没有异常区域时，有回边或未能结构化的 CFG 输出可执行 `while/switch` 状态机，报告中单独计数。异常区域只接受已证明的结构化输出，不使用状态机兜底。

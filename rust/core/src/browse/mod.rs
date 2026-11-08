@@ -288,7 +288,7 @@ impl AbcBrowser {
         let checksum = r.u32()?;
         let version: [u8; 4] = r.take(4)?.try_into()?;
         ensure!(
-            matches!(version, [12, 0, 6, 0] | [13, 0, 1, 0]),
+            crate::abc::SUPPORTED_ABC_VERSIONS.contains(&version),
             "unsupported ABC version {}.{}.{}.{}",
             version[0],
             version[1],
