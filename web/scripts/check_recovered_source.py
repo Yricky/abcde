@@ -1,0 +1,129 @@
+"""Run the embedded UI and compare its actual responses to CLI source views.
+
+Uses only repository fixtures. The child server must acquire its own port.
+No task is submitted to a previously running workspace.
+"""
+import argparse
+from contextlib import contextmanager
+from pathlib import Path
+import select
+import signal
+import subprocess
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = ROOT / "rust/core/tests/fixtures/sendable/fieldless-o2.abc"
+RECORD = "&shared&1"
+URL = "http://127.0.0.1:16566"
+
+
+@contextmanager
+def server(binary):
+    child = subprocess.Popen([binary], stdout=subprocess.PIPE, text=True)
+    try:
+        # The binary writes this line only after binding the listener.
+        if not select.select([child.stdout], [], [], 15)[0]:
+            raise TimeoutError("Timed out waiting for the test server")
+        if child.stdout.readline().strip() != f"ABCDecoder: {URL}/":
+            raise RuntimeError("Could not start the test server on 127.0.0.1:16566")
+        yield
+    finally:
+        if child.poll() is None:
+            child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                child.wait(timeout=5)
+        child.stdout.close()
+
+
+def check(directory):
+    cli = directory / "abcde"
+    sources = {}
+    for mode in ("full", "simplified"):
+        sources[mode] = subprocess.run(
+            [cli, "module", FIXTURE, "--record", RECORD, "--format", "arkts", "--view", mode],
+            check=True, capture_output=True, text=True,
+        ).stdout.rstrip("\n")
+    assert "import lazy { Test }" in sources["simplified"]
+    assert " as __abc_import_" in sources["full"]
+
+    with server(directory / "abcdecoder"), sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1220, "height": 760})
+        # Keep clipboard operations confined to this test page.
+        page.add_init_script("""
+            Object.defineProperty(navigator, "clipboard", {
+                value: {writeText: async text => { window.copiedText = text }}
+            })
+        """)
+        errors, operations = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def track(request):
+            if request.method == "POST" and request.url == URL + "/api/tasks":
+                operations.append(request.post_data_json["operation"])
+
+        page.on("request", track)
+        page.goto(URL)
+        pane = page.locator(".tab-pane:visible")
+
+        def button(name):
+            return page.get_by_role("button", name=name, exact=True)
+
+        def tab(name):
+            return page.get_by_role("tab", name=name, exact=True)
+
+        def copy():
+            page.evaluate("window.copiedText = null")
+            button("复制代码").click()
+            page.wait_for_function("typeof window.copiedText === 'string'")
+            return page.evaluate("window.copiedText").rstrip("\n")
+
+        button("打开文件").click()
+        page.get_by_role("textbox", name="文件路径").fill(str(FIXTURE))
+        button("打开路径").click()
+        pane.locator(".tree-row-leaf").filter(has_text="shared").first.click()
+        module = tab(RECORD + ".ts")
+        expect(module).to_have_attribute("aria-selected", "true")
+        mode = pane.get_by_role("combobox", name="源码显示")
+        expect(mode).to_have_value("full")
+        assert copy() == sources["full"]
+        mode.select_option("simplified")
+        expect(pane.locator(".view-lines")).to_contain_text("use sendable")
+        assert copy() == sources["simplified"]
+        assert "module_calls" not in operations
+
+        for call, opcode in [("Test.no()", "callthis0"), ("Other.value(…)", "callthis2")]:
+            tab("导入调用").click()
+            report = pane.get_by_role("region", name="导入调用来源")
+            locate = report.locator("tr").filter(has_text=call).get_by_role("button")
+            pc = int(locate.inner_text().split(" · ")[-1], 16)
+            locate.click()
+            footer = pane.locator(".editor-footer")
+            expect(pane.locator(".view-lines")).to_contain_text(opcode)
+            lines = copy().splitlines()
+            found = [i for i, text in enumerate(lines, 1) if text.startswith(f"{pc:08x}") and opcode in text]
+            assert len(found) == 1, (call, pc, found)
+            line = found[0]
+            expect(footer).to_contain_text(f"行 {line}，列 1")
+            print(f"PASS {call} at 0x{pc:x} on line {line} ({opcode})")
+            module.click()
+            tab("模块源码").click()
+            expect(mode).to_have_value("simplified")
+        assert operations.count("module") == operations.count("module_calls") == 1
+        assert operations.count("method") == 1
+        tab("结构信息").click()
+        pane.locator(".shared-class summary").click()
+        expect(pane.locator(".shared-class")).to_contain_text("tag")
+        assert not errors, errors
+        browser.close()
+    print("PASS embedded HTTP, both source views, cached navigation and shared class structure")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bin-dir", type=Path, default=ROOT / "rust/target/release")
+    check(parser.parse_args().bin_dir.resolve())
