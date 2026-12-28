@@ -356,7 +356,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 span,
                 &copies,
                 [carrier, result, mode],
-                code.num_vregs,
+                code,
             )?;
         }
         let dispatch = layout.dispatch(i.offset);

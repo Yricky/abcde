@@ -799,7 +799,17 @@ fn verify_loop(
     };
     ensure!(
         protected.regions.is_empty()
-            || (normal_back && latches.is_empty() && completions.is_empty()),
+            || (latches.is_empty()
+                && completions
+                    .iter()
+                    .all(|c| protected
+                        .regions
+                        .iter()
+                        .all(
+                            |r| (r.end <= ins[c.start].offset || r.start >= ins[c.end].offset)
+                                && (r.handler <= ins[c.start].offset
+                                    || r.handler >= ins[c.end].offset)
+                        ))),
         "unsupported mixed iterator body completions"
     );
     ensure!(
@@ -851,9 +861,12 @@ fn verify_loop(
             {
                 hidden.insert(pos);
                 saved.insert(i.operand(0)?);
-            } else {
+            } else if i.name != "mov" {
                 break;
             }
+            // Nonthrowing user snapshot copies may be interleaved with
+            // these stores. Their sources and destinations are checked
+            // against every private register by the normal body proof.
         }
         ensure!(saved.len() == 2, "unproven iterator handler snapshots");
         private.extend([saved_iterator, saved_done]);
@@ -910,7 +923,7 @@ fn verify_loop(
             }
             for &r in private
                 .iter()
-                .filter(|&&r| r != next || !protected.regions.is_empty() || !children.is_empty())
+                .filter(|&&r| r != next || !children.is_empty())
             {
                 ensure!(
                     !writes_register(i, r) && !reads_register(i, r, limit)?,
@@ -962,6 +975,7 @@ fn verify_loop(
     if children.is_empty() {
         verify_next_lifetime(
             &ins[user_start..user_end],
+            &protected,
             next,
             &continue_pcs,
             normal_back.then_some(f[0].offset),
@@ -1017,6 +1031,7 @@ fn verify_loop(
 /// Exceptional exits use the iterator and done snapshots, never next.
 fn verify_next_lifetime(
     body: &[Instruction],
+    protected: &ExceptionLayout,
     next: i64,
     continues: &BTreeSet<u32>,
     back: Option<u32>,
@@ -1048,15 +1063,33 @@ fn verify_next_lifetime(
         if reads_register(i, next, limit)? {
             ensure!(state == LOCAL, "iterator state escapes loop body");
         }
-        if writes_register(i, next) {
-            state = LOCAL;
-        }
-        let mut send = |to: usize| {
-            if incoming[to] & state != state {
-                incoming[to] |= state;
+        let mut send = |to: usize, value: u8| {
+            if incoming[to] & value != value {
+                incoming[to] |= value;
                 work.push(to);
             }
         };
+        // A local catch may write the dead next register before
+        // rethrowing. A path that continues still needs the method.
+        if crate::effects::effect(i) != crate::effects::Effect::Pure
+            && let Dispatch::Handler(pc) = protected.dispatch(i.offset)
+        {
+            if Some(pc) == back {
+                ensure!(
+                    state == METHOD,
+                    "overwritten iterator next on catch continuation"
+                );
+            } else {
+                let to = body
+                    .binary_search_by_key(&pc, |j| j.offset)
+                    .ok()
+                    .context("iterator catch boundary")?;
+                send(to, state);
+            }
+        }
+        if writes_register(i, next) {
+            state = LOCAL;
+        }
         if is_jump(&i.name) {
             let target = jump_target(i)?;
             if continues.contains(&target) || Some(target) == back {
@@ -1066,11 +1099,11 @@ fn verify_next_lifetime(
                     .binary_search_by_key(&target, |j| j.offset)
                     .ok()
                     .context("iterator branch boundary")?;
-                send(to);
+                send(to, state);
             }
         }
         if i.name != "jmp" && !is_exit(&i.name) {
-            send(pos + 1);
+            send(pos + 1, state);
         }
     }
     let state = incoming[body.len()];

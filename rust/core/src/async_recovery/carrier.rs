@@ -190,8 +190,10 @@ pub(super) fn verify_refreshes(
     span: &[Instruction],
     private_copies: &BTreeSet<u32>,
     scratch: [i64; 3],
-    locals: u32,
+    code: &crate::abc::Code,
 ) -> Result<()> {
+    let locals = i64::from(code.num_vregs);
+    let limit = locals + i64::from(code.num_args);
     let mut refreshes = BTreeSet::new();
     for i in span
         .iter()
@@ -199,9 +201,10 @@ pub(super) fn verify_refreshes(
     {
         let pair = (i.operand(0)?, i.operand(1)?);
         ensure!(
-            [pair.0, pair.1]
-                .into_iter()
-                .all(|r| (0..i64::from(locals)).contains(&r) && !scratch.contains(&r)),
+            (0..locals).contains(&pair.0)
+                && ((0..locals).contains(&pair.1) || (locals + 3..limit).contains(&pair.1))
+                && !scratch.contains(&pair.0)
+                && !scratch.contains(&pair.1),
             "pc 0x{:x}: refresh aliases resume scratch",
             i.offset
         );
