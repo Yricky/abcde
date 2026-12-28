@@ -1326,3 +1326,53 @@ assert.equal(subject(()=>assert.fail(),replacement,fn=>change=fn),8);
 "#,
     );
 }
+
+#[test]
+fn shared_tail_marker_needs_exactly_one_adjacent_producer_and_consumer() {
+    const FLAG: &str = "__abc_join_2";
+    let make = || {
+        statements(vec![
+            Stmt::Let {
+                name: FLAG.into(),
+                value: Some(Expr::Bool(false)),
+            },
+            Stmt::If {
+                condition: call("arg0", vec![]),
+                then_body: vec![Statement::at(7, assign(FLAG, Expr::Bool(true)))],
+                else_body: vec![],
+            },
+            Stmt::If {
+                condition: n(FLAG),
+                then_body: statements(vec![ret(num(1.))]),
+                else_body: statements(vec![ret(num(0.))]),
+            },
+        ])
+    };
+    let mut code = make();
+    branches::remove_join_markers(&mut code);
+    assert_eq!(code.len(), 1);
+    assert_eq!(code[0].offsets, vec![0, 1, 7, 2]);
+    let text = compare(
+        make(),
+        "let n=0;assert.equal(subject(()=>++n),1);assert.equal(subject(()=>0),0);assert.equal(n,1);",
+    );
+    assert!(!text.contains(FLAG));
+    for extra in [
+        Stmt::Expr(call("arg1", vec![])),
+        assign(FLAG, Expr::Bool(false)),
+    ] {
+        let mut code = make();
+        code.insert(2, Statement::synthetic(extra));
+        let original = code.clone();
+        branches::remove_join_markers(&mut code);
+        assert_eq!(code, original);
+    }
+    let mut captured = make();
+    captured.insert(
+        1,
+        Statement::synthetic(Stmt::Expr(closure(vec![ret(n(FLAG))]))),
+    );
+    let original = captured.clone();
+    branches::remove_join_markers(&mut captured);
+    assert_eq!(captured, original);
+}

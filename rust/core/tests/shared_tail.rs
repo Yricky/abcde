@@ -17,10 +17,11 @@ fn shared_tails_run_once_in_order_and_reset_between_iterations() {
         let abc = Abc::parse(bytes.to_vec()).unwrap();
         let module = module::recover_module(&abc, "&shared_tail&1", &isa).unwrap();
         Index::module(&module).unwrap().dataflow().unwrap();
-        for source in [
-            module.emit(ModuleFormat::EcmaScript).unwrap(),
-            module.simplified_source(ModuleFormat::EcmaScript).unwrap(),
-        ] {
+        let full = module.emit(ModuleFormat::EcmaScript).unwrap();
+        let simple = module.simplified_source(ModuleFormat::EcmaScript).unwrap();
+        assert!(full.contains("__abc_join_"));
+        assert!(!simple.contains("__abc_join_"), "{simple}");
+        for source in [full, simple] {
             let script = format!(
                 r#"
 const assert = require("node:assert/strict"), vm = require("node:vm");

@@ -174,3 +174,93 @@ pub(super) fn conditional_assignment(s: &mut Statement, eligible: &super::Names)
         },
     };
 }
+
+/// A crossing join can become an ordinary if after short-circuit folding.
+/// Remove a marker only when the adjacent producer and consumer account
+/// for every reference, including reads in nested functions. Direct eval
+/// has already been excluded by the enclosing scope pass.
+pub(super) fn remove_join_markers(body: &mut Vec<Statement>) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Default)]
+    struct Counts(BTreeMap<String, usize>);
+    impl<'ir> Visitor<'ir> for Counts {
+        fn visit_expr(&mut self, e: &'ir Expr) {
+            if let Expr::Name(n) = e
+                && n.starts_with("__abc_join_")
+            {
+                *self.0.entry(n.clone()).or_default() += 1;
+            }
+            crate::ir::visit::walk_expr(self, e);
+        }
+    }
+    fn simplify(body: &mut Vec<Statement>, counts: &Counts) {
+        let mut out: Vec<Statement> = Vec::with_capacity(body.len());
+        let mut declarations = BTreeMap::new();
+        let mut removed = BTreeSet::new();
+        for mut s in body.drain(..) {
+            super::bodies(&mut s.kind, &mut |inner| simplify(inner, counts));
+            if let Stmt::Let {
+                name,
+                value: Some(Expr::Bool(false)),
+            } = &s.kind
+                && counts.0.get(name) == Some(&2)
+            {
+                declarations.insert(name.clone(), out.len());
+            }
+            if let Stmt::If {
+                condition: Expr::Name(name),
+                ..
+            } = &s.kind
+                && let Some(&decl) = declarations.get(name)
+                && let Some(prev) = out.last()
+                && let Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } = &prev.kind
+                && else_body.is_empty()
+                && let [set] = then_body.as_slice()
+                && matches!(&set.kind, Stmt::Assign {target: Expr::Name(n), value: Expr::Bool(true)} if n == name)
+                && [out[decl].owner_method, prev.owner_method, set.owner_method]
+                    .into_iter()
+                    .all(|owner| owner == s.owner_method)
+            {
+                removed.insert(decl);
+                let mut prev = out.pop().unwrap();
+                let Stmt::If {
+                    condition,
+                    mut then_body,
+                    ..
+                } = prev.kind
+                else {
+                    unreachable!()
+                };
+                let Stmt::If {
+                    condition: test, ..
+                } = &mut s.kind
+                else {
+                    unreachable!()
+                };
+                *test = condition;
+                let mut offsets = std::mem::take(&mut out[decl].offsets);
+                offsets.append(&mut prev.offsets);
+                offsets.append(&mut then_body[0].offsets);
+                offsets.append(&mut s.offsets);
+                s.offsets = offsets;
+                combine(&mut s);
+            }
+            out.push(s);
+        }
+        *body = out
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, s)| (!removed.contains(&i)).then_some(s))
+            .collect();
+    }
+    let mut counts = Counts::default();
+    counts.visit_body(body);
+    if !counts.0.is_empty() {
+        simplify(body, &counts);
+    }
+}

@@ -315,6 +315,7 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
     read_body(body, &mut used);
     written(body, &mut used);
     retain_declarations(body, &eligible, &used);
+    branches::remove_join_markers(body);
 }
 fn written(body: &[Statement], names: &mut Names) {
     for s in body {
