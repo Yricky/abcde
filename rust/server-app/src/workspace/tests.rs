@@ -608,6 +608,10 @@ fn import_calls_are_separate_from_source_and_point_to_real_instruction_rows() {
         json!({"operation":"module_calls","session":opened["id"],"record":"&shared&1"}),
     );
     assert_eq!(report["total"], 2);
+    assert_eq!(
+        report["total"].as_u64().unwrap() as usize,
+        report["items"].as_array().unwrap().len()
+    );
     assert_eq!(report["cyclic"], 0);
     assert_eq!(report["truncated"], 0);
     assert_eq!(report["unmapped"], 0);

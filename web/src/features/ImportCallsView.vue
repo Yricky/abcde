@@ -55,7 +55,10 @@ const matches = computed(() => {
     <template v-if="data">
       <div class="section-heading">
         <h2>导入调用候选</h2>
-        <span class="count">{{ matches.length }} / {{ data.total }}</span>
+        <span class="count"
+          >{{ matches.length }} / {{ data.total
+          }}<template v-if="data.limited">（部分扫描）</template></span
+        >
         <span class="spacer" />
         <label class="filter-input inline-filter">
           <Icon name="search" :size="14" />
@@ -73,8 +76,8 @@ const matches = computed(() => {
         部分来源未能完整追溯
         <span v-if="data.cyclic">循环引用 {{ data.cyclic }}</span>
         <span v-if="data.truncated">路径截断 {{ data.truncated }}</span>
-        <span v-if="data.unmapped">无法定位 {{ data.unmapped }}</span>
-        <span v-if="data.limited">结果已达到展示上限</span>
+        <span v-if="data.unmapped">无法定位调用 {{ data.unmapped }}</span>
+        <span v-if="data.limited">结果达到预算上限，计数仅覆盖已扫描部分</span>
       </p>
       <table v-if="matches.length" class="data-table">
         <thead>

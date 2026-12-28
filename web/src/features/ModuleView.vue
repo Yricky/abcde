@@ -115,11 +115,11 @@ const methods = computed(() => {
       <div v-if="tab.section === 'source'" class="source-layout">
         <CodeEditor
           v-if="displayedSource != null"
-          :key="sourceMode"
+          :key="`source:${record}`"
           :source="displayedSource"
           :filename="`${module.name}.${module.source_extension ?? 'mjs'}`"
           :model-key="
-            JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source', sourceMode])
+            JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source'])
           "
           :theme="theme"
           :font-size="fontSize"

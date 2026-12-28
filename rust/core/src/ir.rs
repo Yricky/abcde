@@ -253,7 +253,31 @@ pub struct Import {
     pub local: String,
 }
 
+impl Stmt {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Stmt::Let { .. } => "Let",
+            Stmt::Assign { .. } => "Assign",
+            Stmt::Expr(_) => "Expr",
+            Stmt::Return(_) => "Return",
+            Stmt::Throw(_) => "Throw",
+            Stmt::If { .. } => "If",
+            Stmt::Try { .. } => "Try",
+            Stmt::ForOf { .. } => "ForOf",
+            Stmt::ForIn { .. } => "ForIn",
+            Stmt::While { .. } => "While",
+            Stmt::Switch { .. } => "Switch",
+            Stmt::Break => "Break",
+            Stmt::Continue => "Continue",
+        }
+    }
+}
+
 impl Statement {
+    pub fn kind_name(&self) -> &'static str {
+        self.kind.kind_name()
+    }
+
     pub fn at(offset: u32, kind: Stmt) -> Self {
         Self {
             owner_method: None,
@@ -271,6 +295,45 @@ impl Statement {
 }
 
 impl Expr {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Expr::Undefined => "Undefined",
+            Expr::Null => "Null",
+            Expr::Bool(_) => "Bool",
+            Expr::Number(_) => "Number",
+            Expr::String(_) => "String",
+            Expr::Name(_) => "Name",
+            Expr::LazyImportRead { .. } => "LazyImportRead",
+            Expr::This => "This",
+            Expr::GlobalObject => "GlobalObject",
+            Expr::Super => "Super",
+            Expr::SuperForwardAllArgs => "SuperForwardAllArgs",
+            Expr::NewTarget => "NewTarget",
+            Expr::Await(_) => "Await",
+            Expr::DynamicImport(_) => "DynamicImport",
+            Expr::Unary { .. } => "Unary",
+            Expr::Update { .. } => "Update",
+            Expr::Binary { .. } => "Binary",
+            Expr::Conditional { .. } => "Conditional",
+            Expr::Property { .. } => "Property",
+            Expr::DefineDataProperty { .. } => "DefineDataProperty",
+            Expr::Call { .. } => "Call",
+            Expr::CallWithReceiver { .. } => "CallWithReceiver",
+            Expr::Apply { .. } => "Apply",
+            Expr::ConstructWithArray { .. } => "ConstructWithArray",
+            Expr::SpreadArray(_) => "SpreadArray",
+            Expr::AppendSpread { .. } => "AppendSpread",
+            Expr::ArrayWithSpread { .. } => "ArrayWithSpread",
+            Expr::New { .. } => "New",
+            Expr::FunctionObject { .. } => "FunctionObject",
+            Expr::Closure { .. } => "Closure",
+            Expr::Method { .. } => "Method",
+            Expr::Class { .. } => "Class",
+            Expr::Array(_) => "Array",
+            Expr::Object(_) => "Object",
+        }
+    }
+
     pub fn name(name: impl Into<String>) -> Self {
         Self::Name(name.into())
     }

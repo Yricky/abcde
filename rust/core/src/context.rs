@@ -698,7 +698,7 @@ impl ContextIndex {
                         Some(parent.id.clone()),
                         format!("{e:#}"),
                     );
-                    if format!("{e:#}").contains("_memory_budget") {
+                    if crate::budget::is_memory_budget(&e) {
                         self.truncated = true;
                         budget_roots.insert(parent.module_entry);
                     }

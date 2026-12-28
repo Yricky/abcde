@@ -35,6 +35,8 @@ pub struct StatementInfo<'ir> {
     pub function: FunctionId,
     pub owner_method: Option<u32>,
     pub offsets: &'ir [u32],
+    /// IR `Stmt` variant tag (same spelling as serialized `kind` tags).
+    pub kind: &'static str,
     #[serde(skip)]
     pub node: &'ir Statement,
 }
@@ -43,6 +45,12 @@ pub struct StatementInfo<'ir> {
 pub struct ExpressionInfo<'ir> {
     pub statement: StatementId,
     pub parent: Option<ExprId>,
+    /// Slot role within the enclosing statement (`target`, `value`, `condition`,
+    /// `iterable`, ...) when `parent` is `None`, or operand role (`callee`,
+    /// `receiver`, `argument`, `object`, `key`, ...) otherwise.
+    pub role: &'static str,
+    /// IR `Expr` variant tag (same spelling as serialized `Expr` tags).
+    pub kind: &'static str,
     #[serde(skip)]
     pub node: &'ir Expr,
 }
@@ -254,7 +262,6 @@ impl<'ir> Index<'ir> {
     }
 }
 
-#[derive(Default)]
 struct Builder<'ir> {
     index: Index<'ir>,
     descend: bool,
@@ -263,6 +270,22 @@ struct Builder<'ir> {
     function: usize,
     statement: usize,
     parent: Option<ExprId>,
+    role: &'static str,
+}
+
+impl<'ir> Default for Builder<'ir> {
+    fn default() -> Self {
+        Self {
+            index: Index::default(),
+            descend: false,
+            scopes: Vec::new(),
+            duplicate: None,
+            function: 0,
+            statement: 0,
+            parent: None,
+            role: "root",
+        }
+    }
 }
 
 impl<'ir> Builder<'ir> {
@@ -328,9 +351,12 @@ impl<'ir> Builder<'ir> {
         self.index.expressions.push(ExpressionInfo {
             statement: StatementId(self.statement),
             parent: self.parent,
+            role: self.role,
+            kind: e.kind_name(),
             node: e,
         });
         let parent = self.parent.replace(id);
+        let role = std::mem::replace(&mut self.role, "child");
         match e {
             Expr::Class {
                 sendable_name: Some(name),
@@ -350,13 +376,16 @@ impl<'ir> Builder<'ir> {
             Expr::Name(name) => self.reference(name, id, access),
             Expr::LazyImportRead { binding } => self.reference(&binding.local, id, Access::Read),
             Expr::Update { value, .. } => {
-                self.expr(value, Access::ReadWrite);
+                self.expr_role(value, Access::ReadWrite, "value");
             }
             Expr::Property { object, key } | Expr::DefineDataProperty { object, key, .. } => {
-                let object = self.expr(object, Access::Read);
-                let key = self.expr(key, Access::Read);
+                let object = self.expr_role(object, Access::Read, "object");
+                let key = self.expr_role(key, Access::Read, "key");
                 let (access, defined_value) = if let Expr::DefineDataProperty { value, .. } = e {
-                    (Access::Write, Some(self.expr(value, Access::Read)))
+                    (
+                        Access::Write,
+                        Some(self.expr_role(value, Access::Read, "value")),
+                    )
                 } else {
                     (access, None)
                 };
@@ -371,18 +400,18 @@ impl<'ir> Builder<'ir> {
             Expr::Call { callee, args }
             | Expr::New { callee, args }
             | Expr::CallWithReceiver { callee, args, .. } => {
-                let callee = self.expr(callee, Access::Read);
+                let callee = self.expr_role(callee, Access::Read, "callee");
                 let (kind, receiver) = match e {
                     Expr::CallWithReceiver { receiver, .. } => (
                         CallKind::ExplicitReceiver,
-                        Some(self.expr(receiver, Access::Read)),
+                        Some(self.expr_role(receiver, Access::Read, "receiver")),
                     ),
                     Expr::New { .. } => (CallKind::Construct, None),
                     _ => (CallKind::Call, None),
                 };
                 let arguments = args
                     .iter()
-                    .map(|arg| self.expr(arg, Access::Read))
+                    .map(|arg| self.expr_role(arg, Access::Read, "argument"))
                     .collect();
                 self.index.calls.push(CallSite {
                     invocation: None,
@@ -398,16 +427,16 @@ impl<'ir> Builder<'ir> {
                 callee, arguments, ..
             }
             | Expr::ConstructWithArray { callee, arguments } => {
-                let callee = self.expr(callee, Access::Read);
+                let callee = self.expr_role(callee, Access::Read, "callee");
                 let (kind, receiver) = if let Expr::Apply { receiver, .. } = e {
                     (
                         CallKind::ExplicitReceiver,
-                        Some(self.expr(receiver, Access::Read)),
+                        Some(self.expr_role(receiver, Access::Read, "receiver")),
                     )
                 } else {
                     (CallKind::Construct, None)
                 };
-                let arguments_array = Some(self.expr(arguments, Access::Read));
+                let arguments_array = Some(self.expr_role(arguments, Access::Read, "arguments"));
                 self.index.calls.push(CallSite {
                     invocation: None,
                     expression: id,
@@ -421,6 +450,15 @@ impl<'ir> Builder<'ir> {
             _ => visit::walk_expr(self, e),
         }
         self.parent = parent;
+        self.role = role;
+        id
+    }
+
+    fn expr_role(&mut self, e: &'ir Expr, access: Access, role: &'static str) -> ExprId {
+        let outer = self.role;
+        self.role = role;
+        let id = self.expr(e, access);
+        self.role = outer;
         id
     }
 
@@ -464,11 +502,13 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
     fn visit_statement(&mut self, s: &'ir Statement) {
         let outer = self.statement;
         let parent = self.parent.take();
+        let role = std::mem::replace(&mut self.role, "expression");
         self.statement = self.index.statements.len();
         self.index.statements.push(StatementInfo {
             function: FunctionId(self.function),
             owner_method: s.owner_method,
             offsets: &s.offsets,
+            kind: s.kind.kind_name(),
             node: s,
         });
         if let Stmt::Let { name, .. } = &s.kind {
@@ -477,15 +517,15 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
         }
         match &s.kind {
             Stmt::Assign { target, value } => {
-                self.expr(target, Access::Write);
-                self.visit_expr(value);
+                self.expr_role(target, Access::Write, "target");
+                self.expr_role(value, Access::Read, "value");
             }
             Stmt::If {
                 condition,
                 then_body,
                 else_body,
             } => {
-                self.visit_expr(condition);
+                self.expr_role(condition, Access::Read, "condition");
                 self.block(then_body);
                 self.block(else_body);
             }
@@ -505,12 +545,12 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
                     BindingKind::Iteration,
                     Some(StatementId(self.statement)),
                 );
-                self.visit_expr(iterable);
+                self.expr_role(iterable, Access::Read, "iterable");
                 self.block(body);
                 self.scopes.pop();
             }
             Stmt::While { condition, body } => {
-                self.visit_expr(condition);
+                self.expr_role(condition, Access::Read, "condition");
                 self.block(body);
             }
             Stmt::Try {
@@ -532,7 +572,7 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
                 self.block(finally);
             }
             Stmt::Switch { value, cases } => {
-                self.visit_expr(value);
+                self.expr_role(value, Access::Read, "value");
                 self.begin_scope();
                 for (_, body) in cases {
                     self.predeclare(body);
@@ -548,5 +588,52 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
         }
         self.statement = outer;
         self.parent = parent;
+        self.role = role;
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::ir::{FunctionFlavor, Statement};
+
+    #[test]
+    fn expression_roles_and_kinds_distinguish_statement_slots_from_operands() {
+        let function = Function {
+            flavor: FunctionFlavor::Sync,
+            name: "f".into(),
+            params: vec!["arg0".into()],
+            has_rest: false,
+            body: vec![Statement::at(
+                1,
+                Stmt::Assign {
+                    target: Expr::name("acc"),
+                    value: Expr::call(Expr::name("callee"), vec![Expr::name("arg0")]),
+                },
+            )],
+        };
+        let index = Index::function(&function, &[]).unwrap();
+        assert_eq!(index.statements.len(), 1);
+        assert_eq!(index.statements[0].kind, "Assign");
+
+        let exprs = &index.expressions;
+        let root_assign_value = exprs
+            .iter()
+            .position(|e| e.parent.is_none() && e.role == "value")
+            .expect("statement value root");
+        let target = exprs
+            .iter()
+            .find(|e| e.parent.is_none() && e.role == "target")
+            .expect("statement target root");
+        assert_eq!(target.kind, "Name");
+        assert!(matches!(target.node, Expr::Name(n) if n == "acc"));
+
+        assert_eq!(exprs[root_assign_value].kind, "Call");
+        let children: Vec<_> = exprs
+            .iter()
+            .filter(|e| e.parent == Some(ExprId(root_assign_value)))
+            .map(|e| (e.role, e.kind))
+            .collect();
+        assert_eq!(children, vec![("callee", "Name"), ("argument", "Name")]);
     }
 }

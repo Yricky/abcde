@@ -1065,10 +1065,11 @@ fn prove_method_homes(
                 propagate(next, &exceptional);
             }
             state.step(abc, method, i)?;
-            ensure!(
-                state.registers.len().saturating_mul(graph.blocks.len()) <= 1_000_000,
-                "method_home_state_memory_budget"
-            );
+            if state.registers.len().saturating_mul(graph.blocks.len()) > 1_000_000 {
+                return Err(crate::budget::memory_budget(
+                    "method_home_state_memory_budget",
+                ));
+            }
         }
         for &next in &graph.blocks[index].successors {
             propagate(next, &state);

@@ -1372,10 +1372,9 @@ pub(crate) fn discover(
                     .map(|f| f.slots.len())
                     .sum::<usize>()
                 + state.initialized.len();
-            ensure!(
-                state_cost.saturating_mul(graph.blocks.len()) <= 1_000_000,
-                "context_state_memory_budget"
-            );
+            if state_cost.saturating_mul(graph.blocks.len()) > 1_000_000 {
+                return Err(crate::budget::memory_budget("context_state_memory_budget"));
+            }
         }
         for &next in &graph.blocks[index].successors {
             let changed = if let Some(entry) = &mut entries[next] {
@@ -1439,7 +1438,11 @@ pub(crate) fn discover(
                     + state.initialized.len()
                     + module.slots.len()
                     + child_module.before_call.len();
-                ensure!(snapshot_cost <= 1_000_000, "context_snapshot_memory_budget");
+                if snapshot_cost > 1_000_000 {
+                    return Err(crate::budget::memory_budget(
+                        "context_snapshot_memory_budget",
+                    ));
+                }
                 result
                     .captures
                     .insert(i.offset, (child_capture, child_module));

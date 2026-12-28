@@ -148,6 +148,20 @@ impl Args {
             emit_all,
         }))
     }
+    /// Write diagnostic sidecar IR (when requested) BEFORE computing the
+    /// selected source view, so a failing simplified view never loses `--ir`.
+    fn view_with_sidecar(
+        &self,
+        sidecar: Option<(&std::path::Path, serde_json::Value)>,
+        full: &str,
+        simplified: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        if let Some((path, value)) = sidecar {
+            write_json(path, &value)?;
+        }
+        Ok(self.source_view(full, simplified)?.into_owned())
+    }
+
     fn source_view<'a>(
         &self,
         full: &'a str,
@@ -281,10 +295,11 @@ fn run() -> Result<()> {
         for diagnostic in &result.lowered.diagnostics {
             eprintln!("note: {diagnostic}");
         }
-        let source = args.source_view(&result.source, || result.simplified_source())?;
-        if let Some(path) = args.get("--ir") {
-            write_json(Path::new(path), &module_sidecar(&result, &abc))?;
-        }
+        let sidecar = args
+            .get("--ir")
+            .map(|path| (Path::new(path), module_sidecar(&result, &abc)));
+        let source =
+            args.view_with_sidecar(sidecar, &result.source, || result.simplified_source())?;
         return output(&source, args.get("--out"));
     }
     let offset = args.required("--method")?;
@@ -320,10 +335,10 @@ fn run() -> Result<()> {
     for diagnostic in &result.lowered.diagnostics {
         eprintln!("note: {diagnostic}");
     }
-    let source = args.source_view(&result.source, || result.simplified_source())?;
-    if let Some(path) = args.get("--ir") {
-        write_json(Path::new(path), &sidecar(&result, method))?;
-    }
+    let sidecar = args
+        .get("--ir")
+        .map(|path| (Path::new(path), sidecar(&result, method)));
+    let source = args.view_with_sidecar(sidecar, &result.source, || result.simplified_source())?;
     output(&source, args.get("--out"))
 }
 
@@ -970,5 +985,40 @@ mod report_tests {
             ),
             "class_body: unsupported_instruction: ldglobal"
         );
+    }
+
+    #[test]
+    fn sidecar_ir_is_written_even_when_simplified_view_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "abcde-sidecar-order-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let ir_path = dir.join("method.json");
+        let mut options = std::collections::BTreeMap::new();
+        options.insert("--view".to_string(), "simplified".to_string());
+        let args = super::Args {
+            command: "decompile".into(),
+            input: dir.join("input.abc"),
+            options,
+            emit_all: false,
+        };
+        let result = args.view_with_sidecar(
+            Some((&ir_path, serde_json::json!({"schema": 1, "keep": true}))),
+            "function full() {}",
+            || anyhow::bail!("simulated simplified emitter failure"),
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("simplified source unavailable"), "{error}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&ir_path).unwrap())
+                .unwrap(),
+            serde_json::json!({"schema": 1, "keep": true})
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

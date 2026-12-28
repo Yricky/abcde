@@ -45,7 +45,7 @@ pub(crate) fn normalize(
 ) -> Result<Option<Recovery>> {
     Ok(if matches!(method.function_kind(), 4 | 6) {
         Some(recover(method, instructions).map_err(|error| {
-            let category = if error.to_string().starts_with("async_analysis_limit:") {
+            let category = if crate::budget::is_async_analysis_limit(&error) {
                 "async_analysis_limit"
             } else {
                 "unsupported_async_protocol"
@@ -68,10 +68,11 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         matches!(method.function_kind(), 4 | 6),
         "requires a synchronous-entry async function or async arrow"
     );
-    ensure!(
-        instructions.len() <= 100_000,
-        "async_analysis_limit: instruction budget exceeded"
-    );
+    if instructions.len() > 100_000 {
+        return Err(crate::budget::async_analysis_limit(
+            "instruction budget exceeded",
+        ));
+    }
     let checked = ExceptionLayout::checked(code, instructions)?;
     let layout = checked.layout;
     let instructions = checked.instructions.as_ref();
@@ -84,10 +85,11 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         .iter()
         .filter(|i| i.name == "asyncfunctionawaituncaught")
         .count();
-    ensure!(
-        instructions.len().saturating_mul(await_count) <= 1_000_000,
-        "async_analysis_limit: await proof budget exceeded"
-    );
+    if instructions.len().saturating_mul(await_count) > 1_000_000 {
+        return Err(crate::budget::async_analysis_limit(
+            "await proof budget exceeded",
+        ));
+    }
     let enters: Vec<_> = instructions
         .iter()
         .enumerate()

@@ -98,7 +98,7 @@ watch(() => tab.section, () => load(), { immediate: true });
         />
         <CodeEditor
           v-if="data.text"
-          :key="`${methodId}:${tab.section}:${simplified}`"
+          :key="`${methodId}:${tab.section}`"
           :source="simplified ? data.simplified_source ?? data.text : data.text"
           :location="location"
           :language="data.language === 'json' ? 'json-preview' : data.language"
@@ -110,7 +110,6 @@ watch(() => tab.section, () => load(), { immediate: true });
               'method',
               methodId,
               tab.section,
-              simplified,
             ])
           "
           :theme="theme"

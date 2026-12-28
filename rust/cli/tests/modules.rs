@@ -2046,7 +2046,9 @@ fn context_cli_emits_selected_ir_requirements_without_javascript() {
     assert_eq!(json["standalone_callable"], false);
     assert_eq!(json["required_lexical"].as_array().unwrap().len(), 1);
     assert_eq!(json["output_kind"], "contextual_function_ir_template");
-    assert_eq!(json["required_imports"], json["imports"]);
+    assert_eq!(json["schema"], 2);
+    assert!(json.get("required_imports").is_none());
+    assert!(json["imports"].is_array());
     let slot = &json["required_lexical"][0]["binding"];
     let (binding, outer) = json["analysis"]["bindings"]
         .as_array()

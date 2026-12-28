@@ -21,11 +21,14 @@ pub(super) fn collect(abc: &Abc, isa: &Isa, record: &str, ctx: &Context) -> Resu
     let mut unmapped = 0;
     let mut limited = false;
     let mut budget = 4_000_000usize;
+    // Summary counters share one population and unit: callsites that have at
+    // least one import origin (the same population represented by items).
+    // `cyclic`/`truncated` count such callsites with cycle/truncated callee
+    // traces; `unmapped` counts such callsites that cannot yield a concrete
+    // import call row (missing invocation PC or no import slot identity).
     'sites: for (site, call) in index.calls.iter().zip(calls) {
         ctx.check()?;
         let trace = call.callee;
-        cyclic += usize::from(trace.cycle);
-        truncated += usize::from(trace.truncated);
         if !trace
             .origins
             .iter()
@@ -33,12 +36,15 @@ pub(super) fn collect(abc: &Abc, isa: &Isa, record: &str, ctx: &Context) -> Resu
         {
             continue;
         }
+        cyclic += usize::from(trace.cycle);
+        truncated += usize::from(trace.truncated);
         let Some(invocation) = site.invocation else {
             unmapped += 1;
             continue;
         };
         let (method, pc) = (invocation.method, invocation.pc);
         let alternatives = trace.origins.len();
+        let mut has_mapped_slot = false;
         for origin in trace.origins {
             if origin.root != Root::Import {
                 continue;
@@ -47,9 +53,9 @@ pub(super) fn collect(abc: &Abc, isa: &Isa, record: &str, ctx: &Context) -> Resu
                 .binding
                 .and_then(|b| index.bindings[b.0].import_index)
             else {
-                unmapped += 1;
                 continue;
             };
+            has_mapped_slot = true;
             let path = origin.path.iter().map(|s| s.name).collect::<Vec<_>>();
             if !seen.insert((method, pc, import_index, path.clone())) {
                 continue;
@@ -70,6 +76,9 @@ pub(super) fn collect(abc: &Abc, isa: &Isa, record: &str, ctx: &Context) -> Resu
                 "import_index":import_index, "path":path,
                 "alternatives":alternatives, "cycle":trace.cycle, "truncated":trace.truncated,
             }));
+        }
+        if !has_mapped_slot {
+            unmapped += 1;
         }
     }
     ctx.check()?;

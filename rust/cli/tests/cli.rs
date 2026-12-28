@@ -496,6 +496,21 @@ fn module_ir_is_independent_of_source_format_and_preserves_existing_output() {
     success(&args);
     let result = read_json(&out);
     assert_eq!(result["output_kind"], "recovered_module_ir");
+    assert_eq!(result["schema"], 2);
+    assert!(
+        result["analysis"]["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["kind"].is_string())
+    );
+    assert!(
+        result["analysis"]["expressions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"].is_string() && e["role"].is_string())
+    );
     assert!(result["dataflow_diagnostic"].is_null());
     assert!(result["call_origins_diagnostic"].is_null());
     assert_eq!(
@@ -598,7 +613,7 @@ fn method_ir_reports_lazy_origins_when_a_standalone_js_fragment_is_unavailable()
     );
     success(&args);
     let result = read_json(&out);
-    assert_eq!(result["schema"], 1);
+    assert_eq!(result["schema"], 2);
     assert_eq!(result["entry"], "ets/modules.abc");
     assert_eq!(result["method"]["offset"], offset);
     assert_eq!(result["output_kind"], "recovered_method_ir");

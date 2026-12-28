@@ -94,9 +94,13 @@ export type ImportCalls = Collection<{
     phase: "Lazy" | "Eager";
     module_request_index: number;
   }[];
+  /** True when the byte budget stopped scanning early; items and all counters below cover only the scanned prefix. */
   limited: boolean;
+  /** Callsites with at least one import origin whose callee trace had a cycle. */
   cyclic: number;
+  /** Callsites with at least one import origin whose callee trace was truncated. */
   truncated: number;
+  /** Callsites with an import origin that could not produce a concrete import row (missing invocation PC or import slot). */
   unmapped: number;
 };
 export type MethodDetail = {

@@ -41,7 +41,6 @@ enum Subject<'a> {
         runtime_length: u32,
         required_lexical: &'a [Slot],
         required_module: &'a [ModuleBindingRequirement],
-        required_imports: &'a [Import],
     },
 }
 
@@ -121,7 +120,6 @@ pub(super) fn context(
         runtime_length: template.runtime_length,
         required_lexical: &template.required_lexical,
         required_module: &template.required_module,
-        required_imports: &template.lowered.imports,
     };
     write(
         out,
@@ -154,7 +152,7 @@ fn write(
     super::write_json(
         out,
         &Report {
-            schema: 1,
+            schema: 2,
             engine_version: env!("CARGO_PKG_VERSION"),
             original_source_recovered: false,
             entry,
@@ -184,6 +182,8 @@ fn write(
                 "A binding's import_index refers to imports. Bytecode slot numbers are recorded in import_origins.",
                 "Offsets are relative to the owning method. The bytecode CFG describes the root method only.",
                 "Context templates require the selected creation path and shared external bindings.",
+                "Context template imports are listed once in top-level imports (shared with binding import_index).",
+                "analysis expressions/statements include kind (IR variant tag) and expressions include role (slot label).",
             ],
         },
     )

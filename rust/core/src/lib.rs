@@ -3,6 +3,7 @@ pub mod analysis;
 pub mod async_recovery;
 pub mod bindings;
 pub mod browse;
+pub(crate) mod budget;
 pub mod cfg;
 pub mod classes;
 mod completion;

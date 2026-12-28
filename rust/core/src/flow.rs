@@ -40,11 +40,9 @@ impl WorkList {
     }
 
     pub(crate) fn charge(&mut self, cost: usize) -> Result<()> {
-        ensure!(
-            self.remaining >= cost,
-            "{}: work budget exceeded",
-            self.label
-        );
+        if self.remaining < cost {
+            return Err(crate::budget::WorkBudgetExceeded { label: self.label }.into());
+        }
         self.remaining -= cost;
         Ok(())
     }
