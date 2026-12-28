@@ -885,6 +885,12 @@ fn verify_loop(
                 "iterator scratch returned"
             );
         }
+        ensure!(
+            c.copies
+                .iter()
+                .all(|copy| !private.contains(&copy.dest) && !private.contains(&copy.source)),
+            "iterator break result exposes private register"
+        );
         hidden.extend(c.start..c.end);
     }
     for (index, i) in ins.iter().enumerate() {

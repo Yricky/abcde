@@ -122,6 +122,15 @@ impl Iterations {
                             End::Return(value.map(|r| super::reg(code, r)).transpose()?)
                         }
                         Exit::Break => {
+                            for copy in &c.copies {
+                                block.statements.push(Statement::at(
+                                    copy.pc,
+                                    Stmt::Assign {
+                                        target: super::reg(code, copy.dest)?,
+                                        value: super::reg(code, copy.source)?,
+                                    },
+                                ));
+                            }
                             block
                                 .statements
                                 .push(Statement::at(block.offset, Stmt::Break));

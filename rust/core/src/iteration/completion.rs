@@ -19,6 +19,15 @@ pub(crate) struct Completion {
     pub end: usize,
     pub close_pc: u32,
     pub exit: Exit,
+    pub copies: Vec<ResultCopy>,
+}
+
+/// A live value selected identically on every successful close path.
+/// Stored before native break only when invisible to every outer catch.
+pub(crate) struct ResultCopy {
+    pub dest: i64,
+    pub source: i64,
+    pub pc: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +75,7 @@ pub(super) struct Protocol<'a> {
 struct State {
     registers: BTreeMap<i64, Value>,
     acc: Option<Value>,
+    last_store: BTreeMap<i64, u32>,
 }
 
 impl State {
@@ -88,7 +98,7 @@ impl Protocol<'_> {
         scenario: Scenario,
         visited: &mut BTreeSet<usize>,
         writes: &mut BTreeSet<i64>,
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, State)> {
         use Value::*;
         let mut state = State {
             registers: BTreeMap::from([
@@ -98,6 +108,7 @@ impl Protocol<'_> {
                 (self.saved_done, Bool(false)),
             ]),
             acc: None,
+            last_store: BTreeMap::new(),
         };
         let mut lookup = false;
         let mut called = false;
@@ -132,14 +143,16 @@ impl Protocol<'_> {
                 "sta" | "mov" => {
                     let dest = r(0)?;
                     ensure!(
-                        dest < i64::from(self.code.num_vregs),
-                        "close writes an argument"
+                        dest < i64::from(self.code.num_vregs)
+                            || (dest >= i64::from(self.code.num_vregs) + 3 && i.name == "mov"),
+                        "close writes a hidden argument"
                     );
                     let value = if i.name == "sta" {
                         state.acc()?
                     } else {
                         state.get(r(1)?)
                     };
+                    state.last_store.insert(dest, i.offset);
                     writes.insert(dest);
                     state.registers.insert(dest, value);
                 }
@@ -259,7 +272,7 @@ impl Protocol<'_> {
                     ),
             "incorrect close lookup, call or validation count"
         );
-        Ok(result)
+        Ok((result, state))
     }
 
     pub fn verify(
@@ -384,18 +397,23 @@ impl Protocol<'_> {
         let mut visited = BTreeSet::new();
         let mut writes = BTreeSet::new();
         let mut run = |scenario| self.run(range.clone(), scenario, &mut visited, &mut writes);
-        let normal = run(Scenario::ReturnsObject)?;
+        let (normal, completed) = run(Scenario::ReturnsObject)?;
+        let (missing, absent) = run(Scenario::Absent)?;
+        let locals = i64::from(self.code.num_vregs);
+        let limit = locals + i64::from(self.code.num_args);
+        let ordinary = |r| (0..locals).contains(&r) || (locals + 3..limit).contains(&r);
         ensure!(
-            run(Scenario::Absent)? == normal
-                && run(Scenario::GetterThrows)? == Outcome::Throw(Value::Error)
-                && run(Scenario::CallThrows)? == Outcome::Throw(Value::Error)
-                && run(Scenario::ReturnsPrimitive)? == Outcome::Throw(Value::TypeError)
+            missing == normal
+                && run(Scenario::GetterThrows)?.0 == Outcome::Throw(Value::Error)
+                && run(Scenario::CallThrows)?.0 == Outcome::Throw(Value::Error)
+                && run(Scenario::ReturnsPrimitive)?.0 == Outcome::Throw(Value::TypeError)
                 // O2 leaves copies behind the statically false done test.
                 // These are the only instructions outside the five paths.
                 && range.clone().all(|p| visited.contains(&p) || (ins[p].name == "mov"
-                    && [0,1].iter().all(|&n| ins[p].operand(n).is_ok_and(|r| (0..i64::from(self.code.num_vregs)).contains(&r))))),
+                    && [0,1].iter().all(|&n| ins[p].operand(n).is_ok_and(ordinary)))),
             "incorrect IteratorClose completion"
         );
+        let mut copies = Vec::new();
         let exit = match normal {
             Outcome::Return(Value::Input(r))
                 if r < i64::from(self.code.num_vregs)
@@ -416,13 +434,34 @@ impl Protocol<'_> {
                         .is_some_and(|i| i.acc == AccEffect::Write || i.name == "returnundefined"),
                     "observable accumulator after break"
                 );
-                let limit = i64::from(self.code.num_vregs) + i64::from(self.code.num_args);
-                for r in writes {
+                for dest in writes {
+                    if dead_before_read(ins, self.layout, ins[self.exit].offset, dest, None, limit)?
+                    {
+                        continue;
+                    }
+                    // Any live output must be an incoming public register
+                    // on both the absent and successful return paths.
+                    let Value::Input(source) = completed.get(dest) else {
+                        bail!("observable close scratch after break");
+                    };
                     ensure!(
-                        dead_before_read(ins, self.layout, ins[self.exit].offset, r, None, limit)?,
-                        "observable close scratch after break"
+                        ordinary(source) && absent.get(dest) == Value::Input(source),
+                        "inconsistent iterator break result"
                     );
+                    if dest != source {
+                        let pc = *completed
+                            .last_store
+                            .get(&dest)
+                            .context("missing break copy")?;
+                        copies.push(ResultCopy { dest, source, pc });
+                    }
                 }
+                ensure!(
+                    copies
+                        .iter()
+                        .all(|c| !copies.iter().any(|d| d.dest == c.source)),
+                    "dependent parallel break copies"
+                );
                 Exit::Break
             }
             _ => bail!("unverified return value"),
@@ -432,6 +471,7 @@ impl Protocol<'_> {
             end,
             close_pc: close.start,
             exit,
+            copies,
         })
     }
 }

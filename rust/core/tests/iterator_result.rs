@@ -1,0 +1,117 @@
+use abcde::{
+    abc::Abc,
+    analysis::Index,
+    ir::Stmt,
+    isa::Isa,
+    module::{self, ModuleFormat},
+};
+use std::process::Command;
+
+const O0: &[u8] = include_bytes!("fixtures/iterator-result/o0.abc");
+const O2: &[u8] = include_bytes!("fixtures/iterator-result/o2.abc");
+
+#[test]
+fn iterator_break_results_survive_both_successful_close_paths() {
+    let isa = Isa::load().unwrap();
+    for bytes in [O0, O2] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&iterator_result&1", &isa).unwrap();
+        let index = Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        assert_eq!(
+            index
+                .statements
+                .iter()
+                .filter(|s| matches!(s.node.kind, Stmt::Break))
+                .count(),
+            4
+        );
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script = format!(
+                r#"
+const assert=require('node:assert/strict'), vm=require('node:vm');
+async function load(source){{
+    const m=new vm.SourceTextModule(source);await m.link(()=>assert.fail());await m.evaluate();return m.namespace;
+}}
+function observe(m,name,close,action){{
+    const log=[], marker={{}}, other={{}}, initial={{}}, fallback={{}};
+    const hit={{get value(){{log.push('value'); if(action==='value')throw marker;return initial}}}};
+    let step=0;
+    const input={{
+        [Symbol.iterator](){{return this}},
+        next(){{log.push('next');return step++===0 ? {{value:hit}} : {{done:true}}}},
+        get return(){{
+            log.push('lookup');
+            if(close==='getter')throw other;
+            if(close==='absent')return undefined;
+            if(close==='null')return null;
+            return function(){{
+                assert.equal(this,input);log.push('close');
+                if(close==='throw')throw other;
+                return close==='primitive'?1:{{}};
+            }}
+        }}
+    }};
+    const test=x=>{{assert.equal(x,hit);log.push('test');if(action==='throw')throw marker;return action!=='miss'}};
+    try {{
+        const value=m[name](input,test,fallback);
+        if(name==='two')return [log,'two',value[0]===hit,value[1]===initial];
+        return [log,'result',value===hit,value===fallback,value===undefined];
+    }}catch(e){{
+        if(e===marker)return [log,'body'];
+        if(e===other)return [log,'close'];
+        assert.ok(e instanceof TypeError);return [log,'type'];
+    }}
+}}
+(async()=>{{
+    const a=await load({}),b=await load({});
+    for(const name of ['find','pick','two'])for(const close of ['absent','null','getter','throw','primitive','object'])
+        for(const action of ['hit','miss','value','throw'])
+            assert.deepEqual(observe(b,name,close,action),observe(a,name,close,action),name+'/'+close+'/'+action);
+    for(const limit of [0,2,9])assert.deepEqual(b.collect([1,2,3],limit),a.collect([1,2,3],limit));
+}})().catch(e=>{{console.error(e);process.exitCode=1}});
+"#,
+                serde_json::to_string(include_str!("fixtures/iterator-result/source.js")).unwrap(),
+                serde_json::to_string(&source).unwrap()
+            );
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn mismatched_live_results_and_private_close_operands_are_rejected() {
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    for (name, pc, operand, value) in [
+        ("find", 0x9d, 1, 8),
+        ("find", 0x7e, 1, 1),
+        ("pick", 0x73, 1, 7),
+        ("pick", 0x92, 1, 0),
+        ("pick", 0x73, 0, 11),
+        ("collect", 0xa7, 1, 12),
+    ] {
+        let m = abc
+            .methods
+            .iter()
+            .find(|m| m.name.ends_with(&format!("#{name}")))
+            .unwrap();
+        let mut code = m.code.as_ref().unwrap().decode(&isa).unwrap();
+        code.iter_mut().find(|i| i.offset == pc).unwrap().operands[operand].value = value;
+        let err = abcde::decompile_decoded(&abc, m, &code)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {name} {pc:x}"));
+        assert!(format!("{err:#}").contains("getiterator"), "{err:#}");
+    }
+}
