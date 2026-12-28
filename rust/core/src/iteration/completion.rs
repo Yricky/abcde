@@ -72,6 +72,19 @@ pub(super) struct Protocol<'a> {
     pub exit: usize,
 }
 
+/// Marker distinguishing hard abstract-interpretation step budget exhaustion
+/// from a candidate simply not matching the inline-close protocol.
+#[derive(Debug)]
+struct CloseBudget;
+
+impl std::fmt::Display for CloseBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inline close analysis step budget exhausted")
+    }
+}
+
+impl std::error::Error for CloseBudget {}
+
 struct State {
     registers: BTreeMap<i64, Value>,
     acc: Option<Value>,
@@ -119,10 +132,10 @@ impl Protocol<'_> {
             if pos == self.exit {
                 break Outcome::Break;
             }
-            ensure!(
-                range.contains(&pos) && budget > 0,
-                "close escaped its completion region"
-            );
+            if budget == 0 {
+                return Err(CloseBudget.into());
+            }
+            ensure!(range.contains(&pos), "close escaped its completion region");
             budget -= 1;
             visited.insert(pos);
             let i = &self.ins[pos];
@@ -284,7 +297,7 @@ impl Protocol<'_> {
         children: &[&super::Loop],
     ) -> Result<Vec<Completion>> {
         let ins = self.ins;
-        let mut completions = vec![];
+        let mut completions: Vec<Completion> = vec![];
         for close in &self.layout.regions {
             if close.start <= ins[body].offset || close.end >= ins[end].offset || child_owns(close)
             {
@@ -294,10 +307,11 @@ impl Protocol<'_> {
             // A nested loop owns its own return lookup even when the
             // enclosing frame cleanup protects the complete child.
             // Its instructions must remain visible to normal lowering.
-            let at = ins
-                .binary_search_by_key(&close.start, |i| i.offset)
-                .ok()
-                .context("close boundary")?;
+            // A non-instruction start PC is a structural non-match, never a
+            // method failure.
+            let Ok(at) = ins.binary_search_by_key(&close.start, |i| i.offset) else {
+                continue;
+            };
             if !ins[at..]
                 .iter()
                 .take_while(|i| i.offset < close.end)
@@ -311,10 +325,40 @@ impl Protocol<'_> {
             {
                 continue;
             }
-            ensure!(completions.len() < 32, "inline close budget");
-            completions.push(self.verify_one(body, end, close, key)?);
+            if completions.len() >= 32 {
+                // Stop claiming new candidates at the budget. Completions
+                // already committed below are individually complete and
+                // pairwise disjoint, so only fully verified intervals are
+                // ever hidden.
+                break;
+            }
+            let candidate = match self.verify_one(body, end, close, key) {
+                Ok(candidate) => candidate,
+                // Hard step budget inside abstract interpretation: stop
+                // claiming further inline closes conservatively. Already
+                // accepted completions stay complete and verify_loop still
+                // runs every body, dispatch, liveness and overlap proof
+                // before any offset is elided.
+                Err(error) if error.downcast_ref::<CloseBudget>().is_some() => break,
+                // Candidate failed structural inline-close verification
+                // (e.g. a user try/catch around obj.return()). Claim none of
+                // its instructions: they stay visible to ordinary lowering
+                // and remain eligible for `protected` user-catch handling.
+                Err(_) => continue,
+            };
+            // Do not commit an interval overlapping an already accepted
+            // completion. Dropping this later candidate never un-elides or
+            // alters the instructions of earlier accepted completions.
+            if completions.iter().any(|c| {
+                c.close_pc == candidate.close_pc
+                    || (candidate.start < c.end && c.start < candidate.end)
+            }) {
+                continue;
+            }
+            completions.push(candidate);
         }
         completions.sort_unstable_by_key(|c| c.start);
+        // Non-overlap is enforced before every insertion above.
         ensure!(
             completions
                 .windows(2)
@@ -324,6 +368,9 @@ impl Protocol<'_> {
         Ok(completions)
     }
 
+    /// Side-effect-free with respect to shared state: `self` is only borrowed
+    /// immutably and `visited`/`writes` are local sets. Callers commit nothing
+    /// until this returns `Ok(Completion)`.
     fn verify_one(
         &self,
         body: usize,
@@ -378,7 +425,7 @@ impl Protocol<'_> {
         // End this particular arm at its terminal transfer, leaving any
         // other user paths and later completions in the original graph.
         let mut checked = false;
-        let end = (lookup..body_end.min(start + 256))
+        let end = (lookup..body_end.min(start + 256).min(ins.len()))
             .find(|&p| {
                 let i = &ins[p];
                 checked |= i.name == "throw.ifnotobject";
@@ -388,11 +435,14 @@ impl Protocol<'_> {
             })
             .map(|p| p + 1)
             .context("missing inline close exit")?;
+        let Some(end_ins) = ins.get(end) else {
+            bail!("invalid inline close span");
+        };
         ensure!(
             start >= body
                 && start < lookup
                 && close.handler >= ins[lookup].offset
-                && close.handler < ins[end].offset,
+                && close.handler < end_ins.offset,
             "invalid inline close span"
         );
         let range = start..end;
@@ -505,5 +555,433 @@ impl Protocol<'_> {
             exit,
             copies,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        abc::{Abc, Method},
+        exception::Region,
+        isa::{Instruction, Isa, OperandKind},
+        iteration::Iterations,
+    };
+
+    fn load(rel: &str, suffix: &str) -> (Abc, usize) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(rel);
+        let abc = Abc::parse(std::fs::read(path).unwrap()).unwrap();
+        let index = abc
+            .methods
+            .iter()
+            .position(|m| m.name.ends_with(suffix))
+            .unwrap();
+        (abc, index)
+    }
+
+    fn string_key<'a>(
+        abc: &'a Abc,
+        method: &'a Method,
+    ) -> impl Fn(&Instruction) -> Result<String> + 'a {
+        move |i: &Instruction| {
+            let operand = i
+                .operands
+                .iter()
+                .find(|o| o.kind == OperandKind::StringId)
+                .context("test property string")?;
+            abc.string(abc.resolve_id(method, u32::try_from(operand.value)?)?)
+        }
+    }
+
+    fn return_lookup(
+        ins: &[Instruction],
+        key: &impl Fn(&Instruction) -> Result<String>,
+    ) -> Instruction {
+        ins.iter()
+            .find(|i| i.name == "ldobjbyname" && key(i).is_ok_and(|k| k == "return"))
+            .expect("fixture contains a return lookup")
+            .clone()
+    }
+
+    fn header_iterator_done(ins: &[Instruction]) -> (i64, i64) {
+        let at = ins.iter().position(|i| i.name == "getiterator").unwrap();
+        let after = &ins[at + 1..];
+        let iterator = after
+            .iter()
+            .find(|i| i.name == "sta")
+            .unwrap()
+            .operand(0)
+            .unwrap();
+        let ldfalse = after.iter().position(|i| i.name == "ldfalse").unwrap();
+        let done = after[ldfalse + 1..]
+            .iter()
+            .find(|i| i.name == "sta")
+            .unwrap()
+            .operand(0)
+            .unwrap();
+        (iterator, done)
+    }
+
+    fn replace_at(ins: &[Instruction], offset: u32, template: &Instruction) -> Vec<Instruction> {
+        let mut out = ins.to_vec();
+        let slot = out.iter_mut().find(|i| i.offset == offset).unwrap();
+        let (pc, size) = (slot.offset, slot.size);
+        *slot = template.clone();
+        slot.offset = pc;
+        slot.size = size;
+        out
+    }
+
+    fn summary(completions: &[Completion]) -> Vec<(usize, usize, u32, Exit)> {
+        completions
+            .iter()
+            .map(|c| (c.start, c.end, c.close_pc, c.exit))
+            .collect()
+    }
+
+    struct ProtocolParams {
+        body: usize,
+        end: usize,
+        handler: usize,
+        exit: usize,
+        iterator: i64,
+        done: i64,
+        saved_iterator: i64,
+        saved_done: i64,
+    }
+
+    struct FirstCase {
+        abc: Abc,
+        index: usize,
+        ins: Vec<Instruction>,
+        layout: crate::exception::ExceptionLayout,
+        params: ProtocolParams,
+        expected: Vec<(usize, usize, u32, Exit)>,
+    }
+
+    // For iterator-exit/o2.abc #first, the close handler footer reloads the
+    // saved iterator from v4 and saved done flag from v5 (verified against the
+    // full Iterations::verify positive control below).
+    fn first_o2() -> FirstCase {
+        let (abc, index) = load("iterator-exit/o2.abc", "#first");
+        let m = &abc.methods[index];
+        let code = m.code.as_ref().unwrap();
+        let raw = code.decode(&Isa::load().unwrap()).unwrap();
+        let checked = crate::exception::ExceptionLayout::checked(code, &raw).unwrap();
+        let ins = checked.instructions.into_owned();
+        let layout = checked.layout;
+        let iterations = Iterations::verify(&abc, m, code, &ins, &layout).unwrap();
+        let l = &iterations.loops[0];
+        assert_eq!(l.completions.len(), 1);
+        let expected = summary(&l.completions);
+        let (iterator, done) = header_iterator_done(&ins);
+        let params = ProtocolParams {
+            body: l.body,
+            end: l.back,
+            handler: l.handler,
+            exit: l.exit,
+            iterator,
+            done,
+            saved_iterator: 4,
+            saved_done: 5,
+        };
+        FirstCase {
+            abc,
+            index,
+            ins,
+            layout,
+            params,
+            expected,
+        }
+    }
+
+    fn make_protocol<'a>(
+        code: &'a crate::abc::Code,
+        ins: &'a [Instruction],
+        layout: &'a crate::exception::ExceptionLayout,
+        p: &ProtocolParams,
+    ) -> Protocol<'a> {
+        Protocol {
+            code,
+            ins,
+            layout,
+            iterator: p.iterator,
+            done: p.done,
+            saved_iterator: p.saved_iterator,
+            saved_done: p.saved_done,
+            handler: p.handler,
+            exit: p.exit,
+        }
+    }
+
+    #[test]
+    fn positive_control_verifies_genuine_inline_close() {
+        let case = first_o2();
+        let m = &case.abc.methods[case.index];
+        let key = string_key(&case.abc, m);
+        let params = &case.params;
+        let protocol = make_protocol(m.code.as_ref().unwrap(), &case.ins, &case.layout, params);
+        let completions = protocol
+            .verify(params.body, params.end, &key, &|_| false, &[])
+            .unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(summary(&completions), case.expected);
+        assert_eq!(completions[0].close_pc, 0x54);
+    }
+
+    #[test]
+    fn non_inline_return_catch_is_not_claimed_or_fatal() {
+        let (abc, index) = load("iterator-protected/o0.abc", "#within");
+        let m = &abc.methods[index];
+        let code = m.code.as_ref().unwrap();
+        let isa = Isa::load().unwrap();
+        let raw = code.decode(&isa).unwrap();
+        let checked = crate::exception::ExceptionLayout::checked(code, &raw).unwrap();
+        let base_ins = checked.instructions.into_owned();
+        let layout = checked.layout;
+        let base = Iterations::verify(&abc, m, code, &base_ins, &layout).unwrap();
+        let l = &base.loops[0];
+        let body_pc = base_ins[l.body].offset;
+        let body_end_pc = base_ins[l.back].offset;
+        let pr = l
+            .protected
+            .regions
+            .iter()
+            .find(|r| r.start > body_pc && r.end < body_end_pc)
+            .expect("user catch protected region strictly inside loop body")
+            .clone();
+        let key = string_key(&abc, m);
+        let template = return_lookup(&raw, &key);
+        let slot = base_ins
+            .iter()
+            .find(|i| i.offset > pr.start && i.offset < pr.end && i.name == "lda")
+            .map(|i| i.offset)
+            .expect("lda slot in protected region");
+        let ins = replace_at(&base_ins, slot, &template);
+        assert_eq!(
+            ins.iter().filter(|i| i.name == "ldobjbyname").count(),
+            raw.iter().filter(|i| i.name == "ldobjbyname").count() + 1
+        );
+        // The lookup with key "return" really lies inside the candidate region.
+        let at = ins.binary_search_by_key(&slot, |i| i.offset).unwrap();
+        assert_eq!(ins[at].name, "ldobjbyname");
+        assert_eq!(key(&ins[at]).unwrap(), "return");
+        assert!((pr.start..pr.end).contains(&ins[at].offset));
+
+        let (iterator, done) = header_iterator_done(&ins);
+        let params = ProtocolParams {
+            body: l.body,
+            end: l.back,
+            handler: l.handler,
+            exit: l.exit,
+            iterator,
+            done,
+            saved_iterator: done,
+            saved_done: iterator,
+        };
+        let protocol = make_protocol(code, &ins, &layout, &params);
+        // The candidate genuinely fails inline-close shape verification...
+        assert!(
+            protocol
+                .verify_one(params.body, params.end, &pr, &key)
+                .is_err()
+        );
+        // ...yet candidate-level verification succeeds and claims nothing.
+        let completions = protocol
+            .verify(params.body, params.end, &key, &|_| false, &[])
+            .expect("non-matching return property region must not fail");
+        assert!(completions.is_empty());
+        for (pos, i) in ins.iter().enumerate() {
+            if (pr.start..pr.end).contains(&i.offset) {
+                assert!(completions.iter().all(|c| !(c.start..c.end).contains(&pos)));
+            }
+        }
+    }
+
+    #[test]
+    fn fake_sibling_candidates_and_non_boundary_starts_are_skipped() {
+        let case = first_o2();
+        let (abc, index, base_ins, base_layout, params, expected) = (
+            case.abc,
+            case.index,
+            case.ins,
+            case.layout,
+            case.params,
+            case.expected,
+        );
+        let m = &abc.methods[index];
+        let key = string_key(&abc, m);
+        let template = return_lookup(&base_ins, &key);
+        // Build a user-like candidate interval before the genuine inline close
+        // containing a .return property read but no inline done test.
+        let ins = replace_at(&base_ins, 0x36, &template);
+        let at = ins.binary_search_by_key(&0x36, |i| i.offset).unwrap();
+        let fake = Region {
+            start: 0x36,
+            end: ins[at + 5].offset,
+            handler: ins[params.handler].offset,
+            handler_end: ins[params.handler].offset,
+        };
+        let non_boundary = Region {
+            start: 0x37,
+            end: fake.end,
+            ..fake.clone()
+        };
+        assert!(ins.binary_search_by_key(&0x37, |i| i.offset).is_err());
+
+        for extra in [fake.clone(), non_boundary] {
+            for prepend in [true, false] {
+                let mut regions = base_layout.regions.clone();
+                if prepend {
+                    regions.insert(0, extra.clone());
+                } else {
+                    regions.push(extra.clone());
+                }
+                let layout = crate::exception::ExceptionLayout { regions };
+                let protocol = make_protocol(m.code.as_ref().unwrap(), &ins, &layout, &params);
+                let got = protocol
+                    .verify(params.body, params.end, &key, &|_| false, &[])
+                    .expect("synthetic non-inline candidate must not fail Protocol::verify");
+                assert_eq!(summary(&got), expected);
+                assert!(got.iter().all(|c| c.close_pc != extra.start));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_overlapping_candidate_is_dropped_without_losing_first() {
+        let case = first_o2();
+        let (abc, index, ins, base_layout, params, expected) = (
+            case.abc,
+            case.index,
+            case.ins,
+            case.layout,
+            case.params,
+            case.expected,
+        );
+        let m = &abc.methods[index];
+        let key = string_key(&abc, m);
+        let close_dup = base_layout
+            .regions
+            .iter()
+            .find(|r| r.start == 0x54)
+            .unwrap()
+            .clone();
+
+        // Two distinct Region entries describing the same verified inline
+        // close would previously be pushed twice and fail the final
+        // non-overlap ensure, failing the whole method. Now the overlapping
+        // later candidate is simply not committed.
+        let mut regions = base_layout.regions.clone();
+        regions.push(close_dup.clone());
+        let layout = crate::exception::ExceptionLayout { regions };
+        let protocol = make_protocol(m.code.as_ref().unwrap(), &ins, &layout, &params);
+        let got = protocol
+            .verify(params.body, params.end, &key, &|_| false, &[])
+            .unwrap();
+        assert_eq!(summary(&got), expected);
+        assert_eq!(got.len(), 1);
+
+        // Duplicated candidate placed immediately after the original.
+        let mut regions = base_layout.regions.clone();
+        let pos = regions.iter().position(|r| r.start == 0x54).unwrap();
+        regions.insert(pos + 1, close_dup);
+        let layout = crate::exception::ExceptionLayout { regions };
+        let protocol = make_protocol(m.code.as_ref().unwrap(), &ins, &layout, &params);
+        let got = protocol
+            .verify(params.body, params.end, &key, &|_| false, &[])
+            .unwrap();
+        assert_eq!(summary(&got), expected);
+    }
+
+    #[test]
+    fn run_step_budget_exhaustion_is_distinct_from_structural_errors() {
+        use crate::isa::{AccEffect, Instruction as Ins, Operand};
+        let insn = |name: &str, values: &[i64]| Ins {
+            offset: 0,
+            size: 1,
+            name: name.into(),
+            operands: values
+                .iter()
+                .map(|&value| Operand {
+                    name: "test".into(),
+                    kind: OperandKind::Register,
+                    value,
+                })
+                .collect(),
+            acc: AccEffect::None,
+        };
+        let mut ins: Vec<Ins> = vec![
+            insn("lda", &[0]),
+            insn("ldobjbyname", &[]),
+            insn("nop", &[]),
+            insn("throw", &[]),
+            insn("nop", &[]),
+            insn("nop", &[]),
+        ];
+        for (n, i) in ins.iter_mut().enumerate() {
+            i.offset = n as u32;
+        }
+        let code = crate::abc::Code {
+            num_vregs: 8,
+            num_args: 3,
+            bytes: vec![0u8; 64].into(),
+            tries: vec![],
+        };
+        // Both the getter throw and the rethrow at offset 3 dispatch to
+        // handler PC 3 (not Protocol.handler's PC 5), trapping `run` in a
+        // tight handler cycle bounded only by its step budget.
+        let layout = crate::exception::ExceptionLayout {
+            regions: vec![Region {
+                start: 1,
+                end: 4,
+                handler: 3,
+                handler_end: 3,
+            }],
+        };
+        let params = ProtocolParams {
+            body: 0,
+            end: 6,
+            handler: 5,
+            exit: 5,
+            iterator: 0,
+            done: 1,
+            saved_iterator: 2,
+            saved_done: 3,
+        };
+        let protocol = make_protocol(&code, &ins, &layout, &params);
+        let err = protocol
+            .run(
+                0..6,
+                Scenario::GetterThrows,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+            .err()
+            .expect("cyclic handler throws exhaust step budget");
+        assert!(err.downcast_ref::<CloseBudget>().is_some(), "{err:#}");
+
+        // Non-budget structural failure is not tagged as budget exhaustion.
+        let other_layout = crate::exception::ExceptionLayout {
+            regions: vec![Region {
+                start: 1,
+                end: 2,
+                handler: 4,
+                handler_end: 4,
+            }],
+        };
+        let other = make_protocol(&code, &ins, &other_layout, &params);
+        let err = other
+            .run(
+                0..3,
+                Scenario::GetterThrows,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+            .err()
+            .expect("handler PC 4 is outside range 0..3");
+        assert!(err.downcast_ref::<CloseBudget>().is_none(), "{err:#}");
     }
 }
