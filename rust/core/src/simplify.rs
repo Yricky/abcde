@@ -6,6 +6,7 @@
 //! are processed independently. Direct eval and finally remain barriers.
 mod aggregate;
 mod branches;
+mod finally;
 mod flow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -311,11 +312,32 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
         }
         discard_intrinsic_reads(body, &eligible);
     }
+    branches::remove_join_markers(body);
+    let flags = body
+        .iter()
+        .take_while(|s| matches!(s.kind, Stmt::Let { value: None, .. }))
+        .filter_map(|s| {
+            if let Stmt::Let { name, .. } = &s.kind
+                && name.starts_with("__abc_pending_")
+                && !captured.contains(name)
+                && counts.get(name) == Some(&1)
+                && !params.contains(name)
+            {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Names>();
+    let mut removable = eligible;
+    if !flags.is_empty() {
+        finally::recover(body, &removable, &flags);
+        removable.extend(flags);
+    }
     let mut used = Names::new();
     read_body(body, &mut used);
     written(body, &mut used);
-    retain_declarations(body, &eligible, &used);
-    branches::remove_join_markers(body);
+    retain_declarations(body, &removable, &used);
 }
 fn written(body: &[Statement], names: &mut Names) {
     for s in body {

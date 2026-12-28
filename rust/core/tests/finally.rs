@@ -24,10 +24,13 @@ fn completion_keeps_arbitrary_thrown_values_and_cleanup_effect_order() {
             let template = contexts.lower_template(&abc, &isa, &c.id).unwrap();
             Index::template(&template).unwrap().dataflow().unwrap();
         }
-        for source in [
-            m.emit(ModuleFormat::EcmaScript).unwrap(),
-            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
-        ] {
+        let full = m.emit(ModuleFormat::EcmaScript).unwrap();
+        let simple = m.simplified_source(ModuleFormat::EcmaScript).unwrap();
+        assert_eq!(simple.matches("finally {").count(), 3);
+        assert_eq!(simple.matches("let __abc_pending_").count(), 1);
+        assert_eq!(full.matches("let __abc_pending_").count(), 4);
+        assert_eq!(m.emit(ModuleFormat::EcmaScript).unwrap(), full);
+        for source in [full, simple] {
             let script = format!(
                 r#"
 const assert=require('node:assert/strict'),vm=require('node:vm');
