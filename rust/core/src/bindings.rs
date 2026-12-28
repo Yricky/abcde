@@ -108,7 +108,7 @@ pub(crate) fn recover_with_layout(
     sendable: bool,
 ) -> Result<Recovery> {
     let mut result = Recovery::default();
-    let timing = GuardTiming::new(method.code.as_ref(), layout, instructions);
+    let timing = GuardTiming::for_method(method, layout, instructions);
     let mut module: Option<ModuleRecord> = None;
     let mut buffers = BTreeMap::new();
     for (instruction_index, i) in instructions.iter().enumerate() {
@@ -261,6 +261,7 @@ pub(crate) struct GuardTiming<'a> {
     layout: &'a crate::exception::ExceptionLayout,
     instructions: &'a [Instruction],
     redundant: OnceCell<BTreeSet<usize>>,
+    method: Option<&'a Method>,
 }
 
 impl<'a> GuardTiming<'a> {
@@ -274,6 +275,18 @@ impl<'a> GuardTiming<'a> {
             layout,
             instructions,
             redundant: OnceCell::new(),
+            method: None,
+        }
+    }
+
+    pub(crate) fn for_method(
+        method: &'a Method,
+        layout: &'a crate::exception::ExceptionLayout,
+        instructions: &'a [Instruction],
+    ) -> Self {
+        Self {
+            method: Some(method),
+            ..Self::new(method.code.as_ref(), layout, instructions)
         }
     }
 
@@ -289,6 +302,9 @@ impl<'a> GuardTiming<'a> {
                     self.layout,
                     locals,
                     locals + i64::from(code.num_args),
+                    self.method.is_some_and(|method| {
+                        crate::flow::copies::ordinary_receiver(method, self.instructions)
+                    }),
                 )
                 .unwrap_or_default()
             })

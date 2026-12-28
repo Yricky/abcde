@@ -37,6 +37,15 @@ fn store(state: &mut Pairs, dst: i64, src: Option<i64>) {
     }
 }
 
+/// An ordinary receiver is a register source, subject to the same
+/// kill and join rules. Arrows, module entry and derived constructors
+/// cannot acquire a receiver proof through snapshot handling.
+pub(crate) fn ordinary_receiver(method: &crate::abc::Method, ins: &[Instruction]) -> bool {
+    matches!(method.function_kind(), 0 | 1 | 4)
+        && method.name != "func_main_0"
+        && !ins.iter().any(|i| i.name.contains("super"))
+}
+
 /// Return redundant mov positions only after reaching a fixed point.
 /// A throwing opcode delivers its register prestate to the first handler.
 /// Unknown operations forget every equality, including on exceptional edges.
@@ -45,6 +54,7 @@ pub(crate) fn redundant(
     layout: &ExceptionLayout,
     locals: i64,
     limit: i64,
+    allow_receiver: bool,
 ) -> Result<BTreeSet<usize>> {
     ensure!(
         !ins.is_empty() && ins.len() <= 16_384,
@@ -113,7 +123,9 @@ pub(crate) fn redundant(
     for (p, i) in ins.iter().enumerate().filter(|(_, i)| i.name == "mov") {
         let (dst, src) = (i.operand(0)?, i.operand(1)?);
         if (0..locals).contains(&dst)
-            && ((0..locals).contains(&src) || (locals + 3..limit).contains(&src))
+            && ((0..locals).contains(&src)
+                || (locals + 3..limit).contains(&src)
+                || (allow_receiver && src == locals + 2))
             && entries[p]
                 .as_ref()
                 .is_some_and(|e| e.contains(&pair(dst, src)))
@@ -151,7 +163,7 @@ mod tests {
                     .collect(),
             })
             .collect::<Vec<_>>();
-        redundant(&code, &ExceptionLayout { regions }, 5, 10)
+        redundant(&code, &ExceptionLayout { regions }, 5, 10, false)
             .unwrap()
             .into_iter()
             .collect()

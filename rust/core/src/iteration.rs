@@ -193,13 +193,40 @@ impl Iterations {
             Err(original) => {
                 // Keep every earlier result intact. Optimized nested catches
                 // can introduce extra moves before almost every throw site.
-                let Some(projected) = snapshots(code, ins, layout) else {
+                let receiver = crate::flow::copies::ordinary_receiver(method, ins);
+                let Some(mut projected) = snapshots(code, ins, layout, receiver, None) else {
                     return Err(original);
                 };
                 let Ok(mut verified) = Self::verify_protocol(abc, method, code, &projected, layout)
                 else {
                     return Err(original);
                 };
+                // With disjoint loops the first pass may have ignored a
+                // refresh between them. Keep those instructions and redo
+                // the entire liveness proof before committing any elision.
+                let owned = |pos| {
+                    verified
+                        .loops
+                        .iter()
+                        .any(|l| (l.head..l.end).contains(&pos))
+                };
+                if ins
+                    .iter()
+                    .zip(&projected)
+                    .enumerate()
+                    .any(|(pos, (i, j))| i.name != j.name && !owned(pos))
+                {
+                    let Some(restricted) = snapshots(code, ins, layout, receiver, Some(&owned))
+                    else {
+                        return Err(original);
+                    };
+                    projected = restricted;
+                    let Ok(checked) = Self::verify_protocol(abc, method, code, &projected, layout)
+                    else {
+                        return Err(original);
+                    };
+                    verified = checked;
+                }
                 for (pos, (old, new)) in ins.iter().zip(&projected).enumerate() {
                     if old.name == new.name {
                         continue;
@@ -324,13 +351,15 @@ fn snapshots(
     code: &Code,
     ins: &[Instruction],
     layout: &ExceptionLayout,
+    receiver: bool,
+    owned: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Vec<Instruction>> {
     let first = ins.iter().position(|i| i.name == "getiterator")?;
     let last = ins.iter().rposition(|i| i.name == "throw")?;
     let locals = i64::from(code.num_vregs);
     let limit = locals + i64::from(code.num_args);
-    let mut remove = crate::flow::copies::redundant(ins, layout, locals, limit).ok()?;
-    remove.retain(|&p| (first..last).contains(&p));
+    let mut remove = crate::flow::copies::redundant(ins, layout, locals, limit, receiver).ok()?;
+    remove.retain(|&p| (first..last).contains(&p) && owned.is_none_or(|owns| owns(p)));
     if remove.is_empty() || remove.len() > 2048 {
         return None;
     }
@@ -347,14 +376,16 @@ fn snapshots(
         }
         for p in first..last {
             let i = &projected[p];
-            if i.name != "mov" {
+            if i.name != "mov" || owned.is_some_and(|owns| !owns(p)) {
                 continue;
             }
             let dest = i.operand(0).ok()?;
             let src = i.operand(1).ok()?;
             if (0..locals).contains(&dest)
                 && sources.contains(&dest)
-                && ((0..locals).contains(&src) || (locals + 3..limit).contains(&src))
+                && ((0..locals).contains(&src)
+                    || (locals + 3..limit).contains(&src)
+                    || receiver && src == locals + 2)
             {
                 budget = budget.checked_sub(ins.len().min(4096))?;
                 if dead_before_read(&projected, layout, ins[p + 1].offset, dest, None, limit)

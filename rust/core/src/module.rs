@@ -100,7 +100,7 @@ pub(crate) fn recover(
     incoming: &State,
     layout: &crate::exception::ExceptionLayout,
 ) -> Result<Recovery> {
-    let timing = crate::bindings::GuardTiming::new(method.code.as_ref(), layout, instructions);
+    let timing = crate::bindings::GuardTiming::for_method(method, layout, instructions);
     let root = method.offset == incoming.entry;
     ensure!(
         graph
