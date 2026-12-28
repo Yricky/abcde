@@ -13,6 +13,7 @@ pub mod exception;
 pub mod flow;
 pub mod ir;
 pub mod isa;
+mod iteration;
 pub mod lexical;
 pub mod lower;
 pub mod metadata;

@@ -1,7 +1,8 @@
 # Multiple iterator exits
 
 These functions cover mixed breaks and returns, multiple return sites,
-and a live counter following an inline close path.
+a live counter following an inline close path and closures sharing one
+lexical value across both iteration exits.
 
 Rebuild the ABC 13 fixtures in this directory using DevEco es2abc.
 

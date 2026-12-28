@@ -207,8 +207,9 @@ function observe(fn,a,b,fail) {{
     }}
     const check=(label,n)=>v=>{{log.push([label,v]); if (n===-1) throw body;return n===v}};
     try {{
-        const value = fn(items(), check('a',a), check('b',b), check('c',0));
-        return [log,'ok',value];
+        const saved = check('b',b);
+        const value = fn(items(), check('a',a), saved, check('c',0));
+        return [log,'ok',typeof value==='function'?value()===saved:value];
     }} catch(e) {{
         if(e===body) return [log,'body'];
         if(e===close) return [log,'close'];
@@ -260,5 +261,42 @@ fn one_corrupt_inline_exit_invalidates_the_whole_loop() {
         }
         let error = abcde::decompile_decoded(&abc, m, &mutated).err().unwrap();
         assert!(format!("{error:#}").contains("getiterator"), "{error:#}");
+    }
+}
+
+#[test]
+fn context_discovery_keeps_real_captures_and_private_completion_state_separate() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/iterator-multi/o0.abc").as_slice(),
+        include_bytes!("fixtures/iterator-multi/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let index = abcde::context::ContextIndex::build(&abc, &isa).unwrap();
+        let owner = abc
+            .methods
+            .iter()
+            .find(|m| m.name.ends_with("#later"))
+            .unwrap();
+        let parent = index
+            .contexts
+            .iter()
+            .find(|c| c.method == owner.offset)
+            .unwrap();
+        let mut children = 0;
+        for child in index
+            .contexts
+            .iter()
+            .filter(|c| c.parent_context.as_ref() == Some(&parent.id))
+        {
+            let template = index.lower_template(&abc, &isa, &child.id).unwrap();
+            assert_eq!(template.required_lexical.len(), 1);
+            let binding = &template.required_lexical[0];
+            assert_eq!((binding.owner_method, binding.slot), (owner.offset, 0));
+            assert!(binding.initialized_binding.is_none());
+            Index::template(&template).unwrap().dataflow().unwrap();
+            children += 1;
+        }
+        assert_eq!(children, 2, "{:?}", index.diagnostics);
     }
 }

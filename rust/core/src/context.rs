@@ -593,7 +593,7 @@ impl ContextIndex {
                     "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
                 );
                 let raw = code.decode(isa)?;
-                let (instructions, layout) =
+                let (mut instructions, layout) =
                     match crate::async_recovery::normalize(method, &raw, parent.module_entry)? {
                         Some(async_body) => (
                             std::borrow::Cow::Owned(async_body.instructions),
@@ -604,6 +604,21 @@ impl ContextIndex {
                             (checked.instructions, checked.layout)
                         }
                     };
+                // Only the verified private completion comparison may
+                // consume Hole. Preserve independent discovery for other
+                // iterator shapes where source contraction is unavailable.
+                if instructions.iter().any(|i| i.name == "ldhole")
+                    && instructions.iter().any(|i| i.name == "getiterator")
+                    && let Ok(iterations) = crate::iteration::Iterations::verify(
+                        abc,
+                        method,
+                        code,
+                        &instructions,
+                        &layout,
+                    )
+                {
+                    iterations.hide_completion_sentinels(instructions.to_mut());
+                }
                 let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
                 crate::lexical::discover(
                     method,

@@ -9,17 +9,16 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Exit {
+pub(crate) enum Exit {
     Return(Option<i64>),
     Break,
 }
 
-pub(super) struct Completion {
+pub(crate) struct Completion {
     pub start: usize,
     pub end: usize,
     pub close_pc: u32,
     pub exit: Exit,
-    pub value: Option<crate::ir::Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,16 +411,11 @@ impl Protocol<'_> {
             }
             _ => bail!("unverified return value"),
         };
-        let value = match exit {
-            Exit::Return(Some(r)) => Some(super::super::reg(self.code, r)?),
-            _ => None,
-        };
         Ok(Completion {
             start,
             end,
             close_pc: close.start,
             exit,
-            value,
         })
     }
 }

@@ -301,7 +301,8 @@ fn lower_inner(
     let layout = checked.layout;
     let instructions = checked.instructions.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
-    let iterations = iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
+    let iterations =
+        crate::iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
     crate::dynamic_import::verify(instructions, &graph)?;
     let mut class_recovery =
         crate::classes::recover(abc, method, code, instructions, &graph, role, capture)?;
@@ -726,7 +727,7 @@ fn lower_inner(
             graph.blocks.iter().map(|b| b.offset).collect()
         } else {
             iterations
-                .contract(&graph, &mut blocks)
+                .contract(code, &graph, &mut blocks)
                 .context("unsupported_iterator_protocol")?
         };
         match structure(&blocks) {

@@ -28,3 +28,10 @@ export function many(items, a, b, c) {
     }
     return "end";
 }
+
+export function later(items, test, value) {
+    for (const item of items) {
+        if (test(item)) return () => value;
+    }
+    return () => value;
+}

@@ -1,0 +1,550 @@
+//! Verify the compiler's synchronous iterator protocol before contracting it.
+//! Keep the real CFG and exception table for register, import and capture proofs.
+mod completion;
+use crate::{
+    abc::{Abc, Code, Method},
+    cfg::{is_exit, is_jump, jump_target},
+    exception::{Dispatch, ExceptionLayout},
+    flow::{dead_before_read, reads_register, writes_register},
+    isa::{Instruction, OperandKind},
+};
+use anyhow::{Context, Result, ensure};
+pub(crate) use completion::Exit;
+use completion::{Completion, Protocol};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(crate) struct Iterations {
+    pub(crate) loops: Vec<Loop>,
+    protocol: BTreeSet<u32>,
+}
+
+pub(crate) struct Loop {
+    pub(crate) head: usize,
+    pub(crate) body: usize,
+    pub(crate) back: usize,
+    pub(crate) exit: usize,
+    pub(crate) test: usize,
+    pub(crate) close: usize,
+    pub(crate) item: i64,
+    pub(crate) condition_pc: u32,
+    pub(crate) value_pc: u32,
+    pub(crate) store_pc: u32,
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) completions: Vec<Completion>,
+}
+
+impl Iterations {
+    pub(crate) fn contains(&self, pc: u32) -> bool {
+        self.protocol.contains(&pc)
+    }
+
+    /// A proven completion never exposes the VM-only marker. Keep its
+    /// writes and CFG intact for shared-state checks, but model the private
+    /// marker as a public value so lexical validation cannot mistake its
+    /// internal comparison for a user operation.
+    pub(crate) fn hide_completion_sentinels(&self, instructions: &mut [Instruction]) {
+        for info in &self.loops {
+            for c in &info.completions {
+                for i in &mut instructions[c.start..c.end] {
+                    if i.name == "ldhole" {
+                        i.name = "ldundefined".into();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.loops.is_empty()
+    }
+
+    pub(crate) fn verify(
+        abc: &Abc,
+        method: &Method,
+        code: &Code,
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+    ) -> Result<Self> {
+        let mut result = Self::default();
+        for (at, i) in ins
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.name == "getiterator")
+        {
+            let core = || format!("unsupported_instruction: getiterator at 0x{:x}", i.offset);
+            ensure!(
+                result.loops.len() < 128
+                    && (result.loops.len() + 1).saturating_mul(ins.len()) <= 1_000_000,
+                "{}: iterator analysis budget",
+                core()
+            );
+            let info = verify_loop(abc, method, code, ins, layout, at).with_context(core)?;
+            ensure!(
+                result
+                    .loops
+                    .last()
+                    .is_none_or(|previous| previous.exit <= at),
+                "{}: overlapping loops",
+                core()
+            );
+            result.protocol.extend(info.offsets.iter().copied());
+            result.loops.push(info);
+        }
+        if !result.is_empty() {
+            // The source expression is often protected by an independent
+            // catch-all that rethrows its input. An enclosing catch could
+            // observe a different PC or register, so require disjoint regions.
+            for r in &layout.regions {
+                let outer = layout.regions.iter().any(|p| {
+                    if std::ptr::eq(p, r) || r.start >= p.end || p.start >= r.end {
+                        return false;
+                    }
+                    !result.loops.iter().any(|l| {
+                        l.completions.iter().any(|c| {
+                            let body = ins[l.body].offset;
+                            (r.start == body && p.start == c.close_pc)
+                                || (p.start == body && r.start == c.close_pc)
+                        })
+                    })
+                });
+                ensure!(
+                    !outer,
+                    "unsupported_exception_region: overlapping iterator region"
+                );
+                if result.loops.iter().any(|l| {
+                    r.start == ins[l.body].offset
+                        || r.start == ins[l.close].offset
+                        || l.completions.iter().any(|c| r.start == c.close_pc)
+                }) {
+                    continue;
+                }
+                let isolated = code.tries.iter().any(|t| {
+                    t.start == r.start
+                        && t.length == r.end - r.start
+                        && t.catches.first().is_some_and(|c| c.handler_pc == r.handler)
+                        && crate::exception::isolated_rethrow(code, ins, t)
+                            .is_some_and(|pc| layout.dispatch(pc) == Dispatch::Propagate)
+                });
+                let clear = result
+                    .loops
+                    .iter()
+                    .all(|l| r.end <= ins[l.head].offset || r.start >= ins[l.exit].offset);
+                ensure!(
+                    isolated && clear,
+                    "unsupported_exception_region: iterator mixed with other protected regions"
+                );
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn verify_loop(
+    abc: &Abc,
+    method: &Method,
+    code: &Code,
+    ins: &[Instruction],
+    layout: &ExceptionLayout,
+    at: usize,
+) -> Result<Loop> {
+    const HEAD: [&str; 16] = [
+        "getiterator",
+        "sta",
+        "ldobjbyname",
+        "sta",
+        "ldfalse",
+        "sta",
+        "lda",
+        "callthis0",
+        "sta",
+        "throw.ifnotobject",
+        "ldobjbyname",
+        "callruntime.istrue",
+        "jnez",
+        "lda",
+        "ldobjbyname",
+        "sta",
+    ];
+    const CLOSE: [&str; 18] = [
+        "jmp",
+        "sta",
+        "lda",
+        "callruntime.istrue",
+        "jnez",
+        "lda",
+        "ldobjbyname",
+        "sta",
+        "ldundefined",
+        "eq",
+        "jnez",
+        "lda",
+        "callthis0",
+        "jmp",
+        "lda",
+        "throw",
+        "lda",
+        "throw",
+    ];
+    // O0 reloads the two object references and keeps the completion record
+    // (including dead checks after rethrow). Project only after validating
+    // every additional operation and its exact destination.
+    let debug = ins.get(at + 2).is_some_and(|i| i.name == "lda");
+    let head_indices = if debug {
+        [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17]
+    } else {
+        std::array::from_fn(|i| i)
+    };
+    let close_indices = if debug {
+        [
+            0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 17, 18, 19, 21, 23, 24, 27, 28,
+        ]
+    } else {
+        std::array::from_fn(|i| i)
+    };
+    let body = at + if debug { 18 } else { HEAD.len() };
+    let header = ins
+        .get(at..body)
+        .context("truncated iterator acquisition")?;
+    let h = head_indices.map(|i| &header[i]);
+    ensure!(
+        h.iter().map(|i| i.name.as_str()).eq(HEAD),
+        "unverified iterator header"
+    );
+    let exit_pc = jump_target(h[12])?;
+    let exit = ins
+        .binary_search_by_key(&exit_pc, |i| i.offset)
+        .ok()
+        .context("invalid loop exit")?;
+    let back = exit
+        .checked_sub(if debug { 30 } else { CLOSE.len() })
+        .filter(|&index| index > body)
+        .context("invalid loop length")?;
+    let footer = &ins[back..exit];
+    let f = close_indices.map(|i| &footer[i]);
+    ensure!(
+        f[1..]
+            .iter()
+            .map(|i| i.name.as_str())
+            .eq(CLOSE[1..].iter().copied())
+            && (f[0].name == "jmp" || (!debug && is_exit(&f[0].name))),
+        "unverified IteratorClose"
+    );
+    let key = |i: &Instruction| -> Result<String> {
+        let operand = i
+            .operands
+            .iter()
+            .find(|o| o.kind == OperandKind::StringId)
+            .context("iterator property")?;
+        abc.string(abc.resolve_id(method, u32::try_from(operand.value)?)?)
+    };
+    ensure!(
+        key(h[2])? == "next"
+            && key(h[10])? == "done"
+            && key(h[14])? == "value"
+            && key(f[6])? == "return",
+        "unexpected iterator property"
+    );
+    let iterator = h[1].operand(0)?;
+    let next = h[3].operand(0)?;
+    let done = h[5].operand(0)?;
+    let step = h[8].operand(0)?;
+    let item = h[15].operand(0)?;
+    let error = f[1].operand(0)?;
+    let close = f[7].operand(0)?;
+    let saved_iterator = f[5].operand(0)?;
+    let saved_done = f[2].operand(0)?;
+    let aliases = (iterator, done) != (saved_iterator, saved_done);
+    let scratch = [iterator, next, done, step];
+    let local = |r: i64| (0..i64::from(code.num_vregs)).contains(&r);
+    ensure!(
+        scratch.into_iter().all(local)
+            && local(item)
+            && ![iterator, next, done].contains(&item)
+            && local(error)
+            && local(close)
+            && BTreeSet::from(scratch).len() == 4
+            && error != saved_iterator
+            && error != saved_done
+            && error != close
+            && close != saved_iterator,
+        "invalid iterator scratch alias"
+    );
+    ensure!(
+        h[6].operand(0)? == next
+            && h[7].operand(1)? == iterator
+            && h[9].operand(0)? == step
+            && h[13].operand(0)? == step
+            && (debug || item == step)
+            && (!aliases || !debug)
+            && (debug || f[9].operand(1)? == close)
+            && f[11].operand(0)? == close
+            && f[12].operand(1)? == saved_iterator
+            && f[14].operand(0)? == error
+            && f[16].operand(0)? == error,
+        "iterator register mismatch"
+    );
+    let (backedge, close_handler) = if debug {
+        for (index, op) in [
+            (5, "ldtrue"),
+            (6, "sta"),
+            (7, "ldundefined"),
+            (8, "sta"),
+            (9, "ldhole"),
+            (10, "sta"),
+            (14, "sta"),
+            (20, "sta"),
+            (22, "sta"),
+            (25, "lda"),
+            (26, "throw.ifnotobject"),
+            (29, "jmp"),
+        ] {
+            ensure!(
+                footer[index].name == op,
+                "unexpected IteratorClose completion"
+            );
+        }
+        let result = footer[8].operand(0)?;
+        let caught = footer[10].operand(0)?;
+        let alias = footer[14].operand(0)?;
+        ensure!(
+            header[2].name == "lda"
+                && header[2].operand(0)? == iterator
+                && header[11].name == "lda"
+                && header[11].operand(0)? == step
+                && footer[6].operand(0)? == done
+                && [result, caught, alias]
+                    .into_iter()
+                    .all(|r| local(r) && r != iterator && r != error)
+                && footer[20].operand(0)? == result
+                && footer[22].operand(0)? == caught
+                && footer[25].operand(0)? == result
+                && footer[26].operand(0)? == result
+                && f[9].operand(1)? == alias
+                && jump_target(f[0])? == footer[29].offset,
+            "unverified iterator completion record"
+        );
+        (&footer[29], &footer[22])
+    } else {
+        (f[0], f[14])
+    };
+    let normal_back = backedge.name == "jmp" && jump_target(backedge)? == h[6].offset;
+    let handler = back + 1;
+    let body_end = if normal_back { back } else { handler };
+    ensure!(
+        (normal_back || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
+            && jump_target(f[4])? == f[16].offset
+            && jump_target(f[10])? == f[16].offset
+            && jump_target(f[13])? == f[14].offset,
+        "invalid iterator backedge or rethrow"
+    );
+    let exact = |start: u32, end: u32, handler: u32| {
+        layout
+            .regions
+            .iter()
+            .any(|r| r.start == start && r.end == end && r.handler == handler)
+    };
+    ensure!(
+        exact(
+            ins[body].offset,
+            if is_exit(&f[0].name) {
+                f[1].offset
+            } else {
+                f[0].offset
+            },
+            f[1].offset
+        ) && exact(f[5].offset, f[13].offset, close_handler.offset),
+        "IteratorClose requires separate body and close handlers"
+    );
+    let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
+    let completions = Protocol {
+        code,
+        ins,
+        layout,
+        iterator,
+        done,
+        saved_iterator,
+        saved_done,
+        handler,
+        exit,
+    }
+    .verify(body, body_end, &key)?;
+    ensure!(
+        normal_back
+            || f[0].name == "throw"
+            || completions.last().is_some_and(|c| c.end == body_end),
+        "unverified iterator body exit"
+    );
+    let user_end = body_end;
+    let mut private = BTreeSet::from([iterator, next, done]);
+    if item != step {
+        private.insert(step);
+    }
+    let mut user_start = body;
+    if aliases {
+        ensure!(
+            !completions.is_empty()
+                && body + 2 <= completions[0].start
+                && local(saved_iterator)
+                && local(saved_done)
+                && saved_iterator != saved_done
+                && [saved_iterator, saved_done]
+                    .iter()
+                    .all(|r| !scratch.contains(r) && *r != item)
+                && ins[body].name == "mov"
+                && ins[body].operand(0)? == saved_iterator
+                && ins[body].operand(1)? == iterator
+                && ins[body + 1].name == "mov"
+                && ins[body + 1].operand(0)? == saved_done
+                && ins[body + 1].operand(1)? == done,
+            "unproven iterator handler snapshots"
+        );
+        user_start += 2;
+        private.extend([saved_iterator, saved_done]);
+    }
+    let mut hidden = BTreeSet::new();
+    for c in &completions {
+        if let Exit::Return(Some(r)) = c.exit {
+            ensure!(
+                r == next || !private.contains(&r),
+                "iterator scratch returned"
+            );
+        }
+        hidden.extend(c.start..c.end);
+    }
+    for (index, i) in ins.iter().enumerate() {
+        if hidden.contains(&index) {
+            continue;
+        }
+        if (user_start..user_end).contains(&index) {
+            ensure!(
+                (!is_exit(&i.name) || i.name == "throw")
+                    && layout.dispatch(i.offset) == Dispatch::Handler(f[1].offset),
+                "abrupt or protected loop body"
+            );
+            if is_jump(&i.name) {
+                let target = jump_target(i)?;
+                ensure!(
+                    target == h[6].offset
+                        || (normal_back && target == f[0].offset)
+                        || (target > i.offset
+                            && target < ins[user_end].offset
+                            && completions
+                                .iter()
+                                .all(|c| target <= ins[c.start].offset
+                                    || target >= ins[c.end].offset)),
+                    "iterator body may only branch forward or continue"
+                );
+            }
+            for &r in private.iter().filter(|&&r| r != next) {
+                ensure!(
+                    !writes_register(i, r) && !reads_register(i, r, limit)?,
+                    "iterator state escapes loop body"
+                );
+            }
+        } else if !(at..exit).contains(&index) && is_jump(&i.name) {
+            let target = jump_target(i)?;
+            ensure!(
+                target <= h[0].offset || target >= exit_pc,
+                "external branch into iterator protocol"
+            );
+        }
+    }
+    // The original next method must still be available at each continue.
+    // On abrupt paths the allocator can reuse its slot as a normal local.
+    let exits: BTreeMap<_, _> = completions
+        .iter()
+        .map(|c| (ins[c.start].offset, c.exit))
+        .collect();
+    verify_next_lifetime(
+        &ins[user_start..user_end],
+        next,
+        h[6].offset,
+        normal_back.then_some(f[0].offset),
+        &exits,
+        limit,
+    )?;
+    // When .done is true, step is the final result object. Neither it nor
+    // the compiler's iterator record is exposed by a native for-of statement.
+    for r in private.into_iter().chain([step]) {
+        ensure!(
+            dead_before_read(ins, layout, exit_pc, r, None, limit)?,
+            "observable iterator scratch on exit"
+        );
+    }
+    Ok(Loop {
+        head: at,
+        body,
+        back: body_end,
+        exit,
+        item,
+        test: at + head_indices[6],
+        close: back + close_indices[5],
+        condition_pc: h[12].offset,
+        value_pc: h[14].offset,
+        store_pc: h[15].offset,
+        offsets: header
+            .iter()
+            .chain(&ins[body..user_start])
+            .chain(hidden.into_iter().map(|pos| &ins[pos]))
+            .chain(&ins[user_end..exit])
+            .map(|i| i.offset)
+            .collect(),
+        completions,
+    })
+}
+
+/// The body is a forward DAG with two distinguished boundaries. A bitset
+/// join distinguishes the hidden next method from a normal register value.
+/// Exceptional exits use the iterator and done snapshots, never next.
+fn verify_next_lifetime(
+    body: &[Instruction],
+    next: i64,
+    test: u32,
+    back: Option<u32>,
+    completions: &BTreeMap<u32, Exit>,
+    limit: i64,
+) -> Result<()> {
+    const METHOD: u8 = 1;
+    const LOCAL: u8 = 2;
+    let mut incoming = vec![0; body.len() + 1];
+    incoming[0] = METHOD;
+    for (pos, i) in body.iter().enumerate() {
+        let mut state = incoming[pos];
+        if state == 0 {
+            continue;
+        }
+        if let Some(exit) = completions.get(&i.offset) {
+            ensure!(
+                *exit != Exit::Return(Some(next)) || state == LOCAL,
+                "unproven next register at return"
+            );
+            continue;
+        }
+        if reads_register(i, next, limit)? {
+            ensure!(state == LOCAL, "iterator state escapes loop body");
+        }
+        if writes_register(i, next) {
+            state = LOCAL;
+        }
+        if is_jump(&i.name) {
+            let target = jump_target(i)?;
+            if target == test || Some(target) == back {
+                ensure!(state == METHOD, "overwritten iterator next on backedge");
+            } else {
+                let to = body
+                    .binary_search_by_key(&target, |j| j.offset)
+                    .ok()
+                    .context("iterator branch boundary")?;
+                ensure!(to > pos, "cycle in iterator body");
+                incoming[to] |= state;
+            }
+        }
+        if i.name != "jmp" && !is_exit(&i.name) {
+            incoming[pos + 1] |= state;
+        }
+    }
+    let state = incoming[body.len()];
+    ensure!(state & LOCAL == 0, "unverified iterator next lifetime");
+    Ok(())
+}
