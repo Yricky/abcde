@@ -127,6 +127,7 @@ impl Protocol<'_> {
             let mut jump = false;
             let mut thrown = None;
             match i.name.as_str() {
+                "nop" => {}
                 "lda" => state.acc = Some(state.get(r(0)?)),
                 "sta" | "mov" => {
                     let dest = r(0)?;

@@ -198,7 +198,8 @@ fn verify_loop(
     let mut idx = at;
     let mut setup = at..at;
     let mut latches = Vec::new();
-    let mut head_indices = [0; HEAD.len()];
+    let mut head_indices = [0usize; HEAD.len()];
+    let mut test = at;
     for (n, &op) in HEAD.iter().enumerate() {
         if debug && matches!(n, 2 | 10) {
             idx += 1;
@@ -209,6 +210,14 @@ fn verify_loop(
                 idx += 1;
             }
             setup = start..idx;
+        }
+        if n == 6 {
+            test = idx;
+        }
+        if !debug {
+            while ins.get(idx).is_some_and(|i| i.name == "nop") {
+                idx += 1;
+            }
         }
         if !debug && n == 13 && ins.get(idx).is_some_and(|i| i.name == "jmp") {
             let pc = jump_target(&ins[idx])?;
@@ -227,7 +236,7 @@ fn verify_loop(
                     idx > start
                         && idx < limit
                         && ins[idx].name == "jmp"
-                        && jump_target(&ins[idx])? == ins[at + head_indices[6]].offset,
+                        && jump_target(&ins[idx])? == ins[test].offset,
                     "invalid iterator update edge"
                 );
                 latches.push(start);
@@ -241,13 +250,6 @@ fn verify_loop(
         head_indices[n] = idx - at;
         idx += 1;
     }
-    let close_indices = if debug {
-        [
-            0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 17, 18, 19, 21, 23, 24, 27, 28,
-        ]
-    } else {
-        std::array::from_fn(|i| i)
-    };
     let body = idx;
     let header = &ins[at..body];
     let h = head_indices.map(|i| &header[i]);
@@ -256,10 +258,34 @@ fn verify_loop(
         .binary_search_by_key(&exit_pc, |i| i.offset)
         .ok()
         .context("invalid loop exit")?;
-    let back = exit
-        .checked_sub(if debug { 30 } else { CLOSE.len() })
-        .filter(|&index| index > body)
-        .context("invalid loop length")?;
+    // Async normalization preserves PCs with nops. O2 may also spill
+    // the pending exception into a second local around the close call.
+    let (back, close_indices) = if debug {
+        (
+            exit.checked_sub(30).context("invalid loop length")?,
+            [
+                0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 17, 18, 19, 21, 23, 24, 27, 28,
+            ],
+        )
+    } else {
+        let mut pos = exit;
+        let mut positions = [0; CLOSE.len()];
+        for slot in positions[1..].iter_mut().rev() {
+            loop {
+                pos = pos.checked_sub(1).context("truncated IteratorClose")?;
+                if !matches!(ins[pos].name.as_str(), "nop" | "mov") {
+                    break;
+                }
+            }
+            *slot = pos;
+        }
+        let back = pos.checked_sub(1).context("truncated iterator body")?;
+        for p in &mut positions[1..] {
+            *p -= back;
+        }
+        (back, positions)
+    };
+    ensure!(back > body, "invalid loop length");
     let footer = &ins[back..exit];
     let f = close_indices.map(|i| &footer[i]);
     ensure!(
@@ -324,6 +350,7 @@ fn verify_loop(
             && f[16].operand(0)? == error,
         "iterator register mismatch"
     );
+    let mut close_start = back + close_indices[5];
     let (backedge, close_handler) = if debug {
         for (index, op) in [
             (5, "ldtrue"),
@@ -366,18 +393,25 @@ fn verify_loop(
         );
         (&footer[29], &footer[22])
     } else {
-        (f[0], f[14])
+        close_start = back + close_indices[4] + 1;
+        let spill = verify_spills(footer, &close_indices, error, saved_iterator, close, code)?;
+        let error_path = if spill {
+            close_indices[13] + 1
+        } else {
+            first_nop(footer, close_indices[14])
+        };
+        (f[0], &footer[error_path])
     };
-    let mut continue_pcs = BTreeSet::from([h[6].offset]);
+    let mut continue_pcs = BTreeSet::from([ins[test].offset]);
     continue_pcs.extend(latches.iter().map(|&pos| ins[pos].offset));
     let normal_back = backedge.name == "jmp" && continue_pcs.contains(&jump_target(backedge)?);
     let handler = back + 1;
     let body_end = if normal_back { back } else { handler };
     ensure!(
         (normal_back || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
-            && jump_target(f[4])? == f[16].offset
-            && jump_target(f[10])? == f[16].offset
-            && jump_target(f[13])? == f[14].offset,
+            && jump_target(f[4])? == footer[first_nop(footer, close_indices[16])].offset
+            && jump_target(f[10])? == footer[first_nop(footer, close_indices[16])].offset
+            && jump_target(f[13])? == footer[first_nop(footer, close_indices[14])].offset,
         "invalid iterator backedge or rethrow"
     );
     let exact = |start: u32, end: u32, handler: u32| {
@@ -395,7 +429,7 @@ fn verify_loop(
                 f[0].offset
             },
             f[1].offset
-        ) && exact(f[5].offset, f[13].offset, close_handler.offset),
+        ) && exact(ins[close_start].offset, f[13].offset, close_handler.offset),
         "IteratorClose requires separate body and close handlers"
     );
     let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
@@ -422,26 +456,35 @@ fn verify_loop(
     if item != step {
         private.insert(step);
     }
-    let mut user_start = body;
+    let user_start = body;
+    let mut hidden = BTreeSet::new();
     if aliases {
         ensure!(
-            !completions.is_empty()
-                && body + 2 <= completions[0].start
-                && local(saved_iterator)
+            local(saved_iterator)
                 && local(saved_done)
                 && saved_iterator != saved_done
                 && [saved_iterator, saved_done]
                     .iter()
-                    .all(|r| !scratch.contains(r) && *r != item)
-                && ins[body].name == "mov"
-                && ins[body].operand(0)? == saved_iterator
-                && ins[body].operand(1)? == iterator
-                && ins[body + 1].name == "mov"
-                && ins[body + 1].operand(0)? == saved_done
-                && ins[body + 1].operand(1)? == done,
-            "unproven iterator handler snapshots"
+                    .all(|r| !scratch.contains(r) && *r != item),
+            "invalid iterator handler snapshot registers"
         );
-        user_start += 2;
+        let mut saved = BTreeSet::new();
+        for pos in body..user_end {
+            let i = &ins[pos];
+            if i.name == "nop" {
+                continue;
+            }
+            if i.name == "mov"
+                && [(saved_iterator, iterator), (saved_done, done)]
+                    .contains(&(i.operand(0)?, i.operand(1)?))
+            {
+                hidden.insert(pos);
+                saved.insert(i.operand(0)?);
+            } else {
+                break;
+            }
+        }
+        ensure!(saved.len() == 2, "unproven iterator handler snapshots");
         private.extend([saved_iterator, saved_done]);
     }
     let mut visible_copies = BTreeSet::new();
@@ -464,7 +507,6 @@ fn verify_loop(
             visible_copies.insert(i.offset);
         }
     }
-    let mut hidden = BTreeSet::new();
     for c in &completions {
         if let Exit::Return(Some(r)) = c.exit {
             ensure!(
@@ -479,6 +521,16 @@ fn verify_loop(
             continue;
         }
         if (user_start..user_end).contains(&index) {
+            // A repeated snapshot is redundant: the source registers
+            // cannot change anywhere along a continuing body path.
+            if aliases
+                && i.name == "mov"
+                && [(saved_iterator, iterator), (saved_done, done)]
+                    .contains(&(i.operand(0)?, i.operand(1)?))
+            {
+                hidden.insert(index);
+                continue;
+            }
             ensure!(
                 (!is_exit(&i.name) || i.name == "throw")
                     && layout.dispatch(i.offset) == Dispatch::Handler(f[1].offset),
@@ -540,17 +592,16 @@ fn verify_loop(
         back: body_end,
         exit,
         item,
-        test: at + head_indices[6],
+        test,
         setup,
         latches,
-        close: back + close_indices[5],
+        close: close_start,
         condition_pc: h[12].offset,
         value_pc: h[14].offset,
         store_pc: h[15].offset,
         offsets: header
             .iter()
             .filter(|i| !visible_copies.contains(&i.offset))
-            .chain(&ins[body..user_start])
             .chain(hidden.into_iter().map(|pos| &ins[pos]))
             .chain(&ins[user_end..exit])
             .map(|i| i.offset)
@@ -612,4 +663,53 @@ fn verify_next_lifetime(
     let state = incoming[body.len()];
     ensure!(state & LOCAL == 0, "unverified iterator next lifetime");
     Ok(())
+}
+
+fn first_nop(ins: &[Instruction], mut pos: usize) -> usize {
+    while pos > 0 && ins[pos - 1].name == "nop" {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Verify the optimizer's extra exception snapshot across the getter and
+/// close call. The only restoring edge is its own catch, which must see the
+/// original exception even if the getter itself failed.
+fn verify_spills(
+    footer: &[Instruction],
+    positions: &[usize; 18],
+    error: i64,
+    iterator: i64,
+    method: i64,
+    code: &Code,
+) -> Result<bool> {
+    let mut saved = None;
+    let mut restored = false;
+    for (pos, i) in footer.iter().enumerate().filter(|(_, i)| i.name == "mov") {
+        let (dest, src) = (i.operand(0)?, i.operand(1)?);
+        if (positions[4] + 1..positions[12]).contains(&pos) {
+            ensure!(
+                src == error
+                    && (0..i64::from(code.num_vregs)).contains(&dest)
+                    && ![iterator, error, method].contains(&dest)
+                    && (saved == Some(dest) || (saved.is_none() && pos < positions[6])),
+                "invalid exception snapshot in iterator close"
+            );
+            saved = Some(dest);
+        } else {
+            ensure!(
+                !restored
+                    && (positions[13] + 1..positions[14]).contains(&pos)
+                    && dest == error
+                    && saved == Some(src),
+                "invalid iterator close exception restore"
+            );
+            restored = true;
+        }
+    }
+    ensure!(
+        saved.is_some() == restored,
+        "incomplete iterator close exception snapshot"
+    );
+    Ok(restored)
 }

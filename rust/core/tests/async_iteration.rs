@@ -42,3 +42,128 @@ fn reject_spills_and_await_refreshes_require_proven_sources() {
         );
     }
 }
+
+#[test]
+fn async_body_rejection_keeps_original_error_when_iteration_close_also_fails() {
+    use abcde::{
+        analysis::Index,
+        context::ContextIndex,
+        module::{self, ModuleFormat},
+    };
+    use std::process::Command;
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/async-iteration/o0.abc").as_slice(),
+        O2,
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&async_iteration&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        let index = ContextIndex::build(&abc, &isa).unwrap();
+        assert_eq!(index.contexts.len(), 4, "{:?}", index.diagnostics);
+        for c in index.contexts.iter().filter(|c| c.role == "function") {
+            let t = index.lower_template(&abc, &isa, &c.id).unwrap();
+            Index::template(&t).unwrap().dataflow().unwrap();
+        }
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script = format!(
+                r#"
+const assert=require('node:assert/strict'),vm=require('node:vm');
+async function load(src) {{
+    const m=new vm.SourceTextModule(src);
+    await m.link(()=>assert.fail());await m.evaluate();return m.namespace;
+}}
+async function observe(fn,asyncRead,what,close) {{
+    const log=[],body={{}},cleanup={{}};
+    let n=0;
+    const iter={{
+        next(){{
+            log.push('next');
+            if (what==='next')throw body;
+            return {{done:n>=3,value:++n}};
+        }},
+        get return(){{
+            log.push('getter');
+            if(close==='get')throw cleanup;
+            if(close==='missing')return undefined;
+            return function(){{
+                log.push('close');assert.equal(this,iter);
+                if(close==='throw')throw cleanup;
+                return close==='primitive'?null:{{}};
+            }}
+        }}
+    }};
+    function read(i) {{
+        log.push('read'+i);if(i===2 && what==='sync')throw body;
+        if(asyncRead)return Promise.resolve().then(()=>{{
+            log.push('then'+i);if(i===2 && what==='reject')throw body;
+            return 10*i;
+        }});
+    }}
+    const promise=fn({{[Symbol.iterator](){{return iter}}}},read);
+    log.push('returned');
+    try {{
+        const value=await promise;
+        return [log,'ok',Array.isArray(value)?Array.from(value):value];
+    }}catch(e){{assert.equal(e,body);return [log,'body']}}
+}}
+(async()=>{{
+    const a=await load({}),b=await load({});
+    for(const name of ['consume','collect'])
+        for(const what of ['ok','sync','reject','next'])
+            for(const close of ['ok','throw','get','primitive','missing'])
+                assert.deepEqual(await observe(b[name],name==='collect',what,close),
+                    await observe(a[name],name==='collect',what,close),[name,what,close].join('/'));
+    for (const ns of [a,b]) {{
+        const marker={{}};
+        assert.equal(await ns.catchOne(()=>Promise.reject(marker),e=>e),marker);
+    }}
+}})().catch(e=>{{console.error(e);process.exitCode=1}});
+"#,
+                serde_json::to_string(include_str!("fixtures/async-iteration/source.js")).unwrap(),
+                serde_json::to_string(&source).unwrap()
+            );
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn close_must_restore_the_original_exception_from_its_own_snapshot() {
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#collect"))
+        .unwrap();
+    let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let pos = |pc| code.iter().position(|i| i.offset == pc).unwrap();
+    assert!(abcde::decompile_decoded(&abc, method, &code).is_ok());
+    for (pc, operand, value) in [
+        (0x5a, 1, 8),
+        (0x6a, 1, 8),
+        (0xe6, 1, 10),
+        (0xf4, 0, 4),
+        (0x119, 1, 5),
+        (0x11d, 0, 4),
+    ] {
+        let mut changed = code.clone();
+        changed[pos(pc)].operands[operand].value = value;
+        assert!(
+            abcde::decompile_decoded(&abc, method, &changed).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+}
