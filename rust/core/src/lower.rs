@@ -369,6 +369,9 @@ fn lower_inner(
     if !completions.is_empty() {
         diagnostics.insert("Cleanup preserves serialized handler coverage and rethrow priority. Inlined cleanup on an early return can itself be protected and execute again if it throws.".into());
     }
+    if spreads.uses_append {
+        diagnostics.insert("Consecutive spreads append own elements using the standard Object.defineProperty and Object.setPrototypeOf intrinsics.".into());
+    }
     if spreads.uses_apply {
         diagnostics.insert("Spread calls require standard Reflect.apply and Reflect.construct on the already materialized argument array.".into());
     }

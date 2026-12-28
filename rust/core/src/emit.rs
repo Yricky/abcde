@@ -718,6 +718,75 @@ impl<'a> Emitter<'a> {
         Ok(a.expression_call(SPAN, define.into(), NONE, args, false))
     }
 
+    /// Native array syntax when a chain is already one expression.
+    /// Otherwise append in place, bypassing both prototype setters and
+    /// application iterators on the previously materialized array.
+    fn append_spread(&self, array: &Expr, iterable: &Expr) -> Result<Expression<'a>> {
+        let a = self.ast;
+        let mut prior = array;
+        let mut inputs = vec![iterable];
+        while let Expr::AppendSpread { array, iterable } = prior {
+            inputs.push(iterable);
+            prior = array;
+        }
+        let prefix = match prior {
+            Expr::SpreadArray(first) => {
+                inputs.push(first);
+                Some(&[][..])
+            }
+            Expr::ArrayWithSpread { prefix, iterable } => {
+                inputs.push(iterable);
+                Some(prefix.as_slice())
+            }
+            _ => None,
+        };
+        if let Some(prefix) = prefix {
+            let mut elements = a.vec_with_capacity(prefix.len() + inputs.len());
+            for value in prefix {
+                elements.push(self.expr(value)?.into());
+            }
+            for input in inputs.into_iter().rev() {
+                elements.push(a.array_expression_element_spread_element(SPAN, self.expr(input)?));
+            }
+            return Ok(a.expression_array(SPAN, elements));
+        }
+        let object = Expr::name("__abc_spread_array");
+        let append = Expr::DefineDataProperty {
+            object: Box::new(object.clone()),
+            key: Box::new(Expr::property(
+                object.clone(),
+                Expr::String("length".into()),
+            )),
+            value: Box::new(Expr::name("__abc_spread_item")),
+            enumerable: true,
+        };
+        let statement = ir::Statement::synthetic;
+        let body = self.statements(&[
+            statement(Stmt::ForOf {
+                binding: "__abc_spread_item".into(),
+                iterable: Expr::name("__abc_spread_input"),
+                body: vec![statement(Stmt::Expr(append))],
+            }),
+            statement(Stmt::Return(Some(object))),
+        ])?;
+        let helper = a.expression_arrow_function(
+            SPAN,
+            false,
+            false,
+            NONE,
+            self.parameters(
+                &["__abc_spread_array".into(), "__abc_spread_input".into()],
+                false,
+            )?,
+            NONE,
+            a.function_body(SPAN, a.vec(), body),
+        );
+        let mut args = a.vec_with_capacity(2);
+        args.push(self.expr(array)?.into());
+        args.push(self.expr(iterable)?.into());
+        Ok(a.expression_call(SPAN, helper, NONE, args, false))
+    }
+
     fn arguments(&self, args: &[Expr]) -> Result<ArenaVec<'a, Argument<'a>>> {
         let mut arguments = self.ast.vec_with_capacity(args.len());
         for arg in args {
@@ -1104,6 +1173,7 @@ impl<'a> Emitter<'a> {
                 arguments.push(self.array(args)?.into());
                 a.expression_call(SPAN, apply.into(), NONE, arguments, false)
             }
+            Expr::AppendSpread { array, iterable } => self.append_spread(array, iterable)?,
             Expr::ArrayWithSpread { prefix, iterable } => {
                 let mut elements = a.vec_with_capacity(prefix.len() + 1);
                 for value in prefix {

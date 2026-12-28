@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Recovery {
     pub overrides: BTreeMap<u32, Vec<Statement>>,
     pub uses_apply: bool,
+    pub uses_append: bool,
 }
 
 pub(super) fn recover(
@@ -43,6 +44,7 @@ pub(super) fn recover(
         entries.insert(jump_target(i)?);
     }
     let mut proof_budget = 1_000_000usize;
+    let mut expanded = BTreeMap::new();
     for (at, spread) in ins
         .iter()
         .enumerate()
@@ -80,26 +82,51 @@ pub(super) fn recover(
             }
             found
         };
-        let prefix = dense_prefix(ins, layout, at, array, limit, bindings, &mut proof_budget)
-            .with_context(error)?;
-        // The index can be hoisted over unrelated calls, conditionals and
-        // loops. On the fast path the adjacent store dominates this use.
-        let constant = if !entries.contains(&spread.offset)
-            && let Some(p) = previous(index)
-            && ins[p - 1].name == "ldai"
-        {
-            Some(ins[p - 1].operand(0)?)
+        let append = if let Some(&prior) = expanded.get(&array) {
+            appends_at_length(&ins[prior..=at], &entries, array, index, limit)?
         } else {
-            proof_budget = proof_budget
-                .checked_sub(ins.len())
-                .context("spread index proof budget")?;
-            crate::flow::integer_at(ins, layout, spread.offset, index)?
+            false
         };
-        ensure!(
-            constant == Some(prefix as i64),
-            "{}: index differs from private array length",
-            error()
-        );
+        let value = if append {
+            result.uses_append = true;
+            Expr::AppendSpread {
+                array: Box::new(reg(array)?),
+                iterable: Box::new(Expr::name(ACC)),
+            }
+        } else {
+            let prefix = dense_prefix(ins, layout, at, array, limit, bindings, &mut proof_budget)
+                .with_context(error)?;
+            // The index can be hoisted over unrelated calls, conditionals and
+            // loops. On the fast path the adjacent store dominates this use.
+            let constant = if !entries.contains(&spread.offset)
+                && let Some(p) = previous(index)
+                && ins[p - 1].name == "ldai"
+            {
+                Some(ins[p - 1].operand(0)?)
+            } else {
+                proof_budget = proof_budget
+                    .checked_sub(ins.len())
+                    .context("spread index proof budget")?;
+                crate::flow::integer_at(ins, layout, spread.offset, index)?
+            };
+            ensure!(
+                constant == Some(prefix as i64),
+                "{}: index differs from private array length",
+                error()
+            );
+            if prefix == 0 {
+                Expr::SpreadArray(Box::new(Expr::name(ACC)))
+            } else {
+                let object = reg(array)?;
+                Expr::ArrayWithSpread {
+                    prefix: (0..prefix)
+                        .map(|n| Expr::property(object.clone(), Expr::Number(n as f64)))
+                        .collect(),
+                    iterable: Box::new(Expr::name(ACC)),
+                }
+            }
+        };
+        expanded.insert(array, at);
         if let Dispatch::Handler(handler) = layout.dispatch(spread.offset) {
             ensure!(
                 dead_before_read(ins, layout, handler, array, None, limit)?,
@@ -132,17 +159,7 @@ pub(super) fn recover(
                 spread.offset,
                 Stmt::Assign {
                     target: reg(array)?,
-                    value: if prefix == 0 {
-                        Expr::SpreadArray(Box::new(Expr::name(ACC)))
-                    } else {
-                        let object = reg(array)?;
-                        Expr::ArrayWithSpread {
-                            prefix: (0..prefix)
-                                .map(|n| Expr::property(object.clone(), Expr::Number(n as f64)))
-                                .collect(),
-                            iterable: Box::new(Expr::name(ACC)),
-                        }
-                    },
+                    value,
                 },
             )],
         );
@@ -333,4 +350,38 @@ fn dense_prefix(
     };
     ensure!(n <= 128, "array prefix budget");
     Ok(n)
+}
+
+/// The prior spread already proved an adjacent load of this array.length.
+/// Only a straight-line, unaliased path may reuse that snapshot as index.
+fn appends_at_length(
+    span: &[Instruction],
+    entries: &BTreeSet<u32>,
+    array: i64,
+    index: i64,
+    limit: i64,
+) -> Result<bool> {
+    let [_, _, _, save, middle @ .., last] = span else {
+        return Ok(false);
+    };
+    if save.name != "sta"
+        || save.operand(0)? != index
+        || entries.contains(&save.offset)
+        || entries.contains(&last.offset)
+        || middle.len() > 512
+    {
+        return Ok(false);
+    }
+    for i in middle {
+        if is_jump(&i.name)
+            || is_exit(&i.name)
+            || entries.contains(&i.offset)
+            || writes_register(i, array)
+            || writes_register(i, index)
+            || reads_register(i, array, limit)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

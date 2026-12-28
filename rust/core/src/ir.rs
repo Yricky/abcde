@@ -87,6 +87,12 @@ pub enum Expr {
         arguments: Box<Expr>,
     },
     SpreadArray(Box<Expr>),
+    /// Append own data elements to a previously materialized private array.
+    /// Existing entries are not iterated, even if its prototype was modified.
+    AppendSpread {
+        array: Box<Expr>,
+        iterable: Box<Expr>,
+    },
     /// A dense fixed prefix followed by exactly one iterable expansion.
     /// Prefix elements are read individually, never iterated a second time.
     ArrayWithSpread {

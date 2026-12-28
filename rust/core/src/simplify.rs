@@ -609,9 +609,10 @@ fn discard_intrinsic_reads(body: &mut Vec<Statement>, eligible: &Names) {
             && target == receiver
         {
             let native = match value {
-                Expr::Array(_) | Expr::SpreadArray(_) | Expr::ArrayWithSpread { .. } => {
-                    key == "length"
-                }
+                Expr::Array(_)
+                | Expr::SpreadArray(_)
+                | Expr::AppendSpread { .. }
+                | Expr::ArrayWithSpread { .. } => key == "length",
                 Expr::Class {
                     sendable_name: None,
                     ..
@@ -763,6 +764,7 @@ fn first_use(e: &mut Expr, name: &str, value: &Expr, atoms: &Names) -> bool {
     match e {
         Expr::Unary { value: v, op } if op != "delete" && op != "typeof" => first(v),
         Expr::SpreadArray(v) => first(v),
+        Expr::AppendSpread { array, iterable } => first(array) || (pass(array) && first(iterable)),
         Expr::ArrayWithSpread { prefix, iterable } => {
             sequence(prefix) || (prefix.iter().all(pass) && first(iterable))
         }

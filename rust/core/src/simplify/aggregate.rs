@@ -9,6 +9,13 @@ use crate::ir::{Expr, Statement, Stmt};
 /// consecutive own reads by the very next array spread. Neither a second
 /// iteration nor a duplicated getter can be introduced by this fold.
 pub(super) fn spread_prefix(name: &str, value: &Expr, next: &mut Expr) -> bool {
+    let mut next = next;
+    while let Expr::AppendSpread { array, iterable } = next {
+        if occurrences(iterable, name) != 0 {
+            return false;
+        }
+        next = array;
+    }
     let (Expr::Array(items), Expr::ArrayWithSpread { prefix, iterable }) = (value, next) else {
         return false;
     };

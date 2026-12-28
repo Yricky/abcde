@@ -64,8 +64,10 @@ fn plan(
                     index.statements[user.0].node.kind,
                     Stmt::Assign {
                         target: Expr::Name(_),
-                        value: Expr::ArrayWithSpread { .. }
-                    } | Stmt::Return(Some(Expr::ArrayWithSpread { .. }))
+                        value: Expr::ArrayWithSpread { .. } | Expr::AppendSpread { .. }
+                    } | Stmt::Return(Some(
+                        Expr::ArrayWithSpread { .. } | Expr::AppendSpread { .. }
+                    ))
                 ) && definition
                     .value
                     .is_some_and(|e| matches!(index.expressions[e.0].node, Expr::Array(_)))
