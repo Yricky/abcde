@@ -290,6 +290,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
     let mut normalized = instructions[..handler].to_vec();
     let mut protocol = std::collections::BTreeSet::new();
     let mut awaits = Vec::new();
+    let mut resume_edges = Vec::new();
     for (index, i) in instructions[..handler].iter().enumerate() {
         if i.name != "asyncfunctionawaituncaught" {
             continue;
@@ -330,6 +331,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "pc 0x{:x}: unrecognized await/resume protocol",
             i.offset
         );
+        let continuation = crate::cfg::jump_target(&tail[10])?;
         let result = tail[4].operand(0)?;
         let mode = tail[7].operand(0)?;
         ensure!(
@@ -346,7 +348,11 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 && is_one(&tail[8], instructions, &layout)?
                 && tail[9].operand(1)? == mode
                 && tail[11 + extra].operand(0)? == result
-                && crate::cfg::jump_target(&tail[10])? == tail[len].offset,
+                && continuation >= body[0].offset
+                && continuation < region.handler
+                && positions
+                    .get(&continuation)
+                    .is_some_and(|&n| instructions[n].name != "return"),
             "pc 0x{:x}: malformed await carrier, result or resume mode",
             i.offset
         );
@@ -387,7 +393,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             dead_before_read(
                 instructions,
                 &layout,
-                tail[len].offset,
+                continuation,
                 mode,
                 Some(region.handler),
                 register_limit
@@ -407,6 +413,33 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         normalized[index + 4] = tail[4].clone(); // fulfilled resume result
         normalized[index + 9].name = "ldfalse".into(); // eq(mode, THROW) on fulfillment
         normalized[index + 9].acc = AccEffect::Write;
+        if continuation != tail[len].offset {
+            // O2 can share an epilogue or jump back to a loop test.
+            // A successful native await unconditionally takes the original
+            // fulfillment edge. A rejection still throws at the await PC.
+            // Put the edge at the last protocol PC. Otherwise the
+            // removed rejection arm leaves a dead fallthrough predecessor
+            // of the next user block inside a protected region.
+            let branch = &tail[10];
+            let last = &tail[len - 1];
+            let mut displacement = branch.operands.last().context("resume branch")?.clone();
+            displacement.value = i64::from(continuation) - i64::from(last.offset);
+            normalized[index + len - 1] = Instruction {
+                name: "jmp".into(),
+                acc: AccEffect::None,
+                operands: vec![displacement],
+                ..last.clone()
+            };
+            resume_edges.push((branch.offset, continuation));
+        }
+    }
+    // Check all targets after collecting the protocols, including later
+    // awaits and jumps back into the current or an earlier resume sequence.
+    for (pc, target) in resume_edges {
+        ensure!(
+            !protocol.contains(&target) || awaits.contains(&target),
+            "pc 0x{pc:x}: fulfillment enters removed protocol"
+        );
     }
     let mut resolves = Vec::new();
     for (index, i) in body.iter().enumerate() {
