@@ -710,28 +710,59 @@ fn named_definition(e: &Expr) -> bool {
     )
 }
 
-// Substitute a single use at the very first evaluation position. Never turn a
-// detached property call into a receiver call, nor introduce direct eval.
-fn first_use(e: &mut Expr, name: &str, value: &Expr) -> bool {
+// Substitute into the first observable evaluation position. Only
+// initialized, uncaptured local reads and primitive constants may precede
+// the moved expression. A write in that expression could invalidate one
+// of the reads. A getter, live binding or earlier call can observe effects.
+fn first_use(e: &mut Expr, name: &str, value: &Expr, atoms: &Names) -> bool {
     if matches!(e, Expr::Name(n) if n == name) {
         *e = value.clone();
         return true;
     }
+    if recover_receiver_call(e, name, value, atoms) {
+        return true;
+    }
+    let first = |v: &mut Expr| first_use(v, name, value, atoms);
+    let pass = |v: &Expr| atom(v, atoms) && !has_update(value);
+    let sequence = |args: &mut [Expr]| {
+        for v in args {
+            if first(v) {
+                return true;
+            }
+            if !pass(v) {
+                break;
+            }
+        }
+        false
+    };
     match e {
-        Expr::Unary { value: v, op } if op != "delete" && op != "typeof" => {
-            first_use(v, name, value)
+        Expr::Unary { value: v, op } if op != "delete" && op != "typeof" => first(v),
+        Expr::SpreadArray(v) => first(v),
+        Expr::Binary { left, right, op } => {
+            first(left)
+                || (!matches!(op.as_str(), "&&" | "||" | "??") && pass(left) && first(right))
         }
-        Expr::SpreadArray(v) => first_use(v, name, value),
-        Expr::Binary { left, .. } => first_use(left, name, value),
-        Expr::Conditional { condition, .. } => first_use(condition, name, value),
-        Expr::Property { object, .. } => first_use(object, name, value),
-        Expr::Call { callee, .. }
-            if !matches!(value, Expr::Property { .. } | Expr::Super)
-                && !matches!(value, Expr::Name(n) if n == "eval") =>
-        {
-            first_use(callee, name, value)
+        Expr::Conditional { condition, .. } => first(condition),
+        Expr::Property { object, .. } => first(object),
+        Expr::Call { callee, args } => {
+            // Detached calls must not acquire a receiver or become direct
+            // eval. Reading a property of the detached value is a separate
+            // expression and preserves the new base as receiver.
+            if matches!(callee.as_ref(),Expr::Name(n) if n==name)
+                && (matches!(value, Expr::Property { .. } | Expr::Super)
+                    || matches!(value, Expr::Name(n) if n == "eval"))
+            {
+                return false;
+            }
+            first(callee) || (pass(callee) && sequence(args))
         }
-        Expr::New { callee, .. } => first_use(callee, name, value),
+        Expr::CallWithReceiver {
+            callee,
+            receiver,
+            args,
+        } => pass(callee) && pass(receiver) && sequence(args),
+        Expr::New { callee, args } => first(callee) || (pass(callee) && sequence(args)),
+        Expr::Array(values) => sequence(values),
         // Await's operand is evaluated first, but the assignment before suspension
         // can be observable. Leave await chains for a dedicated proof.
         _ => false,
@@ -758,11 +789,14 @@ fn recover_receiver_call(next: &mut Expr, temp: &str, value: &Expr, atoms: &Name
     let Expr::Property { object, key } = value else {
         return false;
     };
-    if !matches!(callee.as_ref(), Expr::Name(n) if n == temp)
-        || !matches!((object.as_ref(), receiver.as_ref()),
-            (Expr::Name(a), Expr::Name(b)) if a == b && atoms.contains(a))
-        || has_update(key)
-    {
+    let same_receiver = match (object.as_ref(), receiver.as_ref()) {
+        (Expr::Name(a), Expr::Name(b)) => a == b && atoms.contains(a),
+        // A successful first read has already initialized this. No later
+        // call can rebind the receiver in the current native function.
+        (Expr::This, Expr::This) => true,
+        _ => false,
+    };
+    if !matches!(callee.as_ref(), Expr::Name(n) if n == temp) || !same_receiver || has_update(key) {
         return false;
     }
     *next = Expr::call(value.clone(), std::mem::take(args));
@@ -832,7 +866,7 @@ fn fold(
     {
         return false;
     }
-    if recover_receiver_call(next_value, n, value, atoms) || first_use(next_value, n, value) {
+    if first_use(next_value, n, value, atoms) {
         next.offsets.splice(0..0, previous.offsets.iter().copied());
         true
     } else {

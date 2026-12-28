@@ -468,8 +468,7 @@ fn saved_acc_reuses_register_without_repeating_the_source() {
             actual,
             vec![
                 assign(V1, value),
-                assign(ACC, property(n(V1), "verify")),
-                ret(Expr::Array(vec![n(V1), n(ACC)])),
+                ret(Expr::Array(vec![n(V1), property(n(V1), "verify")])),
             ]
         );
         let offsets: BTreeSet<_> = result
@@ -1193,4 +1192,137 @@ assert.equal(acquisitions,1);assert.equal(closed,1);
 "#,
         );
     }
+}
+
+#[test]
+fn argument_folding_preserves_receiver_getter_argument_order_and_exceptions() {
+    let source = compare(
+        body(vec![
+            assign(V0, property(n("arg0"), "work")),
+            assign(V1, call("arg1", vec![])),
+            assign(ACC, property(n("arg2"), "value")),
+            ret(Expr::call_with_receiver(
+                n(V0),
+                n("arg0"),
+                vec![num(0.), n(V1), n(ACC)],
+            )),
+        ]),
+        r#"
+for(const fail of ['ok','get','arg1','arg2','call']){
+    const log=[], marker={};
+    const step=k=>{ log.push(k); if(k===fail)throw marker; };
+    const obj={get work(){
+        step('get');return function(z,a,b){assert.equal(this,obj);step('call');return z+a+b}
+    }};
+    const run=()=>subject(obj,()=>{step('arg1');return 10},{get value(){step('arg2');return 5}});
+    const order=['get','arg1','arg2','call'];
+    if(fail==='ok'){assert.equal(run(),15);assert.deepEqual(log,order)}
+    else {assert.throws(run,e=>e===marker);assert.deepEqual(log,order.slice(0,order.indexOf(fail)+1))}
+}
+"#,
+    );
+    assert!(
+        source.contains("return arg0[\"work\"](0, arg1(), arg2[\"value\"])"),
+        "{source}"
+    );
+    assert!(!source.contains("Reflect"), "{source}");
+}
+
+#[test]
+fn argument_folding_keeps_earlier_effects_and_short_circuit_rhs_separate() {
+    for value in [
+        Expr::call(property(n("arg0"), "work"), vec![n(V1)]),
+        Expr::call(n("arg2"), vec![property(n("arg0"), "first"), n(V1)]),
+        Expr::Array(vec![property(n("arg0"), "first"), n(V1)]),
+    ] {
+        compare(
+            body(vec![assign(V1, call("arg1", vec![])), ret(value)]),
+            r#"
+const log=[];
+const obj={get work(){log.push(2);return ()=>{}},get first(){log.push(2);return 1}};
+subject(obj,()=>log.push(1),()=>{});
+assert.deepEqual(log,[1,2]);
+"#,
+        );
+    }
+    for op in ["&&", "||", "??"] {
+        compare(
+            body(vec![
+                assign(V1, call("arg1", vec![])),
+                ret(Expr::binary(op, n("arg0"), n(V1))),
+            ]),
+            r#"
+let hits=0;
+for(const first of [false,true,1,null]) subject(first,()=>hits++);
+assert.equal(hits,4);
+"#,
+        );
+    }
+    compare(
+        body(vec![
+            assign(
+                V0,
+                Expr::Update {
+                    op: "++".into(),
+                    value: Box::new(n("arg0")),
+                },
+            ),
+            ret(call("arg1", vec![n("arg0"), n(V0)])),
+        ]),
+        "assert.deepEqual(subject(5,(a,b)=>[a,b]),[6,6]);",
+    );
+}
+
+#[test]
+fn native_this_method_and_private_argument_share_one_ordered_expression() {
+    let source = compare(
+        body(vec![
+            assign(ACC, property(Expr::This, "method")),
+            ret(Expr::call_with_receiver(
+                n(ACC),
+                Expr::This,
+                vec![n("arg0")],
+            )),
+        ]),
+        r#"
+let gets=0;const obj={get method(){gets++;return function(v){assert.equal(this,obj);return v+1}}};
+assert.equal(subject.call(obj,5),6);assert.equal(gets,1);
+assert.throws(()=>subject.call(undefined,0),TypeError);
+"#,
+    );
+    assert!(source.contains("return this[\"method\"](arg0)"), "{source}");
+}
+
+#[test]
+fn argument_snapshots_survive_handler_reads_and_mutable_callee_captures() {
+    compare(
+        body(vec![Stmt::Try {
+            body: statements(vec![
+                assign(V1, call("arg1", vec![])),
+                ret(call("arg0", vec![n(V1)])),
+            ]),
+            catch: Some(CatchClause {
+                binding: "e".into(),
+                body: statements(vec![ret(n(V1))]),
+            }),
+            finally: vec![],
+        }]),
+        r#"
+const marker={};
+assert.equal(subject(()=>{throw 42},()=>marker),marker);
+assert.equal(subject(()=>assert.fail(),()=>{throw 10}),undefined);
+"#,
+    );
+    compare(
+        body(vec![
+            Stmt::Expr(call("arg2", vec![closure(vec![assign("arg0", n("arg1"))])])),
+            assign(V0, call("arg1", vec![])),
+            ret(call("arg0", vec![n(V0)])),
+        ]),
+        r#"
+let change;
+function replacement(v){if(v===undefined){change();return 8} return v}
+assert.equal(subject(()=>assert.fail(),replacement,fn=>change=fn),8);
+"#,
+    );
 }
