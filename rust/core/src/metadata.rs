@@ -130,6 +130,17 @@ impl Abc {
     fn metadata_string(&self, offset: u32, budget: &mut ParseBudget) -> Result<String> {
         let mut r = self.metadata_reader(offset)?;
         let units = (r.uleb()? >> 1) as usize;
+        // Short ASCII names and paths dominate module records. Verify the
+        // bytes rather than trusting the encoding hint, and charge the actual
+        // retained size. Do not reserve three bytes for every ASCII code unit.
+        // Keep the original checked decoder and upper bound for MUTF-8.
+        if units <= 4096 && units < r.remaining() {
+            let bytes = r.take(units + 1)?;
+            if bytes[units] == 0 && bytes[..units].iter().all(|c| (1..=0x7f).contains(c)) {
+                budget.charge(units, "metadata strings")?;
+                return Ok(std::str::from_utf8(&bytes[..units])?.to_owned());
+            }
+        }
         budget.charge(
             units
                 .checked_mul(3)
@@ -445,6 +456,18 @@ mod tests {
     fn word(bytes: &mut Vec<u8>, value: u32) {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
+    #[test]
+    fn compact_metadata_charges_checked_ascii_and_keeps_mutf8_validation() {
+        let abc = container(&[7, b'a', b'b', b'c', 0, 3, 0xc0, 0x80, 0, 3, b'a', 1]);
+        let mut budget = ParseBudget::new(1).unwrap();
+        assert_eq!(abc.metadata_string(60, &mut budget).unwrap(), "abc");
+        budget.charge(1, "last byte").unwrap();
+        assert!(abc.metadata_string(60, &mut budget).is_err());
+        let mut budget = ParseBudget::new(20).unwrap();
+        assert_eq!(abc.metadata_string(65, &mut budget).unwrap(), "\0");
+        assert!(abc.metadata_string(69, &mut budget).is_err());
+    }
+
     #[test]
     fn scalar_literals_preserve_types_bits_and_references() {
         let mut payload = Vec::new();
