@@ -723,6 +723,7 @@ fn first_use(e: &mut Expr, name: &str, value: &Expr) -> bool {
         }
         Expr::SpreadArray(v) => first_use(v, name, value),
         Expr::Binary { left, .. } => first_use(left, name, value),
+        Expr::Conditional { condition, .. } => first_use(condition, name, value),
         Expr::Property { object, .. } => first_use(object, name, value),
         Expr::Call { callee, .. }
             if !matches!(value, Expr::Property { .. } | Expr::Super)

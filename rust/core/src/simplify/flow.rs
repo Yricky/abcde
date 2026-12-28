@@ -208,6 +208,7 @@ fn apply(
         }
         s.offsets.append(&mut offsets);
         super::branches::combine(&mut s);
+        super::branches::conditional_assignment(&mut s, eligible);
         out.push(s);
         init.push(initialize);
     }

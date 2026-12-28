@@ -1093,3 +1093,71 @@ const log=[];subject(()=>log.push('early'),()=>log.push('late'));assert.deepEqua
     );
     assert!(source.contains("defineProperty"), "{source}");
 }
+
+#[test]
+fn conditional_temp_evaluates_one_arm_and_preserves_exception_prestate() {
+    let source = compare(
+        body(vec![
+            assign(V0, n("arg2")),
+            Stmt::Try {
+                body: statements(vec![
+                    Stmt::If {
+                        condition: call("arg0", vec![]),
+                        then_body: statements(vec![assign(V0, property(n("arg1"), "a"))]),
+                        else_body: statements(vec![assign(V0, property(n("arg1"), "b"))]),
+                    },
+                    ret(n(V0)),
+                ]),
+                catch: Some(CatchClause {
+                    binding: "err".into(),
+                    body: statements(vec![ret(Expr::Array(vec![n("err"), n(V0)]))]),
+                }),
+                finally: vec![],
+            },
+        ]),
+        r#"
+const marker={}, old={}, log=[];
+const getters={get a(){log.push('a');return 88},get b(){log.push('b');throw marker}};
+assert.equal(subject(()=>{log.push(0);return true},getters,old),88);
+assert.deepEqual(subject(()=>{log.push(1);return false},getters,old),[marker,old]);
+assert.deepEqual(subject(()=>{log.push(2);throw marker},getters,old),[marker,old]);
+assert.deepEqual(log,[0,'a',1,'b',2]);
+"#,
+    );
+    assert!(source.contains('?'), "{source}");
+}
+
+#[test]
+fn conditional_assignment_preserves_function_names_and_detached_callees() {
+    let named = compare(
+        body(vec![
+            Stmt::If {
+                condition: n("arg0"),
+                then_body: statements(vec![assign(ACC, closure(vec![ret(num(1.))]))]),
+                else_body: statements(vec![assign(ACC, closure(vec![ret(num(2.))]))]),
+            },
+            ret(n(ACC)),
+        ]),
+        r#"
+for(const flag of [true,false]){
+    const fn=subject(flag);assert.equal(fn.name,"__abc_acc");assert.equal(fn(),flag?1:2)
+}
+"#,
+    );
+    assert!(named.contains("if ("), "{named}");
+    let detached = compare(
+        body(vec![
+            Stmt::If {
+                condition: n("arg0"),
+                then_body: statements(vec![assign(ACC, property(n("arg1"), "a"))]),
+                else_body: statements(vec![assign(ACC, property(n("arg1"), "b"))]),
+            },
+            ret(call(ACC, vec![])),
+        ]),
+        r#"
+const obj={a(){'use strict';assert.equal(this,undefined);return 1},b(){'use strict';assert.equal(this,undefined);return 2}};
+assert.equal(subject(true,obj),1);assert.equal(subject(false,obj),2);
+"#,
+    );
+    assert!(detached.contains('?'), "{detached}");
+}

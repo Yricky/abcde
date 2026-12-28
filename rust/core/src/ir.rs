@@ -46,6 +46,12 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// Evaluate the condition once, then exactly one of the value arms.
+    Conditional {
+        condition: Box<Expr>,
+        consequent: Box<Expr>,
+        alternate: Box<Expr>,
+    },
     Property {
         object: Box<Expr>,
         key: Box<Expr>,

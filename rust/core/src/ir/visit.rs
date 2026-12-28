@@ -82,6 +82,11 @@ macro_rules! visitor {
                 Expr::FunctionObject { value:v,.. } | Expr::SpreadArray(v) | Expr::Await(v) | Expr::DynamicImport(v) | Expr::Unary { value: v, .. }
                 | Expr::Update { value: v, .. } => visit(v),
                 Expr::Binary { left, right, .. } => { visit(left); visit(right); }
+                Expr::Conditional { condition, consequent, alternate } => {
+                    visit(condition);
+                    visit(consequent);
+                    visit(alternate);
+                }
                 Expr::Property { object, key } => { visit(object); visit(key); }
                 Expr::DefineDataProperty { object, key, value, .. } => {
                     visit(object);

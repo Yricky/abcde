@@ -1046,6 +1046,16 @@ impl<'a> Emitter<'a> {
                     _ => a.expression_binary(SPAN, left, binary_operator(op)?, right),
                 }
             }
+            Expr::Conditional {
+                condition,
+                consequent,
+                alternate,
+            } => a.expression_conditional(
+                SPAN,
+                self.expr(condition)?,
+                self.expr(consequent)?,
+                self.expr(alternate)?,
+            ),
             Expr::Property { object, key } => self.member(object, key)?.into(),
             Expr::DefineDataProperty {
                 object,

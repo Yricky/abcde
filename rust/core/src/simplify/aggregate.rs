@@ -91,9 +91,28 @@ pub(super) fn combine(
     mut allowed: impl Iterator<Item = bool>,
     eligible: &Names,
 ) -> Vec<Statement> {
-    let mut out = Vec::with_capacity(body.len());
+    let mut out: Vec<Statement> = Vec::with_capacity(body.len());
     for mut stmt in body {
-        if allowed.next().unwrap_or(false)
+        let initialize = allowed.next().unwrap_or(false);
+        // This may only become adjacent after the last pass has absorbed
+        // a whole sequence. Return reads an initialized, uncaptured local
+        // and cannot expose its write, even if the literal throws.
+        if let Stmt::Return(Some(Expr::Name(result))) = &stmt.kind
+            && let Some(previous) = out.last_mut()
+            && previous.owner_method == stmt.owner_method
+            && let Stmt::Assign {
+                target: Expr::Name(name),
+                value,
+            } = &mut previous.kind
+            && name == result
+            && eligible.contains(name)
+            && matches!(value, Expr::Array(_) | Expr::Object(_))
+        {
+            previous.kind = Stmt::Return(Some(std::mem::replace(value, Expr::Undefined)));
+            previous.offsets.append(&mut stmt.offsets);
+            continue;
+        }
+        if initialize
             && let Some(previous) = out.last_mut()
             && absorb(previous, &mut stmt, eligible)
         {

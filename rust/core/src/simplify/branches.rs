@@ -112,3 +112,65 @@ pub(super) fn combine(s: &mut Statement) {
         return;
     }
 }
+
+/// Turn an if/else assigning one local into a conditional value. Resolve only
+/// initialized, unshadowed VM locals: assignment resolves the LHS before the
+/// test, and a failed test or arm must leave the previous value untouched.
+pub(super) fn conditional_assignment(s: &mut Statement, eligible: &super::Names) {
+    let Stmt::If {
+        condition,
+        then_body,
+        else_body,
+    } = &mut s.kind
+    else {
+        return;
+    };
+    let ([yes], [no]) = (then_body.as_mut_slice(), else_body.as_mut_slice()) else {
+        return;
+    };
+    let (
+        Stmt::Assign {
+            target: Expr::Name(a),
+            value: left,
+        },
+        Stmt::Assign {
+            target: Expr::Name(b),
+            value: right,
+        },
+    ) = (&mut yes.kind, &mut no.kind)
+    else {
+        return;
+    };
+    if a != b
+        || !eligible.contains(a)
+        || yes.owner_method != s.owner_method
+        || no.owner_method != s.owner_method
+        || super::named_definition(left)
+        || super::named_definition(right)
+        || super::has_update(condition)
+        || super::has_update(left)
+        || super::has_update(right)
+        || expression_size(condition) + expression_size(left) + expression_size(right) >= 64
+    {
+        return;
+    }
+    // Preserve the binding chosen for anonymous functions and classes.
+    // FunctionObject carries its own descriptor and is safe in either arm.
+    let mut test = std::mem::replace(condition, Expr::Undefined);
+    let mut consequent = std::mem::replace(left, Expr::Undefined);
+    let mut alternate = std::mem::replace(right, Expr::Undefined);
+    if matches!(&test, Expr::Unary {op,..} if op == "!") {
+        test = negate(test);
+        std::mem::swap(&mut consequent, &mut alternate);
+    }
+    s.offsets.append(&mut yes.offsets);
+    s.offsets.append(&mut no.offsets);
+    s.kind = Stmt::Assign {
+        target: Expr::name(std::mem::take(a)),
+        value: Expr::Conditional {
+            condition: Box::new(test),
+            consequent: Box::new(consequent),
+            alternate: Box::new(alternate),
+        },
+    };
+}

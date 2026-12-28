@@ -10,7 +10,16 @@ fn private_array_survives_calls_construction_coercion_and_joins() {
     ] {
         let abc = Abc::parse(bytes.to_vec()).unwrap();
         let module = module::decompile(&abc, "&arrayflow&1", &isa).unwrap();
-        for source in [&module.source, &module.simplified_source().unwrap()] {
+        let simplified = module.simplified_source().unwrap();
+        assert!(
+            simplified.contains("arg2 ? arg0.left() : arg0.right()"),
+            "{simplified}"
+        );
+        assert_eq!(simplified.matches("return [").count(), 2, "{simplified}");
+        assert!(!simplified.contains("defineProperty"), "{simplified}");
+        assert!(!simplified.contains("__abc_v"), "{simplified}");
+        assert!(module.source.contains("defineProperty"));
+        for source in [&module.source, &simplified] {
             let script = format!(
                 r#"
 const vm=require("node:vm"),assert=require("node:assert/strict");
