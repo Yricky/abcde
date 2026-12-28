@@ -469,8 +469,7 @@ fn verify_loop(
             "invalid iterator handler snapshot registers"
         );
         let mut saved = BTreeSet::new();
-        for pos in body..user_end {
-            let i = &ins[pos];
+        for (pos, i) in ins.iter().enumerate().take(user_end).skip(body) {
             if i.name == "nop" {
                 continue;
             }
