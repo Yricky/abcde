@@ -166,10 +166,7 @@ fn collapse(stmts: &[Statement], eligible: &Names, flags: &Names) -> Option<Vec<
         return None;
     }
     let mut result = inner.clone();
-    let identity = catch.as_ref().is_some_and(|c| {
-        matches!(c.body.as_slice(),
-        [Statement {kind:Stmt::Throw(Expr::Name(n)),..}] if n==&c.binding)
-    });
+    let identity = catch.as_ref().is_some_and(identity_rethrow);
     result.kind = Stmt::Try {
         body: protected.clone(),
         catch: if identity { None } else { catch.clone() },
@@ -210,4 +207,43 @@ pub(super) fn recover(body: &mut Vec<Statement>, eligible: &Names, flags: &Names
             break;
         }
     }
+}
+
+fn identity_rethrow(catch: &crate::ir::CatchClause) -> bool {
+    matches!(catch.body.as_slice(),
+        [Statement { kind: Stmt::Throw(Expr::Name(n)), .. }] if n == &catch.binding)
+}
+
+/// Run after recovering finally, so its own identity catch is available
+/// for the completion proof. Never flatten a declaration into a new scope
+/// or expose a leading string expression as a function directive.
+pub(super) fn remove_identity_rethrows(stmts: &mut Vec<Statement>) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut stmt in stmts.drain(..) {
+        super::bodies(&mut stmt.kind, &mut remove_identity_rethrows);
+        if let Stmt::Try {
+            body,
+            catch: Some(catch),
+            finally,
+        } = &mut stmt.kind
+            && finally.is_empty()
+            && identity_rethrow(catch)
+            && catch.body[0].owner_method == stmt.owner_method
+            && !body.is_empty()
+            && body.iter().all(|s| {
+                s.owner_method == stmt.owner_method
+                    && !matches!(s.kind, Stmt::Let { .. } | Stmt::Expr(Expr::String(_)))
+            })
+        {
+            let first = &mut body[0].offsets;
+            first.append(&mut stmt.offsets);
+            first.append(&mut catch.body[0].offsets);
+            first.sort_unstable();
+            first.dedup();
+            out.append(body);
+        } else {
+            out.push(stmt);
+        }
+    }
+    *stmts = out;
 }

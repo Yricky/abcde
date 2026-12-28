@@ -343,6 +343,9 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
         finally::recover(body, &removable, &flags);
         removable.extend(flags);
     }
+    if structured {
+        finally::remove_identity_rethrows(body);
+    }
     let mut used = Names::new();
     read_body(body, &mut used);
     written(body, &mut used);

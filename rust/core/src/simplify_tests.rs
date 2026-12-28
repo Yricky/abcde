@@ -1378,3 +1378,58 @@ fn shared_tail_marker_needs_exactly_one_adjacent_producer_and_consumer() {
     branches::remove_join_markers(&mut captured);
     assert_eq!(captured, original);
 }
+
+#[test]
+fn identity_rethrow_only_flattens_a_scope_free_block_and_retains_pcs() {
+    let identity = |body: Vec<Statement>| Stmt::Try {
+        body,
+        catch: Some(CatchClause {
+            binding: "caught".into(),
+            body: vec![Statement::at(58, Stmt::Throw(n("caught")))],
+        }),
+        finally: vec![],
+    };
+    let input = body(vec![
+        identity(vec![Statement::at(13, Stmt::Expr(call("arg0", vec![])))]),
+        ret(n("arg1")),
+    ]);
+    let source = compare(
+        input.clone(),
+        r#"
+const value={};
+assert.equal(subject(()=>{},value),value);
+for(const x of [value,null,undefined,Symbol()])assert.throws(()=>subject(()=>{throw x}),e=>x===e);
+"#,
+    );
+    assert!(!source.contains("catch"), "{source}");
+    let simple = simplify(&input);
+    assert_eq!(simple[0].offsets, [0, 13, 58]);
+    assert!(matches!(input[3].kind, Stmt::Try { .. }));
+    for body in [
+        statements(vec![Stmt::Let {
+            name: "x".into(),
+            value: Some(num(1.)),
+        }]),
+        statements(vec![Stmt::Expr(Expr::String("use strict".into()))]),
+        statements(vec![Stmt::Expr(call("eval", vec![n("arg0")]))]),
+    ] {
+        let output = simplify(&statements(vec![identity(body)]));
+        assert!(matches!(output[0].kind, Stmt::Try { .. }));
+    }
+    let mut observed = identity(statements(vec![Stmt::Throw(n("arg0"))]));
+    if let Stmt::Try { catch: Some(c), .. } = &mut observed {
+        c.body.insert(
+            0,
+            Statement::at(39, Stmt::Expr(call("arg1", vec![n("caught")]))),
+        );
+    }
+    let output = compare(
+        body(vec![observed]),
+        r#"
+const marker={},log=[];
+assert.throws(()=>subject(marker,x=>log.push(x)),e=>e===marker);
+assert.deepEqual(log,[marker]);
+"#,
+    );
+    assert!(output.contains("catch"));
+}
