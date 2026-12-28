@@ -1,4 +1,5 @@
 //! Lexical recovery with explicit allocation identities supplied by a defining parent.
+mod renewal;
 use crate::{
     abc::{Abc, Code, Method},
     cfg::Graph,
@@ -7,6 +8,7 @@ use crate::{
     metadata::Literal,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub(crate) use renewal::Renewals;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -282,7 +284,9 @@ impl Capture {
             frames: state.frames.clone(),
         };
         for frame in capture.frames.iter_mut().filter(|f| f.owner == owner) {
-            frame.iteration_pc = scopes.get(&frame.site).map(|scope| scope.head);
+            if let Some(scope) = scopes.get(&frame.site) {
+                frame.iteration_pc = Some(scope.head);
+            }
         }
         if let Some(frame) = capture.frames.last_mut().filter(|f| f.owner == owner) {
             for (&slot, &pc) in &stores.lexical {
@@ -391,6 +395,52 @@ impl Recovery {
         (outer, scoped)
     }
 
+    /// Place the binding at the loop header, before any condition read
+    /// or closure creation. Initial and increment stores target the carrier.
+    pub(crate) fn install_renewals(
+        &self,
+        owner: u32,
+        renewals: &Renewals,
+        declarations: &mut [Statement],
+    ) -> Result<BTreeMap<u32, Vec<Statement>>> {
+        let mut heads = BTreeMap::<u32, Vec<Statement>>::new();
+        for frame in renewals.iter() {
+            let mut names = BTreeSet::new();
+            for s in self
+                .slots
+                .iter()
+                .filter(|s| s.owner_method == owner && s.environment_offset == frame.first)
+            {
+                ensure!(
+                    s.initialized_binding.is_none(),
+                    "unsupported_loop_capture: deferred counted slot"
+                );
+                names.insert(&s.binding);
+            }
+            for decl in &mut *declarations {
+                if let Stmt::Let { name, value: None } = &mut decl.kind
+                    && names.remove(name)
+                {
+                    let binding = std::mem::replace(name, carry(name));
+                    let mut local = Statement::at(
+                        frame.first,
+                        Stmt::Let {
+                            name: binding,
+                            value: Some(Expr::name(name.as_str())),
+                        },
+                    );
+                    local.offsets.push(frame.next);
+                    heads.entry(frame.head).or_default().push(local);
+                }
+            }
+            ensure!(
+                names.is_empty(),
+                "unsupported_loop_capture: missing counted slot"
+            );
+        }
+        Ok(heads)
+    }
+
     pub(crate) fn certify_receiver(
         &mut self,
         owner: u32,
@@ -467,6 +517,7 @@ pub fn recover_with_capture(
             graph,
             layout: &layout,
             scopes: &scopes,
+            renewals: &Renewals::default(),
         },
     )?;
     result.declarations = result.declarations_by_scope(method.offset, &scopes).0;
@@ -479,9 +530,25 @@ pub(crate) struct Control<'a> {
     pub graph: &'a Graph,
     pub layout: &'a crate::exception::ExceptionLayout,
     pub scopes: &'a BTreeMap<u32, crate::iteration::IterationScope>,
+    pub renewals: &'a Renewals,
 }
 
 impl Control<'_> {
+    fn check_capture(&self, owner: u32, state: &State) -> Result<()> {
+        for frame in state
+            .frames
+            .iter()
+            .filter(|f| f.owner == owner && self.renewals.get(f.site).is_some())
+        {
+            ensure!(
+                frame.slots.len() == frame.size as usize
+                    && frame.slots.values().all(|v| *v == VALUE),
+                "unsupported_loop_capture: counted loop captures an uninitialized slot"
+            );
+        }
+        Ok(())
+    }
+
     fn check_entry(&self, owner: u32, state: &State, pc: u32) -> Result<()> {
         if !self.scopes.is_empty() {
             for frame in &state.frames {
@@ -510,13 +577,17 @@ pub(crate) fn recover_with_capture_layout(
         graph,
         layout,
         scopes,
+        renewals,
     } = control;
     let mut result = Recovery::default();
     if !instructions.iter().any(|i| relevant(&i.name)) {
         return Ok(result);
     }
     let code = method.code.as_ref().context("no code")?;
-    let guarded_loads = guarded_deferred_loads(Some(code), layout, instructions)?;
+    let facts = StepFacts {
+        guarded_loads: guarded_deferred_loads(Some(code), layout, instructions)?,
+        renewals,
+    };
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -565,7 +636,7 @@ pub(crate) fn recover_with_capture_layout(
                 &mut state,
                 false,
                 &mut BTreeSet::new(),
-                &guarded_loads,
+                &facts,
             )
             .with_context(|| format!("lexical_analysis at 0x{:x}", i.offset))?;
         }
@@ -610,6 +681,7 @@ pub(crate) fn recover_with_capture_layout(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer"
             ) {
+                control.check_capture(method.offset, &state)?;
                 let stores = crate::bindings::HoistedStores::scan(
                     &instructions[pos..block.instructions.end],
                     &mut hoist_budget,
@@ -622,7 +694,9 @@ pub(crate) fn recover_with_capture_layout(
             if name == "stlexvar" && state.acc != VALUE {
                 let frame =
                     state.frame(u32::try_from(i.operand(0)?)?, u32::try_from(i.operand(1)?)?)?;
-                internal_stores.insert((frame.owner, frame.site));
+                if frame.owner != method.offset || !renewals.private_restore(frame.site, i.offset) {
+                    internal_stores.insert((frame.owner, frame.site));
+                }
             }
             if let Some(statements) = step(
                 method.offset,
@@ -631,7 +705,7 @@ pub(crate) fn recover_with_capture_layout(
                 &mut state,
                 true,
                 &mut bindings,
-                &guarded_loads,
+                &facts,
             )
             .with_context(|| format!("lexical_recovery at 0x{:x}", i.offset))?
             {
@@ -753,6 +827,10 @@ pub(crate) fn recover_with_capture_layout(
     Ok(result)
 }
 
+fn carry(name: &str) -> String {
+    format!("{name}_next")
+}
+
 fn slot_name(owner: u32, site: u32, slot: u32) -> String {
     format!("__abc_lex_{owner:x}_{site:x}_{slot}")
 }
@@ -833,6 +911,11 @@ fn native_tdz() -> Expr {
     )
 }
 
+struct StepFacts<'a> {
+    guarded_loads: BTreeSet<u32>,
+    renewals: &'a Renewals,
+}
+
 fn step(
     owner: u32,
     code: &Code,
@@ -840,7 +923,7 @@ fn step(
     state: &mut State,
     validate: bool,
     bindings: &mut BTreeSet<(u32, u32, u32)>,
-    guarded_loads: &BTreeSet<u32>,
+    facts: &StepFacts<'_>,
 ) -> Result<Option<Vec<Statement>>> {
     for operand in &i.operands {
         if operand.kind == OperandKind::Register {
@@ -861,6 +944,7 @@ fn step(
     match name {
         "newlexenv" | "newlexenvwithname" => {
             let size = index(0)?;
+            let site = facts.renewals.canonical(i.offset);
             ensure!(
                 size <= 65_536 && state.frames.len() < 256,
                 "lexical environment size/depth limit"
@@ -869,13 +953,13 @@ fn step(
                 !state
                     .frames
                     .iter()
-                    .any(|f| f.owner == owner && f.site == i.offset),
+                    .any(|f| f.owner == owner && f.site == site),
                 "unbounded_lexical_stack: allocation reenters before pop"
             );
             state.frames.push(Frame {
                 owner,
-                site: i.offset,
-                iteration_pc: None,
+                site,
+                iteration_pc: facts.renewals.get(site).map(|f| f.head),
                 size,
                 slots: BTreeMap::new(),
                 before_call: BTreeMap::new(),
@@ -907,6 +991,19 @@ fn step(
             );
             let site = frame.site;
             let frame_owner = frame.owner;
+            let binding = || {
+                let name = slot_name(frame_owner, site, slot);
+                if frame_owner == owner
+                    && facts
+                        .renewals
+                        .get(site)
+                        .is_some_and(|f| !(f.head..f.next).contains(&i.offset))
+                {
+                    carry(&name)
+                } else {
+                    name
+                }
+            };
             if validate && frame_owner != owner {
                 ensure!(
                     name != "stlexvar" || value == VALUE,
@@ -915,18 +1012,26 @@ fn step(
             }
             if name == "ldlexvar" {
                 let mut kind = frame.slots.get(&slot).copied().unwrap_or(HOLE);
+                ensure!(
+                    !validate
+                        || frame_owner != owner
+                        || kind == VALUE
+                        || !facts.renewals.reads_in_body(site, i.offset),
+                    "unsupported_loop_capture: read before initialization in counted loop"
+                );
                 // Never remove a recovered guard or promote the owner's state.
                 if frame_owner != owner
                     && kind & !(HOLE | VALUE) == 0
                     && frame.before_call.contains_key(&slot)
-                    && !guarded_loads.contains(&i.offset)
+                    && !facts.guarded_loads.contains(&i.offset)
                 {
                     kind = VALUE;
                 }
                 if frame_owner != owner && kind != VALUE {
                     ensure!(
                         !validate
-                            || (kind & !(HOLE | VALUE) == 0 && guarded_loads.contains(&i.offset)),
+                            || (kind & !(HOLE | VALUE) == 0
+                                && facts.guarded_loads.contains(&i.offset)),
                         "unsupported_capture_initialization: deferred outer read needs an immediate effect-free TDZ guard with equivalent exception dispatch"
                     );
                     // This is a runtime check, never a claim that creation initialized
@@ -949,7 +1054,7 @@ fn step(
                             i.offset,
                             Stmt::Assign {
                                 target: Expr::name(ACC),
-                                value: Expr::name(slot_name(frame_owner, site, slot)),
+                                value: Expr::name(binding()),
                             },
                         ),
                     ]));
@@ -957,10 +1062,7 @@ fn step(
                 state.acc = kind;
                 if kind == VALUE {
                     bindings.insert((frame_owner, site, slot));
-                    return Ok(assign(
-                        Expr::name(ACC),
-                        Expr::name(slot_name(frame_owner, site, slot)),
-                    ));
+                    return Ok(assign(Expr::name(ACC), Expr::name(binding())));
                 }
             } else {
                 let was_initialized = frame.slots.get(&slot).copied().unwrap_or(HOLE) == VALUE;
@@ -970,7 +1072,7 @@ fn step(
                     let mut statements = vec![Statement::at(
                         i.offset,
                         Stmt::Assign {
-                            target: Expr::name(slot_name(frame_owner, site, slot)),
+                            target: Expr::name(binding()),
                             value: Expr::name(ACC),
                         },
                     )];
@@ -1100,8 +1202,8 @@ fn step(
 pub struct CaptureEnvironment {
     pub owner_method: u32,
     pub allocation_pc: u32,
-    /// A static allocation in a verified for-of body represents a fresh
-    /// shared environment on each visit to this iterator.
+    /// A fresh shared environment per iteration. The PC identifies the
+    /// iterator acquisition or a counted loop's condition block.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iteration_pc: Option<u32>,
     pub size: u32,
@@ -1145,9 +1247,13 @@ pub(crate) fn discover(
         graph,
         layout,
         scopes,
+        renewals,
     } = control;
     let code = method.code.as_ref().context("no code")?;
-    let guarded_loads = guarded_deferred_loads(Some(code), layout, instructions)?;
+    let facts = StepFacts {
+        guarded_loads: guarded_deferred_loads(Some(code), layout, instructions)?,
+        renewals,
+    };
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -1232,7 +1338,7 @@ pub(crate) fn discover(
             &mut state.lexical,
             true,
             &mut BTreeSet::new(),
-            &guarded_loads,
+            &facts,
         )?;
         Ok(())
     };
@@ -1306,7 +1412,9 @@ pub(crate) fn discover(
                 let f = state
                     .lexical
                     .frame(u32::try_from(i.operand(0)?)?, u32::try_from(i.operand(1)?)?)?;
-                unsafe_environments.insert((f.owner, f.site));
+                if f.owner != method.offset || !renewals.private_restore(f.site, i.offset) {
+                    unsafe_environments.insert((f.owner, f.site));
+                }
             }
             if name == "stmodulevar" && state.lexical.acc != VALUE {
                 unsafe_module_slots.insert(u32::try_from(i.operand(0)?)?);
@@ -1323,6 +1431,7 @@ pub(crate) fn discover(
                     &instructions[pos..block.instructions.end],
                     &mut hoist_budget,
                 )?;
+                control.check_capture(method.offset, &state.lexical)?;
                 let child_capture =
                     Capture::at_creation(&state.lexical, method.offset, &stores, scopes);
                 let child_module = module.child(method.offset, &state.initialized, &stores);

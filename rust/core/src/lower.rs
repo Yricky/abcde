@@ -346,6 +346,7 @@ fn lower_inner(
     let mut dead_copies = dead_hidden_copies(code, instructions)?;
     dead_copies.extend(rest.elided);
     let scopes = iterations.scopes(instructions, &layout);
+    let renewals = crate::lexical::Renewals::verify(code, instructions, &layout);
     let mut lexical = crate::lexical::recover_with_capture_layout(
         abc,
         method,
@@ -355,6 +356,7 @@ fn lower_inner(
             graph: &graph,
             layout: &layout,
             scopes: &scopes,
+            renewals: &renewals,
         },
     )?;
     lexical.certify_receiver(
@@ -808,6 +810,19 @@ fn lower_inner(
         });
     }
     let (mut declarations, scoped) = lexical.declarations_by_scope(method.offset, &scopes);
+    let mut heads = lexical.install_renewals(method.offset, &renewals, &mut declarations)?;
+    if !heads.is_empty() {
+        for (block, lowered) in graph.blocks.iter().zip(&mut blocks) {
+            if let Some(mut locals) = heads.remove(&block.offset) {
+                locals.append(&mut lowered.statements);
+                lowered.statements = locals;
+            }
+        }
+        ensure!(
+            heads.is_empty(),
+            "unsupported_loop_capture: missing counted header"
+        );
+    }
     let mut state_machine = false;
     let (pcs, source_layout) = if iterations.is_empty() {
         (graph.blocks.iter().map(|b| b.offset).collect(), &layout)

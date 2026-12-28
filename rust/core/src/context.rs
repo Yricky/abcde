@@ -638,6 +638,7 @@ impl ContextIndex {
                     completions.normalize(instructions.to_mut());
                 }
                 let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
+                let renewals = crate::lexical::Renewals::verify(code, &instructions, &layout);
                 crate::lexical::discover(
                     method,
                     &instructions,
@@ -645,6 +646,7 @@ impl ContextIndex {
                         graph: &graph,
                         layout: &layout,
                         scopes: &scopes,
+                        renewals: &renewals,
                     },
                     &parent.capture,
                     &module,
