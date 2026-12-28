@@ -67,7 +67,6 @@ pub(crate) fn is_async_analysis_limit(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
 
     #[test]
     fn typed_budget_markers_survive_context_and_preserve_messages() {
