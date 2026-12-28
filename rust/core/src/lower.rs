@@ -1,6 +1,7 @@
 //! Conservative VM lowering. Unsupported semantics are errors, never comments or stub calls.
 mod exception;
 mod iteration;
+mod receiver;
 mod region;
 mod rest;
 mod spread;
@@ -327,6 +328,7 @@ fn lower_inner(
     }
     let instructions = normalized.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
+    let receiver = receiver::reused_by_local(method, code, instructions, role);
     let rest = rest::verify(
         code,
         instructions,
@@ -743,6 +745,21 @@ fn lower_inner(
                 statements.extend(items.clone());
                 continue;
             }
+            if receiver && crate::flow::writes_register(ins, i64::from(code.num_vregs) + 2) {
+                let value = if ins.name == "sta" {
+                    Expr::name(ACC)
+                } else {
+                    reg_in_role(code, ins.operand(1)?, role)?
+                };
+                statements.push(Statement::at(
+                    ins.offset,
+                    Stmt::Assign {
+                        target: Expr::name(receiver::LOCAL),
+                        value,
+                    },
+                ));
+                continue;
+            }
             if !is_jump(&ins.name) && !is_exit(&ins.name) {
                 let mut items = lower_instruction(
                     abc,
@@ -821,6 +838,9 @@ fn lower_inner(
     if layout.regions.is_empty() {
         simplify(&mut body);
     }
+    if receiver {
+        receiver::rewrite(&mut body);
+    }
     let mut names = BTreeSet::new();
     LocalNames(&mut names).visit_body(&body);
     let mut declarations = lexical.declarations;
@@ -855,6 +875,12 @@ fn lower_inner(
         if name == ACC || name.starts_with("__abc_v") || name.starts_with("__abc_pending_") {
             declarations.push(Statement::synthetic(Stmt::Let { name, value: None }));
         }
+    }
+    if receiver {
+        declarations.push(Statement::synthetic(Stmt::Let {
+            name: receiver::LOCAL.into(),
+            value: Some(Expr::This),
+        }));
     }
     declarations.extend(body);
     SetOwner(method.offset).visit_body(&mut declarations);
