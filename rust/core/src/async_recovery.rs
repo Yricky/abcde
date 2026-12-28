@@ -8,6 +8,7 @@
 //! throws that value only for rejection. Native await has the same suspension
 //! and rejection behavior. Its earlier throw is safe only when catch dispatch
 //! agrees and the skipped result/mode saves are unobservable to user handlers.
+mod carrier;
 use crate::{
     abc::Method,
     exception::ExceptionLayout,
@@ -240,7 +241,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
 
     let body = &instructions[enter + 2..handler];
     let reject_carrier = reject.operand(0)?;
-    let mut copies = std::collections::BTreeSet::new();
+    let mut carrier_proof = carrier::Proof::default();
     if reject_carrier != carrier {
         ensure!(
             (0..i64::from(code.num_vregs)).contains(&reject_carrier)
@@ -250,32 +251,21 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "pc 0x{:x}: invalid reject carrier alias",
             region.handler
         );
-        // O2 dedicates a second register to the outer reject handler. Its
-        // first copy must dominate every possible throw and branch. The copy
-        // may be refreshed, never read by the body or clobbered on any path.
-        for i in body {
-            if i.name == "mov" && i.operand(0)? == reject_carrier && i.operand(1)? == carrier {
-                copies.insert(i.offset);
-                continue;
-            }
-            ensure!(
-                !reads_register(i, reject_carrier, register_limit)?
-                    && !writes_register(i, reject_carrier),
-                "pc 0x{:x}: reject carrier alias escapes or is overwritten",
-                i.offset
-            );
-            ensure!(
-                !copies.is_empty()
-                    || matches!(
-                        i.name.as_str(),
-                        "ldai" | "lda" | "sta" | "mov" | "nop" | "ldundefined" | "fldai"
-                    ),
-                "pc 0x{:x}: reject carrier alias is not definitely initialized",
-                i.offset
-            );
-        }
-        ensure!(!copies.is_empty(), "missing reject carrier copy");
+        carrier_proof = carrier::copies(
+            body,
+            &layout,
+            carrier,
+            reject_carrier,
+            region.handler,
+            code.num_vregs,
+            register_limit,
+        )?;
+        ensure!(
+            !carrier_proof.removed.is_empty(),
+            "missing reject carrier copy"
+        );
     }
+    let copies = carrier_proof.removed;
     ensure!(
         layout
             .regions
@@ -295,17 +285,18 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         if i.name != "asyncfunctionawaituncaught" {
             continue;
         }
-        // Some optimized reject paths refresh the carrier immediately
-        // before reloading and throwing the awaited exception.
-        let extra = usize::from(
-            instructions
-                .get(index + 11)
-                .is_some_and(|i| copies.contains(&i.offset)),
-        );
-        let len = 13 + extra;
-        let tail = instructions[..handler]
-            .get(index..=index + len)
-            .context("truncated await protocol")?;
+        let mut cursor = index;
+        let mut positions_in_tail = [0usize; 13];
+        for pos in &mut positions_in_tail {
+            while cursor < handler && instructions[cursor].name == "mov" {
+                cursor += 1;
+            }
+            ensure!(cursor < handler, "truncated await protocol");
+            *pos = cursor;
+            cursor += 1;
+        }
+        let span = &instructions[index..cursor];
+        let tail = positions_in_tail.map(|pos| &instructions[pos]);
         let names = [
             "asyncfunctionawaituncaught",
             "suspendgenerator",
@@ -322,16 +313,14 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "throw",
         ];
         ensure!(
-            tail[..11]
-                .iter()
-                .chain(&tail[11 + extra..len])
+            tail.iter()
                 .zip(names)
                 .enumerate()
                 .all(|(j, (i, n))| i.name == n || (j == 8 && i.name == "lda")),
             "pc 0x{:x}: unrecognized await/resume protocol",
             i.offset
         );
-        let continuation = crate::cfg::jump_target(&tail[10])?;
+        let continuation = crate::cfg::jump_target(tail[10])?;
         let result = tail[4].operand(0)?;
         let mode = tail[7].operand(0)?;
         ensure!(
@@ -345,9 +334,9 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 && result < i64::from(code.num_vregs)
                 && mode >= 0
                 && mode < i64::from(code.num_vregs)
-                && is_one(&tail[8], instructions, &layout)?
+                && is_one(tail[8], instructions, &layout)?
                 && tail[9].operand(1)? == mode
-                && tail[11 + extra].operand(0)? == result
+                && tail[11].operand(0)? == result
                 && continuation >= body[0].offset
                 && continuation < region.handler
                 && positions
@@ -356,11 +345,23 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "pc 0x{:x}: malformed await carrier, result or resume mode",
             i.offset
         );
+        // Extra local copies are admissible only if the very same
+        // snapshots were already committed on every entry to the await.
+        // Neither the source nor the destination can be a resume scratch.
+        if span.len() != tail.len() {
+            carrier::verify_refreshes(
+                instructions,
+                &layout,
+                index,
+                span,
+                &copies,
+                [carrier, result, mode],
+                code.num_vregs,
+            )?;
+        }
         let dispatch = layout.dispatch(i.offset);
         ensure!(
-            tail[..len]
-                .iter()
-                .all(|i| layout.dispatch(i.offset) == dispatch),
+            span.iter().all(|i| layout.dispatch(i.offset) == dispatch),
             "pc 0x{:x}: await and resume rejection have different catch dispatch",
             i.offset
         );
@@ -402,29 +403,32 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             i.offset
         );
         awaits.push(i.offset);
-        for j in 0..len {
-            protocol.insert(tail[j].offset);
+        for (j, raw) in span.iter().enumerate() {
+            protocol.insert(raw.offset);
             normalized[index + j].name = "nop".into();
             normalized[index + j].operands.clear();
             normalized[index + j].acc = AccEffect::None;
         }
         normalized[index].name = "async.await".into();
         normalized[index].acc = AccEffect::ReadWrite;
-        normalized[index + 4] = tail[4].clone(); // fulfilled resume result
-        normalized[index + 9].name = "ldfalse".into(); // eq(mode, THROW) on fulfillment
-        normalized[index + 9].acc = AccEffect::Write;
-        if continuation != tail[len].offset {
+        normalized[positions_in_tail[4]] = tail[4].clone(); // fulfilled resume result
+        normalized[positions_in_tail[9]].name = "ldfalse".into(); // eq(mode, THROW) on fulfillment
+        normalized[positions_in_tail[9]].acc = AccEffect::Write;
+        if instructions
+            .get(cursor)
+            .is_none_or(|next| continuation != next.offset)
+        {
             // O2 can share an epilogue or jump back to a loop test.
             // A successful native await unconditionally takes the original
             // fulfillment edge. A rejection still throws at the await PC.
             // Put the edge at the last protocol PC. Otherwise the
             // removed rejection arm leaves a dead fallthrough predecessor
             // of the next user block inside a protected region.
-            let branch = &tail[10];
-            let last = &tail[len - 1];
+            let branch = tail[10];
+            let last = tail[12];
             let mut displacement = branch.operands.last().context("resume branch")?.clone();
             displacement.value = i64::from(continuation) - i64::from(last.offset);
-            normalized[index + len - 1] = Instruction {
+            normalized[positions_in_tail[12]] = Instruction {
                 name: "jmp".into(),
                 acc: AccEffect::None,
                 operands: vec![displacement],
@@ -433,15 +437,39 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             resume_edges.push((branch.offset, continuation));
         }
     }
-    // Check all targets after collecting the protocols, including later
-    // awaits and jumps back into the current or an earlier resume sequence.
+    let mut resolves = Vec::new();
+    let mut paired_returns = std::collections::BTreeSet::new();
+    for (index, i) in body
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.name == "asyncfunctionresolve")
+    {
+        let end = body[index + 1..]
+            .iter()
+            .position(|j| !copies.contains(&j.offset))
+            .map(|delta| index + 1 + delta)
+            .context("missing return after resolve")?;
+        ensure!(
+            body[end].name == "return"
+                && if reject_carrier == carrier {
+                    i.operand(0)? == carrier
+                } else {
+                    carrier_proof.resolves.contains(&i.offset)
+                },
+            "pc 0x{:x}: resolve must use carrier and immediately return",
+            i.offset
+        );
+        protocol.extend(body[index + 1..end].iter().map(|i| i.offset));
+        paired_returns.insert(body[end].offset);
+        resolves.push(i.offset);
+    }
+    // Check targets after collecting both the await and resolve protocols.
     for (pc, target) in resume_edges {
         ensure!(
             !protocol.contains(&target) || awaits.contains(&target),
             "pc 0x{pc:x}: fulfillment enters removed protocol"
         );
     }
-    let mut resolves = Vec::new();
     for (index, i) in body.iter().enumerate() {
         let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
         ensure!(
@@ -454,12 +482,6 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             continue;
         }
         if name == "asyncfunctionresolve" {
-            ensure!(
-                i.operand(0)? == carrier && body.get(index + 1).is_some_and(|i| i.name == "return"),
-                "pc 0x{:x}: resolve must use carrier and immediately return",
-                i.offset
-            );
-            resolves.push(i.offset);
             continue;
         }
         ensure!(
@@ -475,7 +497,10 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             name
         );
         ensure!(
-            !reads_register(i, carrier, register_limit)? && !writes_register(i, carrier),
+            carrier_proof.ordinary.contains(&i.offset)
+                || (!reads_register(i, carrier, register_limit)?
+                    && (!writes_register(i, carrier)
+                        || (reject_carrier != carrier && matches!(name, "sta" | "mov")))),
             "pc 0x{:x}: carrier escapes or is overwritten",
             i.offset
         );
@@ -494,7 +519,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         }
         if name == "return" {
             ensure!(
-                index > 0 && body[index - 1].name == "asyncfunctionresolve",
+                paired_returns.contains(&i.offset),
                 "pc 0x{:x}: unresolved return",
                 i.offset
             );
@@ -556,9 +581,10 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
     let removed_offsets: Vec<_> = [enter_instruction.offset, save.offset]
         .into_iter()
         .chain(resolves.iter().copied())
-        .chain(copies.iter().copied().filter(|pc| !protocol.contains(pc)))
+        .chain(copies.iter().copied())
         .chain(protocol.iter().copied().filter(|pc| {
-            !awaits.contains(pc)
+            !copies.contains(pc)
+                && !awaits.contains(pc)
                 && positions
                     .get(pc)
                     .is_some_and(|&n| normalized[n].name == "nop")
