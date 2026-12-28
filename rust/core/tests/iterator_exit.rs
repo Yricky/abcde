@@ -176,3 +176,89 @@ fn mutated_completion_dataflow_and_external_entries_are_rejected() {
         assert!(abcde::decompile_decoded(&abc, method, &changed).is_err());
     }
 }
+
+#[test]
+fn each_early_exit_closes_once_and_preserves_the_other_body_arms() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/iterator-multi/o0.abc").as_slice(),
+        include_bytes!("fixtures/iterator-multi/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&iterator_multi&1", &isa).unwrap();
+        let index = Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js = format!(
+                r#"
+const assert = require('node:assert/strict'), vm = require('node:vm');
+async function load(text) {{
+    const m = new vm.SourceTextModule(text);
+    await m.link(() => assert.fail()); await m.evaluate(); return m.namespace;
+}}
+function observe(fn,a,b,fail) {{
+    const log=[], body={{}}, close={{}};
+    function* items() {{
+        try {{yield 1;yield 2;yield 3; log.push('exhausted')}}
+        finally {{log.push('closed'); if(fail) throw close}}
+    }}
+    const check=(label,n)=>v=>{{log.push([label,v]); if (n===-1) throw body;return n===v}};
+    try {{
+        const value = fn(items(), check('a',a), check('b',b), check('c',0));
+        return [log,'ok',value];
+    }} catch(e) {{
+        if(e===body) return [log,'body'];
+        if(e===close) return [log,'close'];
+        throw e;
+    }}
+}}
+(async()=>{{
+    const orig=await load({}),out=await load({});
+    for(const name of Object.keys(orig))
+        for(const a of [-1,0,1,2,3]) for(const b of [-1,0,1,2,3]) for(const fail of [false,true])
+            assert.deepEqual(observe(out[name],a,b,fail),observe(orig[name],a,b,fail));
+}})().catch(e=>{{console.error(e);process.exitCode=1}});
+"#,
+                serde_json::to_string(include_str!("fixtures/iterator-multi/source.js")).unwrap(),
+                serde_json::to_string(&source).unwrap()
+            );
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &js])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn one_corrupt_inline_exit_invalidates_the_whole_loop() {
+    let abc = Abc::parse(include_bytes!("fixtures/iterator-multi/o2.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let m = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#choose"))
+        .unwrap();
+    let code = m.code.as_ref().unwrap().decode(&isa).unwrap();
+    assert!(abcde::decompile_decoded(&abc, m, &code).is_ok());
+    for pc in [0x40, 0x94, 0xa7, 0xf4] {
+        let mut mutated = code.clone();
+        let i = mutated.iter_mut().find(|i| i.offset == pc).unwrap();
+        match pc {
+            0x40 => i.operands[0].value = 0x54 - 0x40, // jump into first close
+            0xa7 => i.operands[0].value = 0xbf - 0xa7, // jump into second
+            0x94 => i.name = "callarg0".into(),        // do not erase a dead side effect
+            _ => i.operands[0].value = 1,              // check saved value instead of result
+        }
+        let error = abcde::decompile_decoded(&abc, m, &mutated).err().unwrap();
+        assert!(format!("{error:#}").contains("getiterator"), "{error:#}");
+    }
+}

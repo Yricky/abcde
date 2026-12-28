@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use completion::{Completion, Exit, Protocol};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Iterations {
@@ -32,7 +32,7 @@ struct Loop {
     value_pc: u32,
     store_pc: u32,
     offsets: Vec<u32>,
-    completion: Option<Completion>,
+    completions: Vec<Completion>,
 }
 
 impl Iterations {
@@ -46,7 +46,7 @@ impl Iterations {
     /// internal comparison for a user operation.
     pub(super) fn hide_completion_sentinels(&self, instructions: &mut [Instruction]) {
         for info in &self.loops {
-            if let Some(c) = &info.completion {
+            for c in &info.completions {
                 for i in &mut instructions[c.start..c.end] {
                     if i.name == "ldhole" {
                         i.name = "ldundefined".into();
@@ -102,7 +102,7 @@ impl Iterations {
                         return false;
                     }
                     !result.loops.iter().any(|l| {
-                        l.completion.as_ref().is_some_and(|c| {
+                        l.completions.iter().any(|c| {
                             let body = ins[l.body].offset;
                             (r.start == body && p.start == c.close_pc)
                                 || (p.start == body && r.start == c.close_pc)
@@ -116,7 +116,7 @@ impl Iterations {
                 if result.loops.iter().any(|l| {
                     r.start == ins[l.body].offset
                         || r.start == ins[l.close].offset
-                        || l.completion.as_ref().is_some_and(|c| r.start == c.close_pc)
+                        || l.completions.iter().any(|c| r.start == c.close_pc)
                 }) {
                     continue;
                 }
@@ -187,22 +187,34 @@ impl Iterations {
                 ),
             ];
             let test = find(info.test);
-            let finish = info.completion.as_ref().map(|c| find(c.start));
-            let count = finish.map_or(end, |i| i + 1) - first;
+            // An inline completion may sit between two user arms. Keep
+            // the first block (which may have a user prefix) and remap
+            // all ordinary edges around the proven private instructions.
+            let mut arms = BTreeMap::new();
+            let mut skip = BTreeSet::new();
+            for c in &info.completions {
+                let head = find(c.start);
+                let after = find(c.end);
+                ensure!(
+                    head < after && graph.blocks[after].instructions.start == c.end,
+                    "inline close CFG boundary mismatch"
+                );
+                arms.insert(head, c);
+                skip.extend(head + 1..after);
+            }
+            let kept: Vec<_> = (first..end).filter(|i| !skip.contains(i)).collect();
             let compact = |target: usize| -> Result<usize> {
                 if target == end || target == test {
-                    return Ok(count);
+                    return Ok(kept.len());
                 }
-                ensure!(
-                    (first..first + count).contains(&target),
-                    "external iterator body successor"
-                );
-                Ok(target - first)
+                kept.binary_search(&target)
+                    .ok()
+                    .context("external iterator body successor")
             };
             let mut region = Vec::new();
-            for (k, block) in blocks[first..first + count].iter_mut().enumerate() {
-                let end = if Some(first + k) == finish {
-                    let c = info.completion.as_ref().unwrap();
+            for &i in &kept {
+                let block = &mut blocks[i];
+                let end = if let Some(c) = arms.get(&i) {
                     match c.exit {
                         Exit::Return(_) => End::Return(c.value.clone()),
                         Exit::Break => {
@@ -491,34 +503,25 @@ fn verify_loop(
         "IteratorClose requires separate body and close handlers"
     );
     let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
-    let has_inline = layout.regions.iter().any(|r| {
-        ins[body].offset <= r.start
-            && r.start < ins[body_end].offset
-            && r.end < ins[body_end].offset
-    });
-    let completion = if has_inline {
-        Some(
-            Protocol {
-                code,
-                ins,
-                layout,
-                iterator,
-                done,
-                saved_iterator,
-                saved_done,
-                handler,
-                exit,
-            }
-            .verify(body, body_end, &key)?,
-        )
-    } else {
-        ensure!(
-            normal_back || f[0].name == "throw",
-            "unverified iterator body exit"
-        );
-        None
-    };
-    let user_end = completion.as_ref().map_or(body_end, |c| c.start);
+    let completions = Protocol {
+        code,
+        ins,
+        layout,
+        iterator,
+        done,
+        saved_iterator,
+        saved_done,
+        handler,
+        exit,
+    }
+    .verify(body, body_end, &key)?;
+    ensure!(
+        normal_back
+            || f[0].name == "throw"
+            || completions.last().is_some_and(|c| c.end == body_end),
+        "unverified iterator body exit"
+    );
+    let user_end = body_end;
     let mut private = BTreeSet::from([iterator, next, done]);
     if item != step {
         private.insert(step);
@@ -526,8 +529,8 @@ fn verify_loop(
     let mut user_start = body;
     if aliases {
         ensure!(
-            completion.is_some()
-                && body + 2 <= user_end
+            !completions.is_empty()
+                && body + 2 <= completions[0].start
                 && local(saved_iterator)
                 && local(saved_done)
                 && saved_iterator != saved_done
@@ -545,7 +548,20 @@ fn verify_loop(
         user_start += 2;
         private.extend([saved_iterator, saved_done]);
     }
+    let mut hidden = BTreeSet::new();
+    for c in &completions {
+        if let Exit::Return(Some(r)) = c.exit {
+            ensure!(
+                r == next || !private.contains(&r),
+                "iterator scratch returned"
+            );
+        }
+        hidden.extend(c.start..c.end);
+    }
     for (index, i) in ins.iter().enumerate() {
+        if hidden.contains(&index) {
+            continue;
+        }
         if (user_start..user_end).contains(&index) {
             ensure!(
                 (!is_exit(&i.name) || i.name == "throw")
@@ -558,8 +574,11 @@ fn verify_loop(
                     target == h[6].offset
                         || (normal_back && target == f[0].offset)
                         || (target > i.offset
-                            && (target < ins[user_end].offset
-                                || (completion.is_some() && target == ins[user_end].offset))),
+                            && target < ins[user_end].offset
+                            && completions
+                                .iter()
+                                .all(|c| target <= ins[c.start].offset
+                                    || target >= ins[c.end].offset)),
                     "iterator body may only branch forward or continue"
                 );
             }
@@ -579,16 +598,16 @@ fn verify_loop(
     }
     // The original next method must still be available at each continue.
     // On abrupt paths the allocator can reuse its slot as a normal local.
-    let reads_next = completion
-        .as_ref()
-        .is_some_and(|c| c.exit == Exit::Return(Some(next)));
+    let exits: BTreeMap<_, _> = completions
+        .iter()
+        .map(|c| (ins[c.start].offset, c.exit))
+        .collect();
     verify_next_lifetime(
         &ins[user_start..user_end],
         next,
         h[6].offset,
         normal_back.then_some(f[0].offset),
-        completion.as_ref().map(|c| ins[c.start].offset),
-        reads_next,
+        &exits,
         limit,
     )?;
     // When .done is true, step is the final result object. Neither it nor
@@ -613,10 +632,11 @@ fn verify_loop(
         offsets: header
             .iter()
             .chain(&ins[body..user_start])
+            .chain(hidden.into_iter().map(|pos| &ins[pos]))
             .chain(&ins[user_end..exit])
             .map(|i| i.offset)
             .collect(),
-        completion,
+        completions,
     })
 }
 
@@ -628,8 +648,7 @@ fn verify_next_lifetime(
     next: i64,
     test: u32,
     back: Option<u32>,
-    completion: Option<u32>,
-    reads_next: bool,
+    completions: &BTreeMap<u32, Exit>,
     limit: i64,
 ) -> Result<()> {
     const METHOD: u8 = 1;
@@ -639,6 +658,13 @@ fn verify_next_lifetime(
     for (pos, i) in body.iter().enumerate() {
         let mut state = incoming[pos];
         if state == 0 {
+            continue;
+        }
+        if let Some(exit) = completions.get(&i.offset) {
+            ensure!(
+                *exit != Exit::Return(Some(next)) || state == LOCAL,
+                "unproven next register at return"
+            );
             continue;
         }
         if reads_register(i, next, limit)? {
@@ -651,8 +677,6 @@ fn verify_next_lifetime(
             let target = jump_target(i)?;
             if target == test || Some(target) == back {
                 ensure!(state == METHOD, "overwritten iterator next on backedge");
-            } else if Some(target) == completion {
-                incoming[body.len()] |= state;
             } else {
                 let to = body
                     .binary_search_by_key(&target, |j| j.offset)
@@ -667,13 +691,6 @@ fn verify_next_lifetime(
         }
     }
     let state = incoming[body.len()];
-    ensure!(
-        if completion.is_some() {
-            !reads_next || state == LOCAL
-        } else {
-            state & LOCAL == 0
-        },
-        "unverified iterator next lifetime"
-    );
+    ensure!(state & LOCAL == 0, "unverified iterator next lifetime");
     Ok(())
 }

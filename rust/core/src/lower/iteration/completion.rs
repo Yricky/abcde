@@ -267,19 +267,34 @@ impl Protocol<'_> {
         body: usize,
         end: usize,
         key: &impl Fn(&Instruction) -> Result<String>,
+    ) -> Result<Vec<Completion>> {
+        let ins = self.ins;
+        let mut completions = vec![];
+        for close in &self.layout.regions {
+            if close.start <= ins[body].offset || close.end >= ins[end].offset {
+                continue;
+            }
+            ensure!(completions.len() < 32, "inline close budget");
+            completions.push(self.verify_one(body, end, close, key)?);
+        }
+        completions.sort_unstable_by_key(|c| c.start);
+        ensure!(
+            completions
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start),
+            "overlapping inline completions"
+        );
+        Ok(completions)
+    }
+
+    fn verify_one(
+        &self,
+        body: usize,
+        body_end: usize,
+        close: &crate::exception::Region,
+        key: &impl Fn(&Instruction) -> Result<String>,
     ) -> Result<Completion> {
         let ins = self.ins;
-        let close = self
-            .layout
-            .regions
-            .iter()
-            .find(|r| {
-                r.start >= ins[body].offset
-                    && r.end < ins[end].offset
-                    && r.handler < ins[end].offset
-                    && r.start < r.end
-            })
-            .context("missing inline IteratorClose handler")?;
         let lookup = ins
             .binary_search_by_key(&close.start, |i| i.offset)
             .ok()
@@ -300,8 +315,24 @@ impl Protocol<'_> {
             Some([_, load, jump]) if load.name == "ldfalse" && jump.name == "jnez" => init - 2,
             _ => bail!("unverified inline done check"),
         };
+        // End this particular arm at its terminal transfer, leaving any
+        // other user paths and later completions in the original graph.
+        let mut checked = false;
+        let end = (lookup..body_end.min(start + 96))
+            .find(|&p| {
+                let i = &ins[p];
+                checked |= i.name == "throw.ifnotobject";
+                checked
+                    && (matches!(i.name.as_str(), "return" | "returnundefined")
+                        || (i.name == "jmp" && jump_target(i).ok() == Some(ins[self.exit].offset)))
+            })
+            .map(|p| p + 1)
+            .context("missing inline close exit")?;
         ensure!(
-            start >= body && start < end && end - start <= 96,
+            start >= body
+                && start < lookup
+                && close.handler >= ins[lookup].offset
+                && close.handler < ins[end].offset,
             "invalid inline close span"
         );
         let range = start..end;
@@ -344,7 +375,10 @@ impl Protocol<'_> {
                 && run(Scenario::GetterThrows)? == Outcome::Throw(Value::Error)
                 && run(Scenario::CallThrows)? == Outcome::Throw(Value::Error)
                 && run(Scenario::ReturnsPrimitive)? == Outcome::Throw(Value::TypeError)
-                && visited.len() == range.len(),
+                // O2 leaves copies behind the statically false done test.
+                // These are the only instructions outside the five paths.
+                && range.clone().all(|p| visited.contains(&p) || (ins[p].name == "mov"
+                    && [0,1].iter().all(|&n| ins[p].operand(n).is_ok_and(|r| (0..i64::from(self.code.num_vregs)).contains(&r))))),
             "incorrect IteratorClose completion"
         );
         let exit = match normal {
