@@ -414,3 +414,34 @@ fn empty_catch_cleanup_can_only_elide_an_isolated_identity_rethrow() {
         "invalid protected boundary",
     );
 }
+
+#[test]
+fn empty_catch_shares_a_live_continuation_without_catching_its_exceptions() {
+    // A local snapshot survives both exits. The handler starts with a copy
+    // and a fresh load before invoking a callback outside the protected range.
+    let code = [
+        96, 6, 97, 0, 96, 5, 41, 0, 97, 0, 77, 2, 69, 1, 0, 96, 7, 42, 0, 1, 100,
+    ];
+    let result = recover(&code, 2, 3, &[], &[(4, 6, 0, 12, 0)]).unwrap();
+    assert_eq!(result.lowered.exception_origins[0].throw_offsets, vec![6]);
+    execute(
+        &result,
+        r#"
+        const fallback={}, value={}, error={}, after={};
+        let n=0;
+        assert.equal($FN(()=>value, fallback, x=>{n++;return x}),value);
+        assert.equal($FN(()=>{throw error}, fallback, x=>{n++;return x}),fallback);
+        assert.throws(()=>$FN(()=>{throw error},fallback,()=>{n++;throw after}),e=>e===after);
+        assert.equal(n,3);
+    "#,
+    );
+    // A store of ACC before the overwrite would consume the two different
+    // incoming values. It must not be treated as an empty catch.
+    rejects(
+        &[96, 4, 41, 0, 77, 2, 97, 0, 0, 100],
+        1,
+        1,
+        &[(0, 4, 0, 6, 0)],
+        "handler has ordinary entry",
+    );
+}

@@ -1293,14 +1293,12 @@ fn structure_exceptions(
         .collect();
     for r in &layout.regions {
         let handler = index[&r.handler];
-        // Compilers merge an empty catch with a terminal void return. This
-        // continuation observes neither the normal ACC nor the caught value.
-        let shared_void_return = original[handler].statements.is_empty()
-            && matches!(original[handler].end, End::Return(None));
+        // An empty catch may share a continuation with normal execution.
+        // Keep the exceptional ACC assignment inside catch. The shared
+        // continuation must discard the incoming value on both paths.
+        let shared = discards_accumulator(&original[handler]);
         ensure!(
-            handler != 0
-                && (shared_void_return
-                    || original.iter().all(|b| !successors(b).contains(&handler))),
+            handler != 0 && (shared || original.iter().all(|b| !successors(b).contains(&handler))),
             "unsupported_exception_region: handler has ordinary entry"
         );
     }
@@ -1795,6 +1793,26 @@ fn pure_load(e: &Expr) -> bool {
         Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_)
     ) || matches!(e,Expr::Name(n) if n == ACC || n.starts_with("__abc_v") || n.starts_with("__abc_lex_") || n.starts_with("arg"))
 }
+/// A compiler copy can precede the first overwrite. Only permit scalar
+/// assignments that do not consume the incoming accumulator. A later throw
+/// replaces ACC with the new exception on the exceptional edge.
+fn discards_accumulator(block: &LoweredBlock) -> bool {
+    for statement in &block.statements {
+        match &statement.kind {
+            Stmt::Assign {
+                target: Expr::Name(name),
+                value,
+            } if !uses_acc(value) => {
+                if name == ACC {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    matches!(block.end, End::Return(None))
+}
+
 fn uses_acc(e: &Expr) -> bool {
     let mut names = BTreeSet::new();
     LocalNames(&mut names).visit_expr(e);
