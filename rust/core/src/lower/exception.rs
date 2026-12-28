@@ -147,7 +147,11 @@ pub(super) fn structure(
             })
         })
         .collect();
-    regions.sort_by_key(|r| (r.end - r.start, r.start));
+    // A handler may itself contain a disjoint try (often larger than
+    // its caller). Process later starts before earlier ones, and use the
+    // shortest range first for a shared start. This is inner-first for
+    // every laminar table, including nested tries inside forward handlers.
+    regions.sort_by_key(|r| (std::cmp::Reverse(r.start), r.end));
     ensure!(
         n.saturating_mul(n).saturating_mul(regions.len()) <= 4_000_000,
         "unsupported_exception_region: region analysis budget"
@@ -245,7 +249,46 @@ pub(super) fn structure(
             None
         };
         let stop = if exits.is_empty() {
-            n
+            // The try returns or throws on every path. Its handler can
+            // nevertheless rejoin a sibling arm or a loop test. Follow
+            // all live paths that bypass this try, including exceptional
+            // edges from earlier code. The first intersection must have
+            // one unambiguous entry, otherwise keep the rejection.
+            let mut outside = BTreeSet::new();
+            let mut todo = vec![0];
+            while let Some(i) = todo.pop() {
+                if inside.contains(&i) || !outside.insert(i) {
+                    continue;
+                }
+                ensure!(
+                    !removed.contains(&i),
+                    "unsupported_exception_region: bypass enters contracted region"
+                );
+                todo.extend(successors(&blocks[i]));
+                for site in &pending[i] {
+                    if let Dispatch::Handler(pc) = site.target {
+                        todo.push(index[&pc]);
+                    }
+                }
+            }
+            let mut todo = vec![handler];
+            let mut seen = BTreeSet::new();
+            let mut joins = BTreeSet::new();
+            while let Some(i) = todo.pop() {
+                if !seen.insert(i) {
+                    continue;
+                }
+                if outside.contains(&i) {
+                    joins.insert(i);
+                } else if i != entry {
+                    todo.extend(successors(&blocks[i]));
+                }
+            }
+            ensure!(
+                joins.len() <= 1,
+                "unsupported_exception_region: multiple handler continuations"
+            );
+            joins.first().copied().unwrap_or(n)
         } else if let Some(join) = join(&common) {
             join
         } else if let Some(join) = normal_common.as_ref().and_then(join) {
