@@ -111,25 +111,35 @@ impl Path {
             if op(jump)? != "jmp" || target(jump)? != join {
                 return None;
             }
-            let store = jump.checked_sub(if op(jump.checked_sub(1)?)? == "mov" {
-                2
-            } else {
-                1
-            })?;
+            // O2 uses a parallel-copy edge to carry the result and
+            // other live values alongside the marker. Keep these ordinary
+            // stores. Only one copy may read the private marker.
+            let mut copies = jump;
+            while copies > begin && matches!(op(copies - 1)?, "mov" | "nop") {
+                copies -= 1;
+            }
+            let store = copies.checked_sub(1)?;
             let hole = store.checked_sub(1)?;
             if hole < begin || op(hole)? != "ldhole" || op(store)? != "sta" {
                 return None;
             }
             let temp = reg(store)?;
+            let mut saved = temp == pending;
             if !local(temp) {
                 return None;
             }
-            if store + 1 == jump {
-                if temp != pending {
+            for i in &ins[copies..jump] {
+                if i.name == "nop" {
+                    continue;
+                }
+                let (dst, src) = (i.operand(0).ok()?, i.operand(1).ok()?);
+                if !saved && dst == pending && src == temp {
+                    saved = true;
+                } else if [dst, src].iter().any(|&v| v == temp || v == pending) {
                     return None;
                 }
-            } else if reg(store + 1)? != pending
-                || ins[store + 1].operand(1).ok()? != temp
+            }
+            if !saved
                 || (temp != pending
                     && !dead_before_read(ins, layout, ins[join].offset, temp, None, limit).ok()?)
             {
@@ -176,19 +186,33 @@ impl Path {
         let branch = skip(comparison + 1);
         let reload = skip(branch + 1);
         let after = reload + 2;
+        let continuation = target(branch)?;
         if op(branch)? != "jeqz"
-            || target(branch)? != after
+            || continuation < after
             || op(reload)? != "lda"
             || reg(reload)? != source
             || op(reload + 1)? != "throw"
         {
             return None;
         }
-        // The pending marker must also be invisible when a cleanup effect
-        // transfers to an enclosing handler, including on the rethrow path.
-        let mut escapes = std::collections::BTreeSet::from([ins.get(after)?.offset]);
+        // The normal edge can skip sibling arms that do not execute the
+        // cleanup. Test liveness only on actual exits. A catch wholly
+        // inside cleanup may rejoin at the test, never inside it.
+        let start = normal.unwrap_or(handler);
+        let mut escapes = std::collections::BTreeSet::from([ins[continuation].offset]);
         for other in &layout.regions {
-            if other.start < ins.get(after)?.offset && other.end > ins[join].offset {
+            let dest = at(other.handler)?;
+            let nested = (join..=tail).contains(&dest)
+                && other.start >= ins[join].offset
+                && other.end <= ins[tail].offset;
+            if !nested
+                && other.handler != r.handler
+                && (start..after).contains(&dest)
+                && Some(dest) != normal
+            {
+                return None;
+            }
+            if !nested && other.start < ins.get(after)?.offset && other.end > ins[join].offset {
                 escapes.insert(other.handler);
             }
         }
@@ -204,7 +228,6 @@ impl Path {
         }
         // No side entry can bypass a store or jump into the middle of
         // the sentinel test. Throws from cleanup may propagate outward.
-        let start = normal.unwrap_or(handler);
         for (pos, i) in ins.iter().enumerate() {
             let enters = |to| {
                 if (join..tail).contains(&pos) {
@@ -216,14 +239,6 @@ impl Path {
                 (start..after).contains(&to) && normal != Some(to)
             };
             if is_jump(&i.name) && enters(target(pos)?) {
-                return None;
-            }
-        }
-        for other in &layout.regions {
-            if other.handler != r.handler
-                && (start..after).contains(&at(other.handler)?)
-                && Some(at(other.handler)?) != normal
-            {
                 return None;
             }
         }
