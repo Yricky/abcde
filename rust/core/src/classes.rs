@@ -240,16 +240,22 @@ pub(crate) fn recover(
             u32::try_from(slot)?,
         ));
     }
-    let outer_receivers = if instructions.iter().any(|i| {
-        matches!(
-            i.name.strip_prefix("wide.").unwrap_or(&i.name),
-            "newlexenv" | "newlexenvwithname" | "poplexenv"
-        )
-    }) {
-        BTreeSet::new()
-    } else {
-        capture.proven_receiver_slots()
-    };
+    // A function may allocate local frames before using an outer
+    // certified receiver. Translate lexical depth only for unconditional
+    // entry allocations. A later push/pop needs per-PC stack facts.
+    let mut outer_receivers = capture.proven_receiver_slots();
+    let mut local_depth = 0;
+    if !outer_receivers.is_empty()
+        && instructions.iter().enumerate().any(|(pos, i)| {
+            match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+                "newlexenv" | "newlexenvwithname" => !graph.blocks[0].instructions.contains(&pos),
+                "poplexenv" => true,
+                _ => false,
+            }
+        })
+    {
+        outer_receivers.clear();
+    }
     let mut receiver_slot = Value::This(0);
     let mut acc = Value::Unknown;
     let mut epoch = if derived { 0 } else { 1 };
@@ -313,6 +319,9 @@ pub(crate) fn recover(
                 continue;
             }
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            if !outer_receivers.is_empty() && matches!(name, "newlexenv" | "newlexenvwithname") {
+                local_depth += 1;
+            }
             let forward_all = name == "callruntime.supercallforwardallargs";
             if forwarding && !matches!(name, "mov" | "sta" | "lda") && !forward_all {
                 ensure!(
@@ -331,6 +340,17 @@ pub(crate) fn recover(
             } else if forwarding_prefix {
                 forwarding_prefix = match name {
                     "nop" => true,
+                    // The only effects before generated forwarding may
+                    // be the owned environment and its private Hole seed.
+                    // Both are checked against the unique receiver slot.
+                    "newlexenv" | "newlexenvwithname" => captured_slot.is_some(),
+                    "stlexvar" => {
+                        captured_slot.is_some()
+                            && epoch == 0
+                            && acc == Value::This(0)
+                            && i.operand(0)? == 0
+                            && Some(i.operand(1)?) == captured_slot
+                    }
                     "mov" | "sta" => (0..i64::from(code.num_vregs)).contains(&i.operand(0)?),
                     "lda" => true,
                     _ => false,
@@ -549,7 +569,13 @@ pub(crate) fn recover(
                     acc = receiver_slot;
                 }
                 "ldlexvar"
-                    if !derived && outer_receivers.contains(&(i.operand(0)?, i.operand(1)?)) =>
+                    if !derived
+                        && outer_receivers.contains(&(
+                            i.operand(0)?
+                                .checked_sub(local_depth)
+                                .context("invalid receiver depth")?,
+                            i.operand(1)?,
+                        )) =>
                 {
                     acc = Value::CapturedThis
                 }
