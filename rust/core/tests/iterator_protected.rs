@@ -110,3 +110,47 @@ fn outer_handlers_cannot_read_hidden_iterator_state_or_bypass_close() {
         .rotate_right(1);
     assert!(abcde::decompile(&abc, &abc.methods[index], &isa).is_err());
 }
+
+#[test]
+fn optimized_handler_uses_the_saved_callback_on_every_exception_path() {
+    compare(
+        "around",
+        r#"
+    const body={}, cleanup={}, failed={}, seen=[];
+    function* items() {try{yield 1}finally{seen.push('close');throw cleanup}}
+    assert.equal(fn([],()=>assert.fail(),()=>assert.fail()),1);
+    assert.equal(fn(items(),()=>{throw body},e=>{seen.push(e);return 42}),42);
+    assert.deepEqual(seen,['close',body]);
+    assert.throws(()=>fn({[Symbol.iterator](){throw body}},()=>assert.fail(),
+        e=>{assert.equal(e,body);throw failed}),e=>e===failed);
+    "#,
+    );
+}
+
+#[test]
+fn a_stale_handler_copy_or_intercepted_close_must_not_be_erased() {
+    let isa = Isa::load().unwrap();
+    let mut abc = Abc::parse(O2.to_vec()).unwrap();
+    let index = abc
+        .methods
+        .iter()
+        .position(|m| m.name.ends_with("#around"))
+        .unwrap();
+    let m = &abc.methods[index];
+    let code = m.code.as_ref().unwrap().decode(&isa).unwrap();
+    for (pc, value) in [(0x14, 15), (0x64, 15), (0xa4, 8), (0xac, 15)] {
+        let mut bad = code.clone();
+        bad.iter_mut().find(|i| i.offset == pc).unwrap().operands[1].value = value;
+        assert!(
+            abcde::decompile_decoded(&abc, m, &bad).is_err(),
+            "accepted pc {pc:x}"
+        );
+    }
+    // A close getter that throws would jump directly to the user catch
+    // and mask the body error if this enclosing entry had priority.
+    let tries = &mut abc.methods[index].code.as_mut().unwrap().tries;
+    let last = tries.len() - 1;
+    tries.swap(0, last);
+    tries.swap(0, 2);
+    assert!(abcde::decompile(&abc, &abc.methods[index], &isa).is_err());
+}

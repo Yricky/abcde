@@ -1,4 +1,5 @@
 //! Flow graph with distinct ordinary and instruction-origin exceptional edges.
+pub(crate) mod copies;
 pub use crate::cfg::{Graph as FlowGraph, ThrowSite};
 
 use crate::{

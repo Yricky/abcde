@@ -134,6 +134,48 @@ impl Iterations {
         ins: &[Instruction],
         layout: &ExceptionLayout,
     ) -> Result<Self> {
+        match Self::verify_protocol(abc, method, code, ins, layout) {
+            Ok(iterations) => Ok(iterations),
+            Err(original) => {
+                // Keep every earlier result intact. Optimized nested catches
+                // can introduce extra moves before almost every throw site.
+                let Some(projected) = snapshots(code, ins, layout) else {
+                    return Err(original);
+                };
+                let Ok(mut verified) = Self::verify_protocol(abc, method, code, &projected, layout)
+                else {
+                    return Err(original);
+                };
+                for (pos, (old, new)) in ins.iter().zip(&projected).enumerate() {
+                    if old.name == new.name {
+                        continue;
+                    }
+                    let Some(owner) = verified
+                        .loops
+                        .iter_mut()
+                        .find(|l| (l.head..l.end).contains(&pos))
+                    else {
+                        return Err(original);
+                    };
+                    if verified.protocol.insert(old.offset) {
+                        owner.offsets.push(old.offset);
+                    }
+                }
+                for info in &mut verified.loops {
+                    info.offsets.sort_unstable();
+                }
+                Ok(verified)
+            }
+        }
+    }
+
+    fn verify_protocol(
+        abc: &Abc,
+        method: &Method,
+        code: &Code,
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+    ) -> Result<Self> {
         let mut result = Self::default();
         for (at, i) in ins
             .iter()
@@ -208,6 +250,60 @@ impl Iterations {
         }
         Ok(result)
     }
+}
+
+/// Project redundant refreshes and only the dead copies feeding them.
+/// Keep the original bytecode for lexical, binding and import recovery.
+/// A save that can still be read on any normal or exceptional path stays.
+fn snapshots(
+    code: &Code,
+    ins: &[Instruction],
+    layout: &ExceptionLayout,
+) -> Option<Vec<Instruction>> {
+    let first = ins.iter().position(|i| i.name == "getiterator")?;
+    let last = ins.iter().rposition(|i| i.name == "throw")?;
+    let locals = i64::from(code.num_vregs);
+    let limit = locals + i64::from(code.num_args);
+    let mut remove = crate::flow::copies::redundant(ins, layout, locals, limit).ok()?;
+    remove.retain(|&p| (first..last).contains(&p));
+    if remove.is_empty() || remove.len() > 2048 {
+        return None;
+    }
+    let mut projected = ins.to_vec();
+    let mut budget = 1_000_000usize;
+    for _ in 0..4 {
+        let mut sources = BTreeSet::new();
+        for p in std::mem::take(&mut remove) {
+            let i = &mut projected[p];
+            sources.insert(i.operand(1).ok()?);
+            i.name = "nop".into();
+            i.operands.clear();
+            i.acc = crate::isa::AccEffect::None;
+        }
+        for p in first..last {
+            let i = &projected[p];
+            if i.name != "mov" {
+                continue;
+            }
+            let dest = i.operand(0).ok()?;
+            let src = i.operand(1).ok()?;
+            if (0..locals).contains(&dest)
+                && sources.contains(&dest)
+                && ((0..locals).contains(&src) || (locals + 3..limit).contains(&src))
+            {
+                budget = budget.checked_sub(ins.len().min(4096))?;
+                if dead_before_read(&projected, layout, ins[p + 1].offset, dest, None, limit)
+                    .ok()?
+                {
+                    remove.insert(p);
+                }
+            }
+        }
+        if remove.is_empty() {
+            break;
+        }
+    }
+    Some(projected)
 }
 
 fn verify_loop(
@@ -512,7 +608,8 @@ fn verify_loop(
         (normal_back || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
             && jump_target(f[4])? == footer[first_nop(footer, close_indices[16])].offset
             && jump_target(f[10])? == footer[first_nop(footer, close_indices[16])].offset
-            && jump_target(f[13])? == footer[first_nop(footer, close_indices[14])].offset,
+            && (footer[first_nop(footer, close_indices[14])].offset..=f[14].offset)
+                .contains(&jump_target(f[13])?),
         "invalid iterator backedge or rethrow"
     );
     let exact = |start: u32, end: u32, handler: u32| {
@@ -532,6 +629,12 @@ fn verify_loop(
             f[1].offset
         ) && exact(ins[close_start].offset, f[13].offset, close_handler.offset),
         "IteratorClose requires separate body and close handlers"
+    );
+    ensure!(
+        [f[6], f[12]]
+            .iter()
+            .all(|i| layout.dispatch(i.offset) == Dispatch::Handler(close_handler.offset)),
+        "IteratorClose lookup or call bypasses its handler"
     );
     let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
     let completions = Protocol {
