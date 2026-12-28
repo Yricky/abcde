@@ -547,8 +547,9 @@ let readable = module.simplified_source(abcde::module::ModuleFormat::ArkTs)?;
 | 分析完整模块 | `module-ir` | `module::recover_module` 和 `Index::module` | 初始化主体、嵌套函数、类、导入和导出绑定 |
 | 分析有外层依赖的函数 | `context-ir` | `ContextIndex::lower_template` 和 `Index::template` | 指定创建路径上的函数模板，外层绑定单独声明 |
 
-三个 IR 命令都输出 `analysis`、`dataflow` 和 `call_origins`。其中 `Index::function` 也适用于手工构造的 IR，单独传入函数和导入表时只提供结构信息与数据流，缺少字节码调用位置证据。分析共享原始语句和表达式，未依赖生成的源码文本。
+三个 IR 命令输出带分析结果的结构化报告（`"schema": 2`，按 `output_kind` 区分 `recovered_module_ir` / `recovered_method_ir` / `contextual_function_ir_template`），包含 `analysis`、`dataflow` 和 `call_origins`。这不同于 `module --ir` / `decompile --ir` 附加的旧版 sidecar（`"schema": 1`），两者不要混用 schema 号解析。`context-ir` 的 imports 只在顶层 `imports` 出现一次（与 `binding.import_index` 共用同一数组，不再重复输出 `required_imports`）。其中 `Index::function` 也适用于手工构造的 IR，单独传入函数和导入表时只提供结构信息与数据流，缺少字节码调用位置证据。分析共享原始语句和表达式，未依赖生成的源码文本。
 
+- `analysis.statements[]` 额外包含 `kind`（IR `Stmt` 变体标签），`analysis.expressions[]` 包含 `kind`（IR `Expr` 变体标签）和 `role`（根表达式在语句中的槽位如 `target`/`value`/`condition`/`iterable`/`expression`，或非根表达式的操作数角色如 `callee`/`receiver`/`argument`/`object`/`key`）。这让 JSON 消费者无需复刻 Rust 前序遍历顺序即可辨认根槽位和节点类型；`CallSite`/`PropertyAccess` 仍提供精确的结构 ID 关系。
 - `analysis.calls` 每项包含被调函数、接收对象和实参表达式 ID。已确认的原始调用带有 `invocation.method`、`invocation.pc`、`invocation.opcode`。生成的辅助调用可能没有 `invocation`。按文件摘要、所属方法和 PC 去重可以避免重复统计共享尾块或多次展开的函数。
 - `analysis.properties` 保存读写方式、对象和键。自有数据属性定义额外记录 `defined_value`，普通属性赋值仍可能触发 setter。
 - `dataflow.control.entries` 按函数编号，`edges` 和 `reachable` 按语句编号。`normal` 传递写入后的值，`exceptional` 保留抛错时的写入前状态。两个字段都是后继语句 ID 数组。`for…of` 和 `for…in` 的数据源只在入口读取。隐式的下一步抛错时，处理器可观察循环体已提交的写入。只有 `for…of` 的提前退出会额外考虑 IteratorClose 抛错。

@@ -2,9 +2,9 @@ name: Rust and Web
 
 on:
   push:
-    paths: ['rust/**', 'web/**', '.github/workflows/rust-web.yml']
+    paths: ['rust/**', 'web/**', '.github/workflows/rust-web.yml', 'requirements-dev.txt']
   pull_request:
-    paths: ['rust/**', 'web/**', '.github/workflows/rust-web.yml']
+    paths: ['rust/**', 'web/**', '.github/workflows/rust-web.yml', 'requirements-dev.txt']
 
 permissions:
   contents: read
@@ -29,4 +29,39 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo +stable fmt --manifest-path rust/Cargo.toml --all --check
       - run: cargo +stable clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-      - run: cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace -- --test-threads=1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m playwright install chromium
+      - name: Python probe unit tests and ISA schema check
+        run: |
+          python -B rust/validation/probes/test_compare_modules.py
+          python -B rust/tools/update_isa.py --check
+      - name: Browser contract tests (mocked API)
+        run: |
+          (cd web && exec ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort) &
+          PREVIEW_PID=$!
+          trap 'kill "$PREVIEW_PID" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import time, urllib.request
+          for _ in range(50):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:4173/", timeout=1):
+                      break
+              except Exception:
+                  time.sleep(0.2)
+          else:
+              raise SystemExit("vite preview did not start on 127.0.0.1:4173")
+          PY
+          python -B web/scripts/check_contract.py --url http://127.0.0.1:4173
+      - name: Rust tests (default parallelism)
+        run: cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace
+      - name: Embedded HTTP and CLI consistency E2E
+        run: |
+          cargo +stable build --release --locked --manifest-path rust/Cargo.toml --workspace --bins
+          python -B web/scripts/check_recovered_source.py --bin-dir rust/target/release
