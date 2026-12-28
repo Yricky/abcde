@@ -457,7 +457,7 @@ impl AbcBrowser {
         }
         let mut fields = std::collections::HashMap::new();
         let mut budget = Budget::new();
-        for pair in literals.values.chunks_exact(2) {
+        for pair in literals.values.as_chunks::<2>().0 {
             let LiteralValue::Reference {
                 reference:
                     Reference {

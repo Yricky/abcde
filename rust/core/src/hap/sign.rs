@@ -91,7 +91,7 @@ impl HapSignBlocks {
         }
         let table = source.read(offset, table_length)?;
         let mut blocks = Vec::new();
-        for item in table.chunks_exact(12) {
+        for item in table.as_chunks::<12>().0 {
             let relative_offset = u32le(item, 8) as u64;
             let block_length = u32le(item, 4) as u64;
             if relative_offset < table_length {

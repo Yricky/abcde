@@ -3,6 +3,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// Pinned schema shared by the decoder and the metadata browser.
+pub(crate) const SCHEMA: &str = include_str!("../resources/isa-24.json");
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum OperandKind {
     Register,
@@ -89,9 +92,7 @@ struct SchemaInstruction {
 
 impl Isa {
     pub fn load() -> Result<Self> {
-        let schema: Schema = serde_json::from_str(include_str!(
-            "../../../modules/abcde/src/commonMain/resources/abcde/isa.json"
-        ))?;
+        let schema: Schema = serde_json::from_str(SCHEMA)?;
         let prefix_codes: HashMap<_, _> = schema
             .prefixes
             .iter()

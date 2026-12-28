@@ -5,9 +5,7 @@ use serde_json::Value;
 /// Complete bundled ISA metadata, including chapters, descriptions, encoding
 /// formats, widths, prefixes, exceptions, properties and version maps.
 pub fn isa_schema() -> Result<Value> {
-    Ok(serde_json::from_str(include_str!(
-        "../../../../modules/abcde/src/commonMain/resources/abcde/isa.json"
-    ))?)
+    Ok(serde_json::from_str(crate::isa::SCHEMA)?)
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct InstructionDescription {

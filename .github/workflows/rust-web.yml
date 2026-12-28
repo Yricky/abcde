@@ -1,0 +1,32 @@
+name: Rust and Web
+
+on:
+  push:
+    paths: ['rust/**', 'web/**', '.github/workflows/rust-web.yml']
+  pull_request:
+    paths: ['rust/**', 'web/**', '.github/workflows/rust-web.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm --dir web install --frozen-lockfile
+      # The server embeds web/dist at build time.
+      - run: pnpm --dir web build
+      - run: node web/scripts/check_client.mjs
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --manifest-path rust/Cargo.toml --all --check
+      - run: cargo +stable clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace -- --test-threads=1
