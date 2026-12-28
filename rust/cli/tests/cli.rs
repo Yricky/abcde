@@ -561,3 +561,142 @@ fn context_index_exports_shared_layout_even_when_source_is_unsupported() {
     assert_eq!(class["members"][0]["key"], "read");
     assert_eq!(class["fields"][0]["type_mask"], 1);
 }
+
+#[test]
+fn method_ir_reports_lazy_origins_when_a_standalone_js_fragment_is_unavailable() {
+    let temp = Workspace::new();
+    let bytes = include_bytes!("../../server-app/tests/fixtures/lazy-import.abc");
+    let parsed = Abc::parse(bytes.to_vec()).unwrap();
+    let method = parsed
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#change"))
+        .unwrap();
+    let offset = format!("0x{:x}", method.offset);
+    let hap = temp.archive("lazy.hap", &[("ets/modules.abc", bytes), ("b.abc", bytes)]);
+    let out = temp.path("method.json");
+    let args = [
+        "method-ir",
+        path(&hap),
+        "--entry",
+        "ets/modules.abc",
+        "--method",
+        &offset,
+        "--out",
+        path(&out),
+    ];
+    failure(
+        &[
+            "decompile",
+            path(&hap),
+            "--entry",
+            "ets/modules.abc",
+            "--method",
+            &offset,
+        ],
+        "unsupported_lazy_module_requests",
+    );
+    success(&args);
+    let result = read_json(&out);
+    assert_eq!(result["schema"], 1);
+    assert_eq!(result["entry"], "ets/modules.abc");
+    assert_eq!(result["method"]["offset"], offset);
+    assert_eq!(result["output_kind"], "recovered_method_ir");
+    assert_eq!(result["abc_sha256"], abcde_cli::input::digest(bytes));
+    assert!(result.get("source").is_none());
+    assert!(result["dataflow_diagnostic"].is_null() && result["call_origins_diagnostic"].is_null());
+    let call = &result["call_origins"][0];
+    let origin = &call["callee"]["origins"][0];
+    assert_eq!(origin["root"], "Import");
+    let binding = &result["analysis"]["bindings"][origin["binding"].as_u64().unwrap() as usize];
+    let import = &result["imports"][binding["import_index"].as_u64().unwrap() as usize];
+    assert_eq!(import["phase"], "Lazy");
+    let site = &result["analysis"]["expressions"][call["expression"].as_u64().unwrap() as usize];
+    let stmt = &result["analysis"]["statements"][site["statement"].as_u64().unwrap() as usize];
+    assert_eq!(stmt["owner_method"], method.offset);
+    assert!(
+        stmt["offsets"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(11))
+    );
+    failure(&args, "output already exists");
+    assert_eq!(result, read_json(&out));
+    failure(&args[..6], "missing --out");
+    failure(
+        &["method-ir", path(&hap), "--view", "simplified"],
+        "not valid",
+    );
+}
+
+#[test]
+fn source_view_is_opt_in_and_keeps_pre_simplification_ir_for_methods_and_modules() {
+    let temp = Workspace::new();
+    let abc = temp.path("array.abc");
+    let bytes = include_bytes!("../../core/tests/fixtures/array-flow/o2.abc");
+    fs::write(&abc, bytes).unwrap();
+    let parsed = Abc::parse(bytes.to_vec()).unwrap();
+    let method = parsed
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#create"))
+        .unwrap();
+    let offset = method.offset.to_string();
+    for (cmd, key, selector) in [
+        ("module", "--record", "&arrayflow&1"),
+        ("decompile", "--method", offset.as_str()),
+    ] {
+        let output = temp.path(&format!("{cmd}.js"));
+        let sidecar = temp.path(&format!("{cmd}.json"));
+        let simplified = temp.path(&format!("{cmd}-simple.json"));
+        let original = success(&[cmd, path(&abc), key, selector]);
+        let full = success(&[
+            cmd,
+            path(&abc),
+            key,
+            selector,
+            "--view",
+            "full",
+            "--ir",
+            path(&sidecar),
+        ]);
+        assert_eq!(original.stdout, full.stdout);
+        success(&[
+            cmd,
+            path(&abc),
+            key,
+            selector,
+            "--view",
+            "simplified",
+            "--ir",
+            path(&simplified),
+            "--out",
+            path(&output),
+        ]);
+        let readable = fs::read_to_string(&output).unwrap();
+        assert!(
+            String::from_utf8(full.stdout)
+                .unwrap()
+                .contains("defineProperty")
+        );
+        assert!(
+            readable.contains("arg2 ? arg0.left() : arg0.right()"),
+            "{readable}"
+        );
+        assert!(!readable.contains("defineProperty"));
+        assert_eq!(read_json(&sidecar), read_json(&simplified));
+    }
+    failure(&["module", path(&abc), "--view", "short"], "invalid --view");
+    failure(&["module-ir", path(&abc), "--view", "full"], "not valid");
+    failure(
+        &[
+            "decompile",
+            path(&abc),
+            "--view",
+            "full",
+            "--view",
+            "simplified",
+        ],
+        "duplicate option",
+    );
+}

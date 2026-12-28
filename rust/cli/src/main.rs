@@ -1,4 +1,5 @@
 mod input;
+mod ir_report;
 use abcde::{
     abc::{Abc, Method},
     isa::Isa,
@@ -19,14 +20,17 @@ const USAGE: &str = "abcde — Ark ABC → CFG → source IR → Oxc AST → Jav
 
   abcde inspect <file.abc|file.hap> [--entry ets/modules.abc] [--filter text] [--limit 20]
   abcde disasm <input> --method 0xOFFSET [--entry name] [--out instructions.json]
-  abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json]
+  abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json] [--view full|simplified]
+  abcde method-ir <input> --method 0xOFFSET [--entry name] --out method.ir.json
   abcde module-ir <input> --record <exact-record-name> [--entry name] --out module.ir.json
-  abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts]
+  abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts] [--view full|simplified]
   abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts]
   abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all]
   abcde index-contexts <input> --out <new-report-directory>
   abcde context-ir <input> --context <explicit-context-id> [--entry name] --out <new-ir-file>
 
+method-ir and module-ir export source IR, control flow, def-use and call origins without source generation.
+--view defaults to full. --ir always records the original recovered IR before simplification.
 context-ir produces IR with explicit external binding requirements, not standalone JavaScript.
 index-contexts discovers relationships independently of whole-function generation.
 scan processes every ABC entry and every method by default. It records failures explicitly.
@@ -57,6 +61,7 @@ impl Args {
                 "inspect",
                 "disasm",
                 "decompile",
+                "method-ir",
                 "module",
                 "module-ir",
                 "scan",
@@ -86,6 +91,7 @@ impl Args {
                     "--out",
                     "--ir",
                     "--context",
+                    "--view",
                     "--format"
                 ]
                 .contains(&key.as_str()),
@@ -103,9 +109,10 @@ impl Args {
         let allowed: &[&str] = match command.as_str() {
             "inspect" => &["--entry", "--filter", "--limit"],
             "disasm" => &["--entry", "--method", "--out"],
-            "decompile" => &["--entry", "--method", "--out", "--ir"],
+            "decompile" => &["--entry", "--method", "--out", "--ir", "--view"],
+            "method-ir" => &["--entry", "--method", "--out"],
             "module-ir" => &["--entry", "--record", "--out"],
-            "module" => &["--entry", "--record", "--out", "--ir", "--format"],
+            "module" => &["--entry", "--record", "--out", "--ir", "--format", "--view"],
             "scan" => &["--out", "--limit"],
             "scan-modules" => &["--out", "--limit", "--format"],
             "index-contexts" => &["--out"],
@@ -122,6 +129,12 @@ impl Args {
             !emit_all || matches!(command.as_str(), "scan" | "scan-modules"),
             "--emit-all is only valid for scan or scan-modules"
         );
+        if let Some(view) = options.get("--view") {
+            ensure!(
+                matches!(view.as_str(), "full" | "simplified"),
+                "invalid --view: expected full or simplified"
+            );
+        }
         if let Some(format) = options.get("--format") {
             ensure!(
                 matches!(format.as_str(), "esm" | "arkts"),
@@ -134,6 +147,19 @@ impl Args {
             options,
             emit_all,
         }))
+    }
+    fn source_view<'a>(
+        &self,
+        full: &'a str,
+        simplified: impl FnOnce() -> Result<String>,
+    ) -> Result<std::borrow::Cow<'a, str>> {
+        if self.get("--view") == Some("simplified") {
+            Ok(std::borrow::Cow::Owned(
+                simplified().context("simplified source unavailable")?,
+            ))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(full))
+        }
     }
     fn module_format(&self) -> abcde::module::ModuleFormat {
         if self.get("--format") == Some("arkts") {
@@ -260,39 +286,7 @@ fn run() -> Result<()> {
     if args.command == "module-ir" {
         let out = args.required("--out")?;
         let module = abcde::module::recover_module(&abc, args.required("--record")?, &isa)?;
-        let index = abcde::analysis::Index::module(&module)?;
-        let values = index.values();
-        let (dataflow, flow_diagnostic) = match &values {
-            Ok(values) => (Some(values.dataflow()), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
-        };
-        let (origins, origins_diagnostic) =
-            match values.as_ref().ok().map(|v| v.call_origins()).transpose() {
-                Ok(result) => (result, None),
-                Err(error) => (None, Some(format!("{error:#}"))),
-            };
-        return write_json(
-            Path::new(out),
-            &json!({
-                "schema":1, "output_kind":"recovered_module_ir", "engine_version":env!("CARGO_PKG_VERSION"),
-                "entry":entry, "abc_sha256":hash, "record":module.record_name,
-                "entry_method":module.entry_method, "metadata":module.metadata,
-                "imports":module.lowered.imports, "body":module.body(),
-                "cfg":module.lowered.graph, "diagnostics":module.lowered.diagnostics,
-                "classes":module.lowered.classes, "closures":module.lowered.closures,
-                "import_origins":module.lowered.import_origins, "module_origins":module.lowered.module_origins,
-                "exception_origins":module.lowered.exception_origins, "async_origins":module.lowered.async_origins,
-                "lexical_slots":module.lowered.lexical_slots,
-                "analysis":index, "dataflow":dataflow, "dataflow_diagnostic":flow_diagnostic,
-                "call_origins":origins, "call_origins_diagnostic":origins_diagnostic,
-                "notes":["IDs are zero-based positions in the corresponding index tables for this IR snapshot.",
-                         "Data flow is intraprocedural. Check tracking before interpreting empty reaching-definition lists.",
-                         "Calls include generated helpers. They do not establish runtime targets or reachability.",
-                         "Call origins follow local copies and property reads only. Check cycle, truncated, and dynamic keys.",
-                         "A binding's import_index refers to imports. Bytecode slot numbers are recorded in import_origins.",
-                         "Offsets are relative to the owning method. The CFG describes the initializer only."]
-            }),
-        );
+        return ir_report::module(Path::new(out), entry, &hash, &module);
     }
     if args.command == "module" {
         let result = abcde::module::decompile_with_format(
@@ -304,10 +298,11 @@ fn run() -> Result<()> {
         for diagnostic in &result.lowered.diagnostics {
             eprintln!("note: {diagnostic}");
         }
+        let source = args.source_view(&result.source, || result.simplified_source())?;
         if let Some(path) = args.get("--ir") {
             write_json(Path::new(path), &module_sidecar(&result, &abc))?;
         }
-        return output(&result.source, args.get("--out"));
+        return output(&source, args.get("--out"));
     }
     let offset = args.required("--method")?;
     let offset = if let Some(hex) = offset.strip_prefix("0x") {
@@ -320,6 +315,11 @@ fn run() -> Result<()> {
         .iter()
         .find(|m| m.offset == offset)
         .with_context(|| format!("method 0x{offset:x} not found"))?;
+    if args.command == "method-ir" {
+        let out = args.required("--out")?;
+        let lowered = abcde::recover_method(&abc, method, &isa)?;
+        return ir_report::method(Path::new(out), entry, &hash, method, &lowered);
+    }
     if args.command == "disasm" {
         let instructions = method
             .code
@@ -337,10 +337,11 @@ fn run() -> Result<()> {
     for diagnostic in &result.lowered.diagnostics {
         eprintln!("note: {diagnostic}");
     }
+    let source = args.source_view(&result.source, || result.simplified_source())?;
     if let Some(path) = args.get("--ir") {
         write_json(Path::new(path), &sidecar(&result, method))?;
     }
-    output(&result.source, args.get("--out"))
+    output(&source, args.get("--out"))
 }
 
 fn metadata(method: &Method) -> serde_json::Value {

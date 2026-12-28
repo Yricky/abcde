@@ -35,14 +35,36 @@ pub struct Decompiled {
 
 impl Decompiled {
     pub fn simplified_source(&self) -> Result<String> {
-        emit::emit_simplified_function(&self.lowered.function, &self.lowered.imports)
+        self.lowered.simplified_source()
     }
 }
 
-pub fn decompile(abc: &abc::Abc, method: &abc::Method, isa: &isa::Isa) -> Result<Decompiled> {
+impl lower::Lowered {
+    /// Emit a standalone method fragment. A recovered module or contextual
+    /// template instead requires its own surrounding bindings and dialect.
+    pub fn emit_method(&self) -> Result<String> {
+        emit::emit_with_imports(&self.function, &self.imports)
+    }
+
+    pub fn simplified_source(&self) -> Result<String> {
+        emit::emit_simplified_function(&self.function, &self.imports)
+    }
+}
+
+/// Decode and recover a single method without an Oxc program or source
+/// validation. Lazy reads can be inspected even with no JS representation.
+pub fn recover_method(
+    abc: &abc::Abc,
+    method: &abc::Method,
+    isa: &isa::Isa,
+) -> Result<lower::Lowered> {
     let code = method.code.as_ref().context("method has no code")?;
     let instructions = code.decode(isa).context("decode_failed")?;
-    decompile_decoded_with_isa(abc, method, &instructions, isa)
+    lower::lower_with_isa(abc, method, &instructions, isa)
+}
+
+pub fn decompile(abc: &abc::Abc, method: &abc::Method, isa: &isa::Isa) -> Result<Decompiled> {
+    decompiled(recover_method(abc, method, isa)?)
 }
 
 pub fn decompile_decoded(
@@ -60,9 +82,11 @@ pub fn decompile_decoded_with_isa(
     instructions: &[isa::Instruction],
     isa: &isa::Isa,
 ) -> Result<Decompiled> {
-    let lowered = lower::lower_with_isa(abc, method, instructions, isa)?;
-    let source = emit::emit_with_imports(&lowered.function, &lowered.imports)
-        .context("ast_validation_failed")?;
+    decompiled(lower::lower_with_isa(abc, method, instructions, isa)?)
+}
+
+fn decompiled(lowered: lower::Lowered) -> Result<Decompiled> {
+    let source = lowered.emit_method().context("ast_validation_failed")?;
     Ok(Decompiled { source, lowered })
 }
 
