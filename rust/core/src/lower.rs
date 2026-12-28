@@ -299,7 +299,12 @@ fn lower_inner(
         crate::exception::ExceptionLayout::checked(code, instructions)?
     };
     let layout = checked.layout;
-    let instructions = checked.instructions.as_ref();
+    let mut normalized = checked.instructions;
+    let completions = crate::completion::Completions::verify(code, &normalized, &layout);
+    if !completions.is_empty() {
+        completions.normalize(normalized.to_mut());
+    }
+    let instructions = normalized.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
     let iterations =
         crate::iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
@@ -332,6 +337,9 @@ fn lower_inner(
     let mut invocations = Invocations::new();
     let mut blocks = Vec::new();
     let mut diagnostics = BTreeSet::new();
+    if !completions.is_empty() {
+        diagnostics.insert("Cleanup preserves serialized handler coverage and rethrow priority. Inlined cleanup on an early return can itself be protected and execute again if it throws.".into());
+    }
     if spreads.uses_apply {
         diagnostics.insert("Spread calls require standard Reflect.apply and Reflect.construct on the already materialized argument array.".into());
     }
@@ -349,6 +357,25 @@ fn lower_inner(
         let mut statements = Vec::new();
         for ins in &instructions[block.instructions.clone()] {
             if dead_copies.contains(&ins.offset) || iterations.contains(ins.offset) {
+                continue;
+            }
+            if let Some(&(owner, exceptional)) = completions.stores.get(&ins.offset) {
+                statements.push(Statement::at(
+                    ins.offset,
+                    Stmt::Assign {
+                        target: Expr::name(format!("__abc_pending_{owner:x}")),
+                        value: Expr::Bool(exceptional),
+                    },
+                ));
+            }
+            if let Some(owner) = completions.tests.get(&ins.offset) {
+                statements.push(Statement::at(
+                    ins.offset,
+                    Stmt::Assign {
+                        target: Expr::name(ACC),
+                        value: Expr::name(format!("__abc_pending_{owner:x}")),
+                    },
+                ));
                 continue;
             }
             if matches!(
@@ -775,7 +802,7 @@ fn lower_inner(
         }
     }
     for name in names {
-        if name == ACC || name.starts_with("__abc_v") {
+        if name == ACC || name.starts_with("__abc_v") || name.starts_with("__abc_pending_") {
             declarations.push(Statement::synthetic(Stmt::Let { name, value: None }));
         }
     }
@@ -1517,7 +1544,10 @@ fn structure_exceptions(
         for (i, b) in blocks
             .iter()
             .enumerate()
-            .filter(|(i, _)| !removed.contains(i))
+            // The whole method was decoded and validated. A dead compiler
+            // branch after a return is not an external entry into a live
+            // handler or continuation.
+            .filter(|(i, _)| live.contains(i) && !removed.contains(i))
         {
             for successor in successors(b) {
                 ensure!(

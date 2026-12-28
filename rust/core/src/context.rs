@@ -619,6 +619,11 @@ impl ContextIndex {
                 {
                     iterations.hide_completion_sentinels(instructions.to_mut());
                 }
+                let completions =
+                    crate::completion::Completions::verify(code, &instructions, &layout);
+                if !completions.is_empty() {
+                    completions.normalize(instructions.to_mut());
+                }
                 let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
                 crate::lexical::discover(
                     method,

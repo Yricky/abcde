@@ -5,6 +5,7 @@ pub mod bindings;
 pub mod browse;
 pub mod cfg;
 pub mod classes;
+mod completion;
 pub mod context;
 mod dynamic_import;
 pub mod effects;
