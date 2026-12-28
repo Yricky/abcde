@@ -211,7 +211,10 @@ class IrOpSemanticLowerer {
             is IrOp.UaExp.Dec -> SemanticExpr.Literal("(${renderFallbackExpr(expr(exp.source, location, registerContext))} - 1)")
             is IrOp.UaExp.IsTrue -> SemanticExpr.Literal("(${renderFallbackExpr(expr(exp.source, location, registerContext))} == true)")
             is IrOp.UaExp.IsFalse -> SemanticExpr.Literal("(${renderFallbackExpr(expr(exp.source, location, registerContext))} == false)")
-            is IrOp.UaExp.GetTemplateObject -> unsupported(location, "template object lowering is not implemented")
+            is IrOp.UaExp.GetTemplateObject -> SemanticExpr.Call(
+                SemanticExpr.Name("__abc_get_template_object"),
+                listOf(expr(exp.source, location, registerContext))
+            )
         }
     }
 

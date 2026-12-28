@@ -127,4 +127,36 @@ class IrOpSemanticLowererTest {
             method.statements
         )
     }
+
+    @Test
+    fun lowersTemplateObjectThroughRuntimeHelper() {
+        val method = IrOpSemanticLowerer().lower(
+            name = "template",
+            parameters = emptyList(),
+            registerCount = 0,
+            ops = listOf(
+                LocatedIrOp(
+                    op = IrOp.AssignReg(
+                        left = FunSimCtx.RegId.ACC,
+                        right = IrOp.UaExp.GetTemplateObject(IrOp.LoadReg(FunSimCtx.RegId.ACC))
+                    ),
+                    location = BytecodeLocation("template", 0x100, 0x0, 0, "gettemplateobject")
+                )
+            )
+        )
+
+        assertEquals(
+            listOf(
+                SemanticStatement.Assign(
+                    SemanticExpr.Acc,
+                    SemanticExpr.Call(
+                        SemanticExpr.Name("__abc_get_template_object"),
+                        listOf(SemanticExpr.Acc)
+                    ),
+                    BytecodeLocation("template", 0x100, 0x0, 0, "gettemplateobject")
+                )
+            ),
+            method.statements
+        )
+    }
 }

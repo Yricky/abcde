@@ -18,6 +18,15 @@ sealed interface IrOp {
                         0x01.toByte() -> AssignObj(ObjField.Value(regId(item.opUnits[4]), regId(item.opUnits[3])), LoadReg.acc)
                         0x02.toByte() -> AssignObj(ObjField.Index(regId(item.opUnits[4]),item.opUnits[3].toUnsignedInt()), LoadReg.acc)
                         0x03.toByte() -> RuntimeCall("__abc_to_property_key", listOf(LoadReg.acc)).st2Acc()
+                        0x04.toByte() -> RuntimeStatement(
+                            "__abc_create_private_property",
+                            listOf(
+                                JustImm(JSValue.Number(item.opUnits[2].toUnsignedInt())),
+                                JustImm(JSValue.InternalLiteral("literalarray", item.opUnits[3].toUnsignedInt().toString()))
+                            )
+                        )
+                        0x05.toByte() -> definePrivateProperty(item, levelIndex = 3, slotIndex = 4, objIndex = 5)
+                        0x06.toByte() -> CallAcc(overrideThis = regId(item.opUnits[3])).st2Acc()
 
                         0x07.toByte() -> NewClass(
                             JSValue.Function((item.ins.format[3] as InstFmt.MId).getMethod(item), item.opUnits[5].toUnsignedInt()),
@@ -32,11 +41,14 @@ sealed interface IrOp {
                     }
                     0xfc.toByte() -> Deprecated
                     0xfd.toByte() -> when(opCode){
+                        0x00.toByte() -> createObjectWithExcludedKeys(item, countIndex = 2, objIndex = 3, firstExcludedIndex = 4)
+                        0x01.toByte() -> newObjRange(item, countIndex = 2, startIndex = 3)
                         0x02.toByte() -> NewLex(item.opUnits[2].toUnsignedInt())
                         0x03.toByte() -> NewLex(item.opUnits[2].toUnsignedInt())
                         0x04.toByte() -> callRange(item, countIndex = 2, startIndex = 3)
                         0x05.toByte() -> callThisRange(item, countIndex = 2, startIndex = 3)
                         0x06.toByte() -> superCallThisRange(item, countIndex = 2, startIndex = 3)
+                        0x07.toByte() -> superCallArrowRange(item, countIndex = 2, startIndex = 3)
                         0x0a.toByte() -> AssignObj(ObjField.Index(regId(item.opUnits[2]), item.opUnits[3].toUnsignedInt()), LoadReg.acc)
                         0x0b.toByte() -> copyRestArgs(item.opUnits[2].toUnsignedInt())
                         0x0c.toByte() -> LoadReg(FunSimCtx.RegId.lexId(item.opUnits[2].toUnsignedInt(), item.opUnits[3].toUnsignedInt())).st2Acc()
@@ -44,6 +56,7 @@ sealed interface IrOp {
                         0x0f.toByte() -> StoreModuleVar(item.opUnits[2].toUnsignedInt())
                         0x10.toByte() -> LoadModuleVar(item.opUnits[2].toUnsignedInt()).st2Acc()
                         0x11.toByte() -> LoadExternalModule(item.asm.code.method.clazz!!.moduleInfo!!.regularImports[item.opUnits[2].toUnsignedInt()]).st2Acc()
+                        0x14.toByte() -> callThisRange(item, countIndex = 2, startIndex = 4)
                         else -> UnImplemented(item)
                     }
                     0xfe.toByte() -> when(opCode){
@@ -147,6 +160,7 @@ sealed interface IrOp {
                 0x36.toByte() -> RuntimeCall("__abc_get_next_prop_name", listOf(LoadReg(regId(item.opUnits[1])))).st2Acc()
                 0x37.toByte() -> AssignReg(LoadReg.ACC,ObjField.Value(regId(item.opUnits[2]), LoadReg.ACC))
                 0x38.toByte() -> AssignObj(ObjField.Value(regId(item.opUnits[2]), regId(item.opUnits[3])), LoadReg.acc)
+                0x39.toByte() -> loadSuperByValue(item, receiverIndex = 2)
 
                 0x3a.toByte() -> AssignReg(LoadReg.ACC, ObjField.Index(LoadReg.ACC,item.opUnits[2].toUnsignedInt()))
                 0x3b.toByte() -> AssignObj(ObjField.Index(regId(item.opUnits[2]), item.opUnits[3].toUnsignedInt()), LoadReg.acc)
@@ -160,6 +174,8 @@ sealed interface IrOp {
                 0x43.toByte() -> AssignObj(ObjField.Name(regId(item.opUnits[3]),(item.ins.format[2] as InstFmt.SId).getString(item)), LoadReg.acc)
                 0x44.toByte() -> AssignReg(regId(item.opUnits[1]), regId(item.opUnits[2]).ld())
                 0x45.toByte() -> AssignReg(regId(item.opUnits[1]), regId(item.opUnits[2]).ld())
+                0x47.toByte() -> storeGlobalName(item)
+                0x48.toByte() -> storeGlobalName(item)
 
                 0x49.toByte() -> ObjField.Name(
                     FunSimCtx.RegId.THIS,
@@ -169,15 +185,31 @@ sealed interface IrOp {
                     "__abc_load_super_by_name",
                     listOf(LoadReg.acc, JustImm(JSValue.Str((item.ins.format[2] as InstFmt.SId).getString(item))))
                 ).st2Acc()
-                0x4a.toByte() -> AssignObj(ObjField.Name(regId(item.opUnits[3]),(item.ins.format[2] as InstFmt.SId).getString(item)), FunSimCtx.RegId.THIS.ld())
+                0x4a.toByte() -> AssignObj(
+                    ObjField.Name(FunSimCtx.RegId.THIS, (item.ins.format[2] as InstFmt.SId).getString(item)),
+                    LoadReg.acc
+                )
                 0x4b.toByte() -> ObjField.Value(FunSimCtx.RegId.THIS, LoadReg.ACC).st2Acc()
-                0x4c.toByte() -> AssignObj(ObjField.Value(FunSimCtx.RegId.THIS, regId(item.opUnits[3])), LoadReg.acc)
+                0x4c.toByte() -> AssignObj(ObjField.Value(FunSimCtx.RegId.THIS, regId(item.opUnits[2])), LoadReg.acc)
                 0x4d.toByte() -> Jump(item.opUnits[1].toInt())
                 0x4e.toByte() -> Jump(item.opUnits[1].toInt())
                 0x4f.toByte() -> JumpIf(item.opUnits[1].toInt(), BiExp.Eq(LoadReg.acc, JSValue.Number(0).just()))
                 0x50.toByte() -> JumpIf(item.opUnits[1].toInt(), BiExp.Eq(LoadReg.acc, JSValue.Number(0).just()))
                 0x51.toByte() -> JumpIf(item.opUnits[1].toInt(), BiExp.NEq(LoadReg.acc, JSValue.Number(0).just()))
-                in (0x52.toByte() .. 0x5f.toByte()) -> Disabled
+                0x52.toByte() -> jumpIfAcc(item, BiExp.StrictEq(LoadReg.acc, JSValue.Number(0).just()))
+                0x53.toByte() -> jumpIfAcc(item, BiExp.StrictNEq(LoadReg.acc, JSValue.Number(0).just()))
+                0x54.toByte() -> jumpIfAcc(item, BiExp.Eq(LoadReg.acc, JSValue.Null.just()))
+                0x55.toByte() -> jumpIfAcc(item, BiExp.NEq(LoadReg.acc, JSValue.Null.just()))
+                0x56.toByte() -> jumpIfAcc(item, BiExp.StrictEq(LoadReg.acc, JSValue.Null.just()))
+                0x57.toByte() -> jumpIfAcc(item, BiExp.StrictNEq(LoadReg.acc, JSValue.Null.just()))
+                0x58.toByte() -> jumpIfAcc(item, BiExp.Eq(LoadReg.acc, JSValue.Undefined.just()))
+                0x59.toByte() -> jumpIfAcc(item, BiExp.NEq(LoadReg.acc, JSValue.Undefined.just()))
+                0x5a.toByte() -> jumpIfAcc(item, BiExp.StrictEq(LoadReg.acc, JSValue.Undefined.just()))
+                0x5b.toByte() -> jumpIfAcc(item, BiExp.StrictNEq(LoadReg.acc, JSValue.Undefined.just()))
+                0x5c.toByte() -> jumpIfReg(item, BiExp.Eq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
+                0x5d.toByte() -> jumpIfReg(item, BiExp.NEq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
+                0x5e.toByte() -> jumpIfReg(item, BiExp.StrictEq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
+                0x5f.toByte() -> jumpIfReg(item, BiExp.StrictNEq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
                 0x60.toByte() -> AssignReg(LoadReg.ACC, regId(item.opUnits[1]).ld())
                 0x61.toByte() -> AssignReg(regId(item.opUnits[1]), LoadReg.acc)
                 0x62.toByte() -> AssignReg(LoadReg.ACC, JustImm(JSValue.Number(item.opUnits[1])))
@@ -196,9 +228,11 @@ sealed interface IrOp {
                 0x6b.toByte() -> JSValue.Infinity.just().st2Acc()
                 0x6c.toByte() -> LoadReg(FunSimCtx.RegId.ARGUMENTS).st2Acc()
                 0x6d.toByte() -> LoadReg(FunSimCtx.RegId.GLOBAL).st2Acc()
-                0x6e.toByte() -> Disabled
+                0x6e.toByte() -> LoadReg(FunSimCtx.RegId.regId(item.asm.code.numVRegs + 1)).st2Acc()
                 0x6f.toByte() -> LoadReg(FunSimCtx.RegId.THIS).st2Acc()
                 0x70.toByte() -> JSValue.Hole.just().st2Acc()
+                0x71.toByte() -> createRegExpWithLiteral(item)
+                0x72.toByte() -> createRegExpWithLiteral(item)
 
                 0x73.toByte() -> callRange(item, countIndex = 2, startIndex = 3)
                 0x74.toByte() -> JSValue.Function(
@@ -223,6 +257,7 @@ sealed interface IrOp {
                 0x7d.toByte() -> LoadModuleVar(item.opUnits[1].toUnsignedInt()).st2Acc()
 
                 0x7e.toByte() -> LoadExternalModule(item.asm.code.method.clazz!!.moduleInfo!!.regularImports[item.opUnits[1].toUnsignedInt()]).st2Acc()
+                0x7f.toByte() -> storeGlobalName(item)
 
                 0x80.toByte() -> JSValue.ArrInst(emptyList()).just().st2Acc()
                 0x81.toByte() -> JSValue.asArr(item.asm,(item.ins.format[2] as InstFmt.LId).getLA(item)).just().st2Acc()
@@ -236,6 +271,7 @@ sealed interface IrOp {
                 0x84.toByte() -> UaExp.TypeOf(LoadReg.acc).st2Acc()
                 0x85.toByte() -> AssignReg(LoadReg.ACC,ObjField.Value(regId(item.opUnits[2]), LoadReg.ACC))
                 0x86.toByte() -> AssignObj(ObjField.Value(regId(item.opUnits[2]), regId(item.opUnits[3])), LoadReg.acc)
+                0x87.toByte() -> loadSuperByValue(item, receiverIndex = 2)
 
                 0x88.toByte() -> AssignReg(LoadReg.ACC, ObjField.Index(LoadReg.ACC,item.opUnits[2].toUnsignedInt()))
                 0x89.toByte() -> AssignObj(ObjField.Index(regId(item.opUnits[2]),item.opUnits[3].toUnsignedInt()),LoadReg.acc)
@@ -243,6 +279,7 @@ sealed interface IrOp {
                 0x8b.toByte() -> AssignReg(FunSimCtx.RegId.lexId(item.opUnits[1].toUnsignedInt(), item.opUnits[2].toUnsignedInt()), LoadReg.acc)
 
                 0x8c.toByte() -> ObjField.Name(FunSimCtx.RegId.GLOBAL, (item.ins.format[2] as InstFmt.SId).getString(item)).st2Acc()
+                0x8d.toByte() -> storeGlobalName(item)
                 0x8e.toByte() -> storeOwnByNameWithNameSet(item)
 
                 0x90.toByte() -> ObjField.Name(LoadReg.ACC, (item.ins.format[2] as InstFmt.SId).getString(item)).st2Acc()
@@ -251,6 +288,16 @@ sealed interface IrOp {
                     "__abc_load_super_by_name",
                     listOf(LoadReg.acc, JustImm(JSValue.Str((item.ins.format[2] as InstFmt.SId).getString(item))))
                 ).st2Acc()
+                0x93.toByte() -> ObjField.Name(
+                    FunSimCtx.RegId.THIS,
+                    (item.ins.format[2] as InstFmt.SId).getString(item)
+                ).st2Acc()
+                0x94.toByte() -> AssignObj(
+                    ObjField.Name(FunSimCtx.RegId.THIS, (item.ins.format[2] as InstFmt.SId).getString(item)),
+                    LoadReg.acc
+                )
+                0x95.toByte() -> ObjField.Value(FunSimCtx.RegId.THIS, LoadReg.ACC).st2Acc()
+                0x96.toByte() -> AssignObj(ObjField.Value(FunSimCtx.RegId.THIS, regId(item.opUnits[2])), LoadReg.acc)
 
                 0x8f.toByte() -> AssignReg(regId(item.opUnits[1]), regId(item.opUnits[2]).ld())
 
@@ -264,7 +311,20 @@ sealed interface IrOp {
                 0x9a.toByte() -> JumpIf(item.opUnits[1].toInt(), BiExp.Eq(LoadReg.acc, JSValue.Number(0).just()))
                 0x9b.toByte() -> JumpIf(item.opUnits[1].toInt(), BiExp.NEq(LoadReg.acc, JSValue.Number(0).just()))
                 0x9c.toByte() -> JumpIf(item.opUnits[1].toInt(), BiExp.NEq(LoadReg.acc, JSValue.Number(0).just()))
-                in (0x9d.toByte() .. 0xaa.toByte()) -> Disabled
+                0x9d.toByte() -> jumpIfAcc(item, BiExp.StrictEq(LoadReg.acc, JSValue.Number(0).just()))
+                0x9e.toByte() -> jumpIfAcc(item, BiExp.StrictNEq(LoadReg.acc, JSValue.Number(0).just()))
+                0x9f.toByte() -> jumpIfAcc(item, BiExp.Eq(LoadReg.acc, JSValue.Null.just()))
+                0xa0.toByte() -> jumpIfAcc(item, BiExp.NEq(LoadReg.acc, JSValue.Null.just()))
+                0xa1.toByte() -> jumpIfAcc(item, BiExp.StrictEq(LoadReg.acc, JSValue.Null.just()))
+                0xa2.toByte() -> jumpIfAcc(item, BiExp.StrictNEq(LoadReg.acc, JSValue.Null.just()))
+                0xa3.toByte() -> jumpIfAcc(item, BiExp.Eq(LoadReg.acc, JSValue.Undefined.just()))
+                0xa4.toByte() -> jumpIfAcc(item, BiExp.NEq(LoadReg.acc, JSValue.Undefined.just()))
+                0xa5.toByte() -> jumpIfAcc(item, BiExp.StrictEq(LoadReg.acc, JSValue.Undefined.just()))
+                0xa6.toByte() -> jumpIfAcc(item, BiExp.StrictNEq(LoadReg.acc, JSValue.Undefined.just()))
+                0xa7.toByte() -> jumpIfReg(item, BiExp.Eq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
+                0xa8.toByte() -> jumpIfReg(item, BiExp.NEq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
+                0xa9.toByte() -> jumpIfReg(item, BiExp.StrictEq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
+                0xaa.toByte() -> jumpIfReg(item, BiExp.StrictNEq(LoadReg.acc, LoadReg(regId(item.opUnits[1]))))
 
                 0xab.toByte() -> RuntimeCall(
                     "__abc_get_iterator",
@@ -281,6 +341,7 @@ sealed interface IrOp {
                     "__abc_create_iter_result_obj",
                     listOf(LoadReg(regId(item.opUnits[1])), LoadReg(regId(item.opUnits[2])))
                 ).st2Acc()
+                0xb3.toByte() -> createObjectWithExcludedKeys(item, countIndex = 1, objIndex = 2, firstExcludedIndex = 3)
                 0xb4.toByte() -> newObjApply(item)
                 0xb5.toByte() -> newObjApply(item)
                 0xb7.toByte() -> RuntimeCall("__abc_create_async_generator_obj", listOf(LoadReg(regId(item.opUnits[1])))).st2Acc()
@@ -300,6 +361,7 @@ sealed interface IrOp {
                     "__abc_apply",
                     listOf(LoadReg.acc, LoadReg(regId(item.opUnits[2])), LoadReg(regId(item.opUnits[3])))
                 ).st2Acc()
+                0xbb.toByte() -> superCallArrowRange(item, countIndex = 2, startIndex = 3)
                 0xbc.toByte() -> RuntimeCall(
                     "__abc_define_getter_setter_by_value",
                     listOf(
@@ -326,10 +388,16 @@ sealed interface IrOp {
                     "__abc_async_function_await_uncaught",
                     listOf(LoadReg(regId(item.opUnits[1])), LoadReg.acc)
                 ).st2Acc()
+                0xc5.toByte() -> RuntimeCall(
+                    "__abc_copy_data_properties",
+                    listOf(LoadReg(regId(item.opUnits[1])), LoadReg.acc)
+                ).st2Acc()
 
                 0xc6.toByte() -> StoreArraySpread(regId(item.opUnits[1]), regId(item.opUnits[2]))
                 0xc7.toByte() -> AssignObj(ObjField.Name(LoadReg.ACC, JSValue.PROTO), regId(item.opUnits[2]).ld())
                 0xc8.toByte() -> AssignObj(ObjField.Value(regId(item.opUnits[2]), regId(item.opUnits[3])), LoadReg.acc)
+                0xc9.toByte() -> storeSuperByValue(item, receiverIndex = 2, propertyIndex = 3)
+                0xca.toByte() -> storeSuperByValue(item, receiverIndex = 2, propertyIndex = 3)
 
                 0xcb.toByte() -> AssignObj(ObjField.Index(regId(item.opUnits[2]),item.opUnits[3].toUnsignedInt()), LoadReg.acc)
                 0xcc.toByte() -> AssignObj(
@@ -361,6 +429,23 @@ sealed interface IrOp {
                     "__abc_get_async_iterator",
                     listOf(LoadReg.acc, JustImm(JSValue.Number(item.opUnits[1].toUnsignedInt())))
                 ).st2Acc()
+                0xd8.toByte() -> RuntimeCall(
+                    "__abc_load_private_property",
+                    listOf(
+                        JustImm(JSValue.Number(item.opUnits[2].toUnsignedInt())),
+                        JustImm(JSValue.Number(item.opUnits[3].toUnsignedInt())),
+                        LoadReg.acc
+                    )
+                ).st2Acc()
+                0xd9.toByte() -> definePrivateProperty(item, levelIndex = 2, slotIndex = 3, objIndex = 4)
+                0xda.toByte() -> RuntimeCall(
+                    "__abc_test_private_in",
+                    listOf(
+                        JustImm(JSValue.Number(item.opUnits[2].toUnsignedInt())),
+                        JustImm(JSValue.Number(item.opUnits[3].toUnsignedInt())),
+                        LoadReg.acc
+                    )
+                ).st2Acc()
 
                 0xdb.toByte() -> AssignObj(
                     ObjField.Name(regId(item.opUnits[3]),(item.ins.format[2] as InstFmt.SId).getString(item)),
@@ -370,9 +455,92 @@ sealed interface IrOp {
                     ObjField.Name(regId(item.opUnits[3]),(item.ins.format[2] as InstFmt.SId).getString(item)),
                     LoadReg.acc
                 )
+                0xdd.toByte() -> callThisWithArgs(item, receiverIndex = 3, argStartIndex = 4, argCount = 0)
+                0xde.toByte() -> callThisWithArgs(item, receiverIndex = 3, argStartIndex = 4, argCount = 1)
+                0xdf.toByte() -> callThisWithArgs(item, receiverIndex = 3, argStartIndex = 4, argCount = 2)
+                0xe0.toByte() -> callThisWithArgs(item, receiverIndex = 3, argStartIndex = 4, argCount = 3)
+                0xe1.toByte() -> callThisRange(item, countIndex = 2, startIndex = 4)
 
                 else -> UnImplemented(item)
             }
+        }
+
+        private fun storeGlobalName(item: AsmItem): IrOp {
+            return AssignObj(
+                ObjField.Name(FunSimCtx.RegId.GLOBAL, (item.ins.format[2] as InstFmt.SId).getString(item)),
+                LoadReg.acc
+            )
+        }
+
+        private fun jumpIfAcc(item: AsmItem, condition: Expression): IrOp {
+            return JumpIf(item.opUnits[1].toInt(), condition)
+        }
+
+        private fun jumpIfReg(item: AsmItem, condition: Expression): IrOp {
+            return JumpIf(item.opUnits[2].toInt(), condition)
+        }
+
+        private fun createRegExpWithLiteral(item: AsmItem): IrOp {
+            return RuntimeCall(
+                "__abc_create_regexp_with_literal",
+                listOf(
+                    JustImm(JSValue.Str((item.ins.format[2] as InstFmt.SId).getString(item))),
+                    JustImm(JSValue.Number(item.opUnits[3].toUnsignedInt()))
+                )
+            ).st2Acc()
+        }
+
+        private fun createObjectWithExcludedKeys(
+            item: AsmItem,
+            countIndex: Int,
+            objIndex: Int,
+            firstExcludedIndex: Int
+        ): IrOp {
+            val count = item.opUnits[countIndex].toUnsignedInt()
+            val firstExcluded = item.opUnits[firstExcludedIndex].toUnsignedInt()
+            val args: List<Expression> = listOf(LoadReg(regId(item.opUnits[objIndex]))) +
+                    rangeRegs(firstExcluded, count + 1).map { LoadReg(it) }
+            return RuntimeCall("__abc_create_object_with_excluded_keys", args).st2Acc()
+        }
+
+        private fun newObjRange(item: AsmItem, countIndex: Int, startIndex: Int): IrOp {
+            val clazz = item.opUnits[startIndex].toUnsignedInt()
+            val argC = item.opUnits[countIndex].toUnsignedInt()
+            val args = if(argC > 1) ((clazz + 1) until (clazz + argC)) else emptyList()
+            return AssignReg(FunSimCtx.RegId.ACC, NewInst(regId(clazz), args.map { regId(it) }))
+        }
+
+        private fun loadSuperByValue(item: AsmItem, receiverIndex: Int): IrOp {
+            return RuntimeCall(
+                "__abc_load_super_by_value",
+                listOf(LoadReg(regId(item.opUnits[receiverIndex])), LoadReg.acc)
+            ).st2Acc()
+        }
+
+        private fun storeSuperByValue(item: AsmItem, receiverIndex: Int, propertyIndex: Int): IrOp {
+            return RuntimeStatement(
+                "__abc_store_super_by_value",
+                listOf(LoadReg(regId(item.opUnits[receiverIndex])), LoadReg(regId(item.opUnits[propertyIndex])), LoadReg.acc)
+            )
+        }
+
+        private fun definePrivateProperty(item: AsmItem, levelIndex: Int, slotIndex: Int, objIndex: Int): IrOp {
+            return RuntimeStatement(
+                "__abc_define_private_property",
+                listOf(
+                    JustImm(JSValue.Number(item.opUnits[levelIndex].toUnsignedInt())),
+                    JustImm(JSValue.Number(item.opUnits[slotIndex].toUnsignedInt())),
+                    LoadReg(regId(item.opUnits[objIndex])),
+                    LoadReg.acc
+                )
+            )
+        }
+
+        private fun callThisWithArgs(item: AsmItem, receiverIndex: Int, argStartIndex: Int, argCount: Int): IrOp {
+            return CallAcc(
+                args = (argStartIndex until argStartIndex + argCount).map { regId(item.opUnits[it]) },
+                overrideThis = regId(item.opUnits[receiverIndex])
+            ).st2Acc()
         }
 
         private fun callRange(item: AsmItem, countIndex: Int, startIndex: Int): IrOp {
@@ -394,6 +562,13 @@ sealed interface IrOp {
             val count = item.opUnits[countIndex].toUnsignedInt()
             val start = item.opUnits[startIndex].toUnsignedInt()
             return SuperCall(rangeRegs(start, count)).st2Acc()
+        }
+
+        private fun superCallArrowRange(item: AsmItem, countIndex: Int, startIndex: Int): IrOp {
+            val count = item.opUnits[countIndex].toUnsignedInt()
+            val start = item.opUnits[startIndex].toUnsignedInt()
+            val args: List<Expression> = listOf(LoadReg.acc) + rangeRegs(start, count).map { LoadReg(it) }
+            return RuntimeCall("__abc_super_call_arrow", args).st2Acc()
         }
 
         private fun copyRestArgs(start: Int): IrOp {

@@ -30,11 +30,11 @@
     }
   ],
   "min_version": "0.0.0.2",
-  "version": "13.0.1.0",
+  "version": "24.0.0.0",
   "api_version_map": [
     [
       0,
-      "13.0.1.0"
+      "24.0.0.0"
     ],
     [
       9,
@@ -83,6 +83,22 @@
     [
       20,
       "13.0.1.0"
+    ],
+    [
+      21,
+      "13.0.1.0"
+    ],
+    [
+      22,
+      "13.0.1.0"
+    ],
+    [
+      23,
+      "13.0.1.0"
+    ],
+    [
+      24,
+      "24.0.0.0"
     ]
   ],
   "incompatible_version": [
@@ -386,9 +402,9 @@
   "isa_information": [
     {
       "description": "The last encoding number of various ISA. It should be maintained as long as ISA changes.",
-      "last_opcode_idx": 220,
+      "last_opcode_idx": 225,
       "last_throw_prefixed_opcode_idx": 9,
-      "last_wide_prefixed_opcode_idx": 19,
+      "last_wide_prefixed_opcode_idx": 20,
       "last_deprecated_prefixed_opcode_idx": 46,
       "last_callruntime_prefixed_opcode_idx": 27
     }
@@ -2523,6 +2539,102 @@
           "prefix": "wide",
           "properties": [
             "range_0"
+          ]
+        },
+        {
+          "sig": "callthis0withname imm:u8, string_id, v:in:top",
+          "acc": "inout:top",
+          "opcode_idx": [
+            221
+          ],
+          "format": [
+            "op_imm_8_id_16_v_8"
+          ],
+          "properties": [
+            "jit_ic_slot",
+            "two_slot",
+            "eight_bit_ic",
+            "string_id"
+          ]
+        },
+        {
+          "sig": "callthis1withname imm:u8, string_id, v1:in:top, v2:in:top",
+          "acc": "inout:top",
+          "opcode_idx": [
+            222
+          ],
+          "format": [
+            "op_imm_8_id_16_v1_8_v2_8"
+          ],
+          "properties": [
+            "jit_ic_slot",
+            "two_slot",
+            "eight_bit_ic",
+            "string_id"
+          ]
+        },
+        {
+          "sig": "callthis2withname imm:u8, string_id, v1:in:top, v2:in:top, v3:in:top",
+          "acc": "inout:top",
+          "opcode_idx": [
+            223
+          ],
+          "format": [
+            "op_imm_8_id_16_v1_8_v2_8_v3_8"
+          ],
+          "properties": [
+            "jit_ic_slot",
+            "two_slot",
+            "eight_bit_ic",
+            "string_id"
+          ]
+        },
+        {
+          "sig": "callthis3withname imm:u8, string_id, v1:in:top, v2:in:top, v3:in:top, v4:in:top",
+          "acc": "inout:top",
+          "opcode_idx": [
+            224
+          ],
+          "format": [
+            "op_imm_8_id_16_v1_8_v2_8_v3_8_v4_8"
+          ],
+          "properties": [
+            "jit_ic_slot",
+            "two_slot",
+            "eight_bit_ic",
+            "string_id"
+          ]
+        },
+        {
+          "sig": "callthisrangewithname imm1:u8, imm2:u8, string_id, v:in:top",
+          "acc": "inout:top",
+          "opcode_idx": [
+            225
+          ],
+          "format": [
+            "op_imm1_8_imm2_8_id_16_v_8"
+          ],
+          "properties": [
+            "jit_ic_slot",
+            "two_slot",
+            "eight_bit_ic",
+            "range_0",
+            "string_id"
+          ]
+        },
+        {
+          "sig": "wide.callthisrangewithname imm:u16, string_id, v:in:top",
+          "acc": "inout:top",
+          "opcode_idx": [
+            20
+          ],
+          "format": [
+            "pref_op_imm_16_id_16_v_8"
+          ],
+          "prefix": "wide",
+          "properties": [
+            "range_1",
+            "string_id"
           ]
         }
       ]

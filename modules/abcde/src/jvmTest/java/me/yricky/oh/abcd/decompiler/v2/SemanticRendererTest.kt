@@ -101,6 +101,67 @@ class SemanticRendererTest {
     }
 
     @Test
+    fun readableModeCanRecoverAsyncAwaitStateMachine() {
+        val method = SemanticMethod(
+            name = "resolveMessageLinkMessages",
+            parameters = listOf(
+                "FunctionObject",
+                "NewTarget",
+                "this",
+                "routeConfig",
+                "rustClient",
+                "link",
+                "previewToken",
+                "token",
+                "openFromChatId",
+                "uiContext"
+            ),
+            registerCount = 13,
+            statements = listOf(
+                raw("/* try 0x4..0xa7 catch(type=0, handler=0xa7, size=0) */"),
+                raw("/* nop */"),
+                assign(reg(0), call(name("__abc_async_function_enter"))),
+                assignAcc(SemanticExpr.Literal("1")),
+                assign(reg(2), SemanticExpr.Acc)
+            ) + asyncReturnIfTrue(
+                methodName = "step1",
+                labelAfterReturn = "label_step2"
+            ) + asyncReturnIfTrue(
+                methodName = "step2",
+                labelAfterReturn = "label_resolve"
+            ) + listOf(
+                assignAcc(name("this")),
+                assignAcc(prop(SemanticExpr.Acc, "resolvePermission")),
+                assignAcc(call(prop(SemanticExpr.Acc, "call"), name("this"), name("rustClient"), name("token"), name("routeConfig"))),
+                assignAcc(name("undefined")),
+                assignAcc(call(name("__abc_async_function_resolve"), reg(0), SemanticExpr.Acc)),
+                SemanticStatement.Return(SemanticExpr.Acc),
+                assign(reg(1), SemanticExpr.Acc),
+                assignAcc(reg(1)),
+                assignAcc(call(name("__abc_async_function_reject"), reg(0), SemanticExpr.Acc)),
+                SemanticStatement.Return(SemanticExpr.Acc)
+            )
+        )
+
+        val result = ReadableRenderer().renderMethod(method)
+
+        assertEquals(
+            """
+            async function resolveMessageLinkMessages(routeConfig, rustClient, link, previewToken, token, openFromChatId, uiContext) {
+              if (await this.step1(routeConfig, rustClient, link, previewToken, token, openFromChatId, uiContext)) {
+                return;
+              }
+              if (await this.step2(routeConfig, rustClient, link, previewToken, token, openFromChatId, uiContext)) {
+                return;
+              }
+              this.resolvePermission(rustClient, token, routeConfig);
+            }
+            """.trimIndent(),
+            result.text
+        )
+    }
+
+    @Test
     fun escapesPropertyNamesAndStringLiterals() {
         val method = SemanticMethod(
             name = "escaped",
@@ -127,4 +188,63 @@ class SemanticRendererTest {
             result.text
         )
     }
+
+    private fun asyncReturnIfTrue(methodName: String, labelAfterReturn: String): List<SemanticStatement> {
+        return listOf(
+            assignAcc(name("this")),
+            assignAcc(prop(SemanticExpr.Acc, methodName)),
+            assign(reg(5), name("this")),
+            assign(reg(6), name("routeConfig")),
+            assign(reg(7), name("rustClient")),
+            assign(reg(8), name("link")),
+            assign(reg(9), name("previewToken")),
+            assign(reg(10), name("token")),
+            assign(reg(11), name("openFromChatId")),
+            assign(reg(12), name("uiContext")),
+            assignAcc(call(prop(SemanticExpr.Acc, "call"), reg(5), reg(6), reg(7), reg(8), reg(9), reg(10), reg(11), reg(12))),
+            assignAcc(call(name("__abc_async_function_await_uncaught"), reg(0), SemanticExpr.Acc)),
+            assignAcc(call(name("__abc_suspend_generator"), reg(0), SemanticExpr.Acc)),
+            assignAcc(reg(0)),
+            assignAcc(call(name("__abc_resume_generator"), SemanticExpr.Acc)),
+            assign(reg(3), SemanticExpr.Acc),
+            assignAcc(reg(0)),
+            assignAcc(call(name("__abc_get_resume_mode"), SemanticExpr.Acc)),
+            assign(reg(4), SemanticExpr.Acc),
+            assignAcc(reg(2)),
+            assignAcc(SemanticExpr.Literal("(v4 == _acc_)")),
+            raw("if ((_acc_ == 0)) goto ${labelAfterReturn}_no_throw;"),
+            assignAcc(reg(3)),
+            SemanticStatement.Throw(SemanticExpr.Acc),
+            SemanticStatement.Label("${labelAfterReturn}_no_throw"),
+            assignAcc(reg(3)),
+            assignAcc(SemanticExpr.Literal("(_acc_ == false)")),
+            raw("if ((_acc_ != 0)) goto $labelAfterReturn;"),
+            assignAcc(name("undefined")),
+            assignAcc(call(name("__abc_async_function_resolve"), reg(0), SemanticExpr.Acc)),
+            SemanticStatement.Return(SemanticExpr.Acc),
+            SemanticStatement.Label(labelAfterReturn)
+        )
+    }
+
+    private fun assign(target: SemanticExpr, value: SemanticExpr): SemanticStatement {
+        return SemanticStatement.Assign(target = target, value = value)
+    }
+
+    private fun assignAcc(value: SemanticExpr): SemanticStatement {
+        return assign(SemanticExpr.Acc, value)
+    }
+
+    private fun reg(index: Int): SemanticExpr.Register = SemanticExpr.Register(index)
+
+    private fun name(value: String): SemanticExpr.Name = SemanticExpr.Name(value)
+
+    private fun prop(receiver: SemanticExpr, name: String): SemanticExpr.Property {
+        return SemanticExpr.Property(receiver, name)
+    }
+
+    private fun call(callee: SemanticExpr, vararg args: SemanticExpr): SemanticExpr.Call {
+        return SemanticExpr.Call(callee, args.toList())
+    }
+
+    private fun raw(text: String): SemanticStatement.Raw = SemanticStatement.Raw(text)
 }
