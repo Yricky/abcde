@@ -24,7 +24,13 @@ pub struct AppState {
     pub dialogs: DialogHost,
 }
 
+pub const DEFAULT_PORT: u16 = 16566;
+
 pub fn router(state: AppState) -> Router {
+    router_with_port(state, DEFAULT_PORT)
+}
+
+pub fn router_with_port(state: AppState, port: u16) -> Router {
     Router::new()
         .route(
             "/api/health",
@@ -38,7 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{session}/{entry}", get(media))
         .fallback(assets)
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn(local_request))
+        .layer(middleware::from_fn_with_state(port, local_request))
         .with_state(state)
 }
 impl IntoResponse for WorkspaceError {
@@ -183,19 +189,23 @@ async fn assets(request: Request) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
-fn allowed_host(value: &str) -> bool {
-    matches!(value, "127.0.0.1:16566" | "localhost:16566")
+fn allowed_host(value: &str, port: u16) -> bool {
+    let ip_host = format!("127.0.0.1:{port}");
+    let name_host = format!("localhost:{port}");
+    value == ip_host.as_str() || value == name_host.as_str()
 }
-fn local_headers(headers: &HeaderMap) -> bool {
+fn local_headers(headers: &HeaderMap, port: u16) -> bool {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    if !host.is_some_and(allowed_host) {
+    if !host.is_some_and(|value| allowed_host(value, port)) {
         return false;
     }
     if let Some(origin) = headers.get(header::ORIGIN) {
         let Ok(origin) = origin.to_str() else {
             return false;
         };
-        if !matches!(origin, "http://127.0.0.1:16566" | "http://localhost:16566") {
+        let ip_origin = format!("http://127.0.0.1:{port}");
+        let name_origin = format!("http://localhost:{port}");
+        if origin != ip_origin.as_str() && origin != name_origin.as_str() {
             return false;
         }
     }
@@ -203,8 +213,8 @@ fn local_headers(headers: &HeaderMap) -> bool {
         .get("sec-fetch-site")
         .is_none_or(|v| v != "cross-site")
 }
-async fn local_request(request: Request, next: Next) -> Response {
-    if !local_headers(request.headers()) {
+async fn local_request(State(port): State<u16>, request: Request, next: Next) -> Response {
+    if !local_headers(request.headers(), port) {
         return (StatusCode::FORBIDDEN,Json(json!({"error":{"code":"invalid_origin","message":"Only local ABCDecoder requests are allowed"}}))).into_response();
     }
     let mut response = next.run(request).await;
@@ -229,20 +239,96 @@ mod tests {
     #[test]
     fn host_origin_and_fetch_site_checks() {
         let mut headers = HeaderMap::new();
-        assert!(!local_headers(&headers));
+        assert!(!local_headers(&headers, DEFAULT_PORT));
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:16566"));
-        assert!(local_headers(&headers));
+        assert!(local_headers(&headers, DEFAULT_PORT));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://example.org"),
         );
-        assert!(!local_headers(&headers));
+        assert!(!local_headers(&headers, DEFAULT_PORT));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:16566"),
         );
-        assert!(local_headers(&headers));
+        assert!(local_headers(&headers, DEFAULT_PORT));
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!local_headers(&headers));
+        assert!(!local_headers(&headers, DEFAULT_PORT));
+
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(local_headers(&headers, DEFAULT_PORT));
+        headers.insert(header::HOST, HeaderValue::from_static("localhost:16566"));
+        assert!(local_headers(&headers, DEFAULT_PORT));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:16566"),
+        );
+        assert!(local_headers(&headers, DEFAULT_PORT));
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:16567"));
+        assert!(!local_headers(&headers, DEFAULT_PORT));
+    }
+
+    #[test]
+    fn non_default_port_binds_exact_host_and_origin_port() {
+        let port = 18321;
+        let mut headers = HeaderMap::new();
+        assert!(!local_headers(&headers, port));
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18321"));
+        assert!(local_headers(&headers, port));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18321"),
+        );
+        assert!(local_headers(&headers, port));
+
+        headers.insert(header::HOST, HeaderValue::from_static("localhost:18321"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:18321"),
+        );
+        assert!(local_headers(&headers, port));
+
+        // Default port or any other port must not match this listener's port.
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:16566"));
+        assert!(!local_headers(&headers, port));
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18321"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:16566"),
+        );
+        assert!(!local_headers(&headers, port));
+
+        for wrong_host in [
+            "127.0.0.1:18320",
+            "127.0.0.1:18322",
+            "127.0.0.1",
+            "127.0.0.1:18321.",
+        ] {
+            let mut other = HeaderMap::new();
+            other.insert(header::HOST, HeaderValue::from_str(wrong_host).unwrap());
+            assert!(
+                !local_headers(&other, port),
+                "host {wrong_host} must be rejected"
+            );
+        }
+        for wrong_origin in [
+            "http://127.0.0.1:18320",
+            "http://127.0.0.1:18322",
+            "https://127.0.0.1:18321",
+            "http://127.0.0.1:18321/",
+        ] {
+            headers.insert(header::ORIGIN, HeaderValue::from_str(wrong_origin).unwrap());
+            assert!(
+                !local_headers(&headers, port),
+                "origin {wrong_origin} must be rejected"
+            );
+        }
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18321"),
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!local_headers(&headers, port));
     }
 }

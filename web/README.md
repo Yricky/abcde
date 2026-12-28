@@ -30,6 +30,13 @@ node scripts/check_client.mjs
 python3 scripts/check_contract.py --url http://127.0.0.1:5173
 ```
 
+运行 Python Playwright 脚本前，先在仓库根目录安装固定版本的 Python 依赖，并按需安装 Chromium：
+
+```sh
+python3 -m pip install -r requirements-dev.txt
+python3 -m playwright install chromium
+```
+
 用已构建的内嵌网页验证真实 HTTP 接口时，在 `web/` 目录运行以下命令。需要 Python Playwright、Chromium 和空闲的本地 16566 端口。
 
 ```sh
