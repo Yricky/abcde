@@ -7,7 +7,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// Stores in the straight-line declaration run immediately after definefunc.
 /// No operation in this prefix can call the closure, suspend, throw to a
@@ -105,6 +108,7 @@ pub(crate) fn recover_with_layout(
     sendable: bool,
 ) -> Result<Recovery> {
     let mut result = Recovery::default();
+    let timing = GuardTiming::new(method.code.as_ref(), layout, instructions);
     let mut module: Option<ModuleRecord> = None;
     let mut buffers = BTreeMap::new();
     for (instruction_index, i) in instructions.iter().enumerate() {
@@ -170,7 +174,7 @@ pub(crate) fn recover_with_layout(
                     );
                     ensure!(
                         checked_before_effect(instructions, instruction_index)?
-                            && exception_tdz_timing(layout, instructions, instruction_index),
+                            && timing.equivalent(instruction_index),
                         "unproven_import_tdz: external load at 0x{:x} is not checked before an observable operation",
                         i.offset
                     );
@@ -249,58 +253,102 @@ pub(crate) fn recover_with_layout(
     Ok(result)
 }
 
-/// Import reads throw on load in JS, while Ark throws on its explicit guard.
-/// Within exception-bearing methods no intervening copy may be observed by a
-/// catch, and both instructions must dispatch to the same handler.
-pub(crate) fn exception_tdz_timing(
-    layout: &crate::exception::ExceptionLayout,
-    instructions: &[Instruction],
-    index: usize,
-) -> bool {
-    if layout.regions.is_empty() {
-        return true;
-    }
-    let dispatch = layout.dispatch(instructions[index].offset);
-    let mut modified = std::collections::BTreeSet::new();
-    for next in instructions[index + 1..].iter().take(4096) {
-        match next.name.as_str() {
-            "nop" => {}
-            "sta" | "mov" => {
-                let Ok(register) = next.operand(0) else {
-                    return false;
-                };
-                modified.insert(register);
-            }
-            "throw.undefinedifholewithname" | "throw.undefinedifhole" => {
-                if layout.dispatch(next.offset) != dispatch {
-                    return false;
-                }
-                if modified.is_empty() {
-                    return true;
-                }
-                let crate::exception::Dispatch::Handler(handler) = dispatch else {
-                    // Frame-local register writes cannot be seen after unwind.
-                    return true;
-                };
-                // A copied Hole or a prior temporary can be observed on
-                // *either* branch and through nested exception dispatch.
-                return modified.len() <= 32
-                    && modified.into_iter().all(|register| {
-                        crate::flow::dead_before_read(
-                            instructions,
-                            layout,
-                            handler,
-                            register,
-                            None,
-                            65536,
-                        )
-                        .unwrap_or(false)
-                    });
-            }
-            _ => return false,
+/// JS throws at the binding read, Ark at its explicit TDZ guard. Prove
+/// that moving this throw preserves the selected handler and all live
+/// registers. Compute definite equality at most once for this code view.
+pub(crate) struct GuardTiming<'a> {
+    code: Option<&'a crate::abc::Code>,
+    layout: &'a crate::exception::ExceptionLayout,
+    instructions: &'a [Instruction],
+    redundant: OnceCell<BTreeSet<usize>>,
+}
+
+impl<'a> GuardTiming<'a> {
+    pub(crate) fn new(
+        code: Option<&'a crate::abc::Code>,
+        layout: &'a crate::exception::ExceptionLayout,
+        instructions: &'a [Instruction],
+    ) -> Self {
+        Self {
+            code,
+            layout,
+            instructions,
+            redundant: OnceCell::new(),
         }
     }
-    false
+
+    fn redundant(&self, pos: usize) -> bool {
+        let Some(code) = self.code else {
+            return false;
+        };
+        self.redundant
+            .get_or_init(|| {
+                let locals = i64::from(code.num_vregs);
+                crate::flow::copies::redundant(
+                    self.instructions,
+                    self.layout,
+                    locals,
+                    locals + i64::from(code.num_args),
+                )
+                .unwrap_or_default()
+            })
+            .contains(&pos)
+    }
+
+    pub(crate) fn equivalent(&self, index: usize) -> bool {
+        let layout = self.layout;
+        let instructions = self.instructions;
+        if layout.regions.is_empty() {
+            return true;
+        }
+        let dispatch = layout.dispatch(instructions[index].offset);
+        let mut modified = std::collections::BTreeSet::new();
+        for (pos, next) in instructions.iter().enumerate().skip(index + 1).take(4096) {
+            match next.name.as_str() {
+                "nop" => {}
+                "sta" | "mov" => {
+                    let Ok(register) = next.operand(0) else {
+                        return false;
+                    };
+                    // A refresh of a saved iterator or exception register may
+                    // be read in the catch. Skip it only if the prestate on
+                    // every incoming path proves the exact same value. Never
+                    // erase an earlier nonredundant write to the destination.
+                    if next.name != "mov" || !self.redundant(pos) {
+                        modified.insert(register);
+                    }
+                }
+                "throw.undefinedifholewithname" | "throw.undefinedifhole" => {
+                    if layout.dispatch(next.offset) != dispatch {
+                        return false;
+                    }
+                    if modified.is_empty() {
+                        return true;
+                    }
+                    let crate::exception::Dispatch::Handler(handler) = dispatch else {
+                        // Frame-local register writes cannot be seen after unwind.
+                        return true;
+                    };
+                    // A copied Hole or a prior temporary can be observed on
+                    // *either* branch and through nested exception dispatch.
+                    return modified.len() <= 32
+                        && modified.into_iter().all(|register| {
+                            crate::flow::dead_before_read(
+                                instructions,
+                                layout,
+                                handler,
+                                register,
+                                None,
+                                65536,
+                            )
+                            .unwrap_or(false)
+                        });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 /// Ark may load Hole and only throw at the subsequent explicit check. An ES
@@ -426,18 +474,18 @@ mod tdz_range_tests {
                 }],
             };
             assert!(
-                exception_tdz_timing(&layout, &instructions, 0),
+                GuardTiming::new(None, &layout, &instructions).equivalent(0),
                 "dead copy across {name}"
             );
             // The argument is not the encoded range-start operand, but is read.
             instructions[1].operands[0].value = 12;
             assert!(
-                !exception_tdz_timing(&layout, &instructions, 0),
+                !GuardTiming::new(None, &layout, &instructions).equivalent(0),
                 "live argument across {name}"
             );
             instructions[1].operands[0].value = 11;
             assert!(
-                !exception_tdz_timing(&layout, &instructions, 0),
+                !GuardTiming::new(None, &layout, &instructions).equivalent(0),
                 "live receiver/start across {name}"
             );
         }

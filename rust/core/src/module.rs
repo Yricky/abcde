@@ -100,6 +100,7 @@ pub(crate) fn recover(
     incoming: &State,
     layout: &crate::exception::ExceptionLayout,
 ) -> Result<Recovery> {
+    let timing = crate::bindings::GuardTiming::new(method.code.as_ref(), layout, instructions);
     let root = method.offset == incoming.entry;
     ensure!(
         graph
@@ -232,7 +233,7 @@ pub(crate) fn recover(
                 ensure!(
                     state.definite.contains(&slot)
                         || (crate::bindings::checked_before_effect(instructions, index)?
-                            && crate::bindings::exception_tdz_timing(layout, instructions, index)),
+                            && timing.equivalent(index)),
                     "unproven_local_module_tdz: slot {slot} may be Hole without an immediate effect-free guard"
                 );
                 (

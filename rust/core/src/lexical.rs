@@ -516,7 +516,7 @@ pub(crate) fn recover_with_capture_layout(
         return Ok(result);
     }
     let code = method.code.as_ref().context("no code")?;
-    let guarded_loads = guarded_deferred_loads(layout, instructions)?;
+    let guarded_loads = guarded_deferred_loads(Some(code), layout, instructions)?;
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -760,9 +760,11 @@ fn slot_name(owner: u32, site: u32, slot: u32) -> String {
 // Only move the explicit guard across compiler-proven, unobservable copies.
 // The shared import proof also checks handler liveness and dispatch identity.
 fn guarded_deferred_loads(
+    code: Option<&Code>,
     layout: &crate::exception::ExceptionLayout,
     instructions: &[Instruction],
 ) -> Result<BTreeSet<u32>> {
+    let timing = crate::bindings::GuardTiming::new(code, layout, instructions);
     instructions
         .iter()
         .enumerate()
@@ -770,8 +772,7 @@ fn guarded_deferred_loads(
         .filter_map(|(index, i)| {
             match crate::bindings::checked_before_effect(instructions, index) {
                 Ok(true)
-                    if crate::bindings::exception_tdz_timing(layout, instructions, index)
-                        && same_tdz_region(layout, instructions, index) =>
+                    if timing.equivalent(index) && same_tdz_region(layout, instructions, index) =>
                 {
                     Some(Ok(i.offset))
                 }
@@ -1146,7 +1147,7 @@ pub(crate) fn discover(
         scopes,
     } = control;
     let code = method.code.as_ref().context("no code")?;
-    let guarded_loads = guarded_deferred_loads(layout, instructions)?;
+    let guarded_loads = guarded_deferred_loads(Some(code), layout, instructions)?;
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -1535,7 +1536,7 @@ mod deferred_guard_tests {
         };
         let instructions = crate::isa::Isa::load().unwrap().decode(bytes).unwrap();
         let layout = crate::exception::ExceptionLayout::new(&code, &instructions).unwrap();
-        guarded_deferred_loads(&layout, &instructions).unwrap()
+        guarded_deferred_loads(Some(&code), &layout, &instructions).unwrap()
     }
 
     #[test]
@@ -1583,13 +1584,9 @@ mod deferred_guard_tests {
             ],
         };
         assert_eq!(layout.dispatch(0), layout.dispatch(2));
-        assert!(crate::bindings::exception_tdz_timing(
-            &layout,
-            &instructions,
-            0
-        ));
+        assert!(crate::bindings::GuardTiming::new(None, &layout, &instructions).equivalent(0));
         assert!(
-            guarded_deferred_loads(&layout, &instructions)
+            guarded_deferred_loads(None, &layout, &instructions)
                 .unwrap()
                 .is_empty()
         );
