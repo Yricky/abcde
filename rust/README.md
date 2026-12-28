@@ -482,3 +482,42 @@ node validation/probes/async_real_modules.cjs /tmp/abcde-async-7b1-modules-final
 聚合结果见简化验证报告。`validation/probes/simplify_modules.rs` 接受 ABC、样本清单（record/format/baseline）和新输出目录，生成两种源码及体积统计；真实源码保存在仓库外。
 
 简化视图还会优先使用 named import 的导入名及模块的导出名，例如 `import lazy { CameraRule }`、`let CameraWrapper = …; export { CameraWrapper };`。同一映射覆盖嵌套函数、类成员、lazy 读取和后续赋值。名称冲突、关键字、作用域遮蔽、直接 eval 或会改变匿名定义 `.name` 的情况保留原绑定；默认/namespace 导入及必要的多导出别名不会被擅自合并。完整源码与结构元数据仍保持原始绑定名。
+
+## 独立模块 IR 与分析索引（2026-12-28）
+
+Rust 解码器和元数据浏览器共用 [ISA 24 快照](core/resources/isa-24.json)。这份快照来自本项目工作区的 ABC 24 指令表，Rust 构建已脱离 Kotlin 资源路径。升级时需要一起核对版本、指令编码、浏览器展示、源码恢复与真实编译器样本。
+
+从仓库根目录可以直接导出模块 IR。命令保留 lazy 导入，无需指定源码方言，也不会调用源码生成器。现有 `module --ir` 继续随完整源码生成附加文件。
+
+```sh
+rust/target/release/abcde module-ir rust/core/tests/fixtures/abc24/o0.abc \
+  --record '&abc24&1' --out module.ir.json
+
+cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli \
+  --example module_quality -- sample.hap > quality.jsonl
+```
+
+`module_quality` 按 ABC 输出统计到标准错误，标准输出按成功记录保存哈希、体积、行数及文本标记计数。比较两个版本时按 ABC 和 record 的 SHA-256 对齐，分别核对成功集合与原有记录的源码摘要。扫描失败原因使用 `scan-modules --format arkts` 查看。
+
+库中可独立恢复和查询同一份 IR，按需选择输出。
+
+```rust
+let module = abcde::module::recover_module(&abc, record, &isa)?;
+let index = abcde::analysis::Index::module(&module)?;
+for call in &index.calls {
+    let expr = &index.expressions[call.expression.0];
+    let stmt = &index.statements[expr.statement.0];
+    println!("{:?} {:?} {:?}", call.kind, stmt.owner_method, stmt.offsets);
+}
+let full = module.emit(abcde::module::ModuleFormat::ArkTs)?;
+let readable = module.simplified_source(abcde::module::ModuleFormat::ArkTs)?;
+```
+
+- `RecoveredModule::body()` 借用初始化函数主体并排除末尾隐式 return。IR 恢复仍要求模块能完成 lowering 和结构检查。只需要元数据或部分方法关系时可用 `index-contexts`。
+- `ir::visit::Visitor` 与 `VisitorMut` 按结构顺序遍历。覆盖 `visit_function` 可跳过嵌套函数。类的继承表达式仍在外层求值。
+- `analysis::Index` 借用模块或方法，保存函数、语句、表达式、绑定、读写引用及调用点。各 ID 是当前快照内对应表的下标。语句和表达式按各自的前序遍历编号，修改 IR 后需要重新建立索引。嵌套方法的偏移归各自的 `owner_method` 所有，空偏移表示没有独立指令位置。表达式使用所属语句的来源范围。
+- `binding: null` 表示环境提供或尚未解析的引用。捕获信息表示跨函数的词法引用。调用点包括恢复过程中引入的辅助调用，未推断运行时调用目标、可达性或跨模块值来源。初始化函数 CFG 仍是指令级图。
+- 读取 IR JSON 的程序需兼容新表达式 `CallWithReceiver` 和语句字段 `owner_method`。完整源码继续使用标准 `Reflect.apply`。简化器只将相邻、单次使用且接收对象为同一未捕获局部绑定的属性读取与显式调用合并为方法调用，保留 getter 的求值顺序。
+- 异步入口现在可保留新建的词法环境，以及对本层新槽位的 this 和实参初始化。属性恢复在读取词法变量时保留无关私有数组的分配信息，已逃逸的对象仍需保守处理。
+
+本轮真实样本共 24,039 个 record，成功数由 15,741 增至 16,097。旧成功模块完整源码逐字节一致。详见全量回归报告。

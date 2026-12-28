@@ -20,6 +20,7 @@ const USAGE: &str = "abcde — Ark ABC → CFG → source IR → Oxc AST → Jav
   abcde inspect <file.abc|file.hap> [--entry ets/modules.abc] [--filter text] [--limit 20]
   abcde disasm <input> --method 0xOFFSET [--entry name] [--out instructions.json]
   abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json]
+  abcde module-ir <input> --record <exact-record-name> [--entry name] --out module.ir.json
   abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts]
   abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts]
   abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all]
@@ -57,6 +58,7 @@ impl Args {
                 "disasm",
                 "decompile",
                 "module",
+                "module-ir",
                 "scan",
                 "scan-modules",
                 "index-contexts",
@@ -102,6 +104,7 @@ impl Args {
             "inspect" => &["--entry", "--filter", "--limit"],
             "disasm" => &["--entry", "--method", "--out"],
             "decompile" => &["--entry", "--method", "--out", "--ir"],
+            "module-ir" => &["--entry", "--record", "--out"],
             "module" => &["--entry", "--record", "--out", "--ir", "--format"],
             "scan" => &["--out", "--limit"],
             "scan-modules" => &["--out", "--limit", "--format"],
@@ -254,6 +257,43 @@ fn run() -> Result<()> {
             None,
         );
     }
+    if args.command == "module-ir" {
+        let out = args.required("--out")?;
+        let module = abcde::module::recover_module(&abc, args.required("--record")?, &isa)?;
+        let index = abcde::analysis::Index::module(&module)?;
+        let values = index.values();
+        let (dataflow, flow_diagnostic) = match &values {
+            Ok(values) => (Some(values.dataflow()), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let (origins, origins_diagnostic) =
+            match values.as_ref().ok().map(|v| v.call_origins()).transpose() {
+                Ok(result) => (result, None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+        return write_json(
+            Path::new(out),
+            &json!({
+                "schema":1, "output_kind":"recovered_module_ir", "engine_version":env!("CARGO_PKG_VERSION"),
+                "entry":entry, "abc_sha256":hash, "record":module.record_name,
+                "entry_method":module.entry_method, "metadata":module.metadata,
+                "imports":module.lowered.imports, "body":module.body(),
+                "cfg":module.lowered.graph, "diagnostics":module.lowered.diagnostics,
+                "classes":module.lowered.classes, "closures":module.lowered.closures,
+                "import_origins":module.lowered.import_origins, "module_origins":module.lowered.module_origins,
+                "exception_origins":module.lowered.exception_origins, "async_origins":module.lowered.async_origins,
+                "lexical_slots":module.lowered.lexical_slots,
+                "analysis":index, "dataflow":dataflow, "dataflow_diagnostic":flow_diagnostic,
+                "call_origins":origins, "call_origins_diagnostic":origins_diagnostic,
+                "notes":["IDs are zero-based positions in the corresponding index tables for this IR snapshot.",
+                         "Data flow is intraprocedural. Check tracking before interpreting empty reaching-definition lists.",
+                         "Calls include generated helpers. They do not establish runtime targets or reachability.",
+                         "Call origins follow local copies and property reads only. Check cycle, truncated, and dynamic keys.",
+                         "A binding's import_index refers to imports. Bytecode slot numbers are recorded in import_origins.",
+                         "Offsets are relative to the owning method. The CFG describes the initializer only."]
+            }),
+        );
+    }
     if args.command == "module" {
         let result = abcde::module::decompile_with_format(
             &abc,
@@ -401,6 +441,7 @@ fn index_contexts(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
         write_jsonl(&dir.join("methods.jsonl"), &index.methods)?;
         write_jsonl(&dir.join("records.jsonl"), &index.records)?;
         write_jsonl(&dir.join("creations.jsonl"), &index.creations)?;
+        write_jsonl(&dir.join("sendable-classes.jsonl"), &index.sendable_classes)?;
         write_jsonl(&dir.join("contexts.jsonl"), &index.contexts)?;
         write_jsonl(&dir.join("diagnostics.jsonl"), &index.diagnostics)?;
         let unique_methods: BTreeSet<_> = index
@@ -428,6 +469,7 @@ fn index_contexts(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
             "truncated":index.truncated, "structural_truncated":index.structural_truncated,
             "diagnostics_truncated":index.diagnostics_truncated,
             "counts":{"methods":index.methods.len(),"records":index.records.len(),
+                "sendable_classes":index.sendable_classes.len(),
                 "creation_relationships":index.creations.len(),"context_instances":index.contexts.len(),
                 "unique_context_methods":unique_methods.len(),"diagnostics":index.diagnostics.len(),"context_roles":roles,
                 "unique_referenced_methods":targets.len(),"creation_opcodes":creation_opcodes,"creation_roles":creation_roles,
@@ -438,6 +480,7 @@ fn index_contexts(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
             "method_records":format!("{directory}/methods.jsonl"),
             "record_records":format!("{directory}/records.jsonl"),
             "creation_records":format!("{directory}/creations.jsonl"),
+            "sendable_class_records":format!("{directory}/sendable-classes.jsonl"),
             "context_records":format!("{directory}/contexts.jsonl"),
             "diagnostic_records":format!("{directory}/diagnostics.jsonl")
         }));

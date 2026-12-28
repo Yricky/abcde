@@ -474,3 +474,90 @@ fn context_index_keeps_other_entries_when_one_abc_is_invalid() {
     assert_eq!(summary["entries"][1]["status"], "indexed");
     assert_eq!(summary["entries"][1]["counts"]["methods"], 1);
 }
+
+#[test]
+fn module_ir_is_independent_of_source_format_and_preserves_existing_output() {
+    let temp = Workspace::new();
+    let abc = temp.path("lazy.abc");
+    fs::write(
+        &abc,
+        include_bytes!("../../server-app/tests/fixtures/lazy-import.abc"),
+    )
+    .unwrap();
+    let out = temp.path("module.ir.json");
+    let args = [
+        "module-ir",
+        path(&abc),
+        "--record",
+        "&lazy_probe&1",
+        "--out",
+        path(&out),
+    ];
+    success(&args);
+    let result = read_json(&out);
+    assert_eq!(result["output_kind"], "recovered_module_ir");
+    assert!(result["dataflow_diagnostic"].is_null());
+    assert!(result["call_origins_diagnostic"].is_null());
+    assert_eq!(
+        result["call_origins"].as_array().unwrap().len(),
+        result["analysis"]["calls"].as_array().unwrap().len()
+    );
+    assert!(result["analysis"]["properties"].is_array());
+    assert!(
+        result["import_origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["opcode"].as_str().unwrap().contains("lazy"))
+    );
+    assert_eq!(
+        result["dataflow"]["liveness"].as_array().unwrap().len(),
+        result["analysis"]["statements"].as_array().unwrap().len()
+    );
+    assert!(
+        result["dataflow"]["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| !d["uses"].as_array().unwrap().is_empty())
+    );
+    assert!(result.get("source").is_none());
+    assert!(result["body"].is_array());
+    assert!(
+        result["imports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["phase"] == "Lazy")
+    );
+    assert!(
+        result["analysis"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "__abc_import_0" && r["binding"].is_number())
+    );
+    failure(&args, "output already exists");
+    assert_eq!(result, read_json(&out));
+}
+
+#[test]
+fn context_index_exports_shared_layout_even_when_source_is_unsupported() {
+    let temp = Workspace::new();
+    let abc = temp.path("shared.abc");
+    fs::write(
+        &abc,
+        include_bytes!("../../core/tests/fixtures/sendable/o2.abc"),
+    )
+    .unwrap();
+    let out = temp.path("shared-index");
+    let report = json(&["index-contexts", path(&abc), "--out", path(&out)]);
+    let entry = &report["entries"][0];
+    assert_eq!(entry["counts"]["sendable_classes"], 1);
+    let rows =
+        fs::read_to_string(out.join(entry["sendable_class_records"].as_str().unwrap())).unwrap();
+    let class: serde_json::Value = serde_json::from_str(rows.trim()).unwrap();
+    assert_eq!(class["name"], "Message");
+    assert_eq!(class["members"][0]["key"], "read");
+    assert_eq!(class["fields"][0]["type_mask"], 1);
+}

@@ -350,6 +350,16 @@ fn rejects(methods: &[Method<'_>], strings: &[&str], meta: &Metadata<'_>, expect
     );
 }
 fn execute(result: &DecompiledModule, deps: &[(&str, &str)], assertions: &str) {
+    // Exercise both source modes in independent realms. Shared state or
+    // mutations of builtins in one run must not affect the other.
+    let simplified = result.simplified_source().unwrap();
+    execute_source(&result.source, deps, assertions);
+    if simplified != result.source {
+        execute_source(&simplified, deps, assertions);
+    }
+}
+
+fn execute_source(source: &str, deps: &[(&str, &str)], assertions: &str) {
     let script = format!(
         r#"
 const vm=require('node:vm'), assert=require('node:assert/strict');
@@ -364,7 +374,7 @@ const deadline=setTimeout(()=>{{console.error('module test timed out');process.e
 }})().then(()=>clearTimeout(deadline),e=>{{console.error(e);process.exit(1)}});
 "#,
         serde_json::to_string(deps).unwrap(),
-        serde_json::to_string(&result.source).unwrap(),
+        serde_json::to_string(source).unwrap(),
         assertions
     );
     let node = std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into());
@@ -376,7 +386,7 @@ const deadline=setTimeout(()=>{{console.error('module test timed out');process.e
         output.status.success(),
         "{}\nGenerated source:\n{}",
         String::from_utf8_lossy(&output.stderr),
-        result.source
+        source
     );
 }
 
@@ -4067,4 +4077,32 @@ fn lazy_declarations_preserve_phase_sensitive_request_order() {
         format!("{error:#}").contains("unsupported_lazy_request_without_binding"),
         "{error:#}"
     );
+}
+
+#[test]
+fn module_ir_preserves_lazy_imports_without_choosing_output_dialect() {
+    let meta = Metadata {
+        requests: vec!["&dep&1"],
+        imports: vec![("value", "value", 0)],
+        phases: Some(vec![1]),
+        ..Default::default()
+    };
+    let methods = [root(&[251, 21, 0, 254, 9, 1, 0, 101])];
+    let abc = fixture(&methods, &["value"], &meta);
+    let isa = Isa::load().unwrap();
+    let ir = module::recover_module(&abc, RECORD, &isa).unwrap();
+    let old = module::decompile_with_format(&abc, RECORD, &isa, ModuleFormat::ArkTs).unwrap();
+    assert_eq!(ir.body(), old.body);
+    assert!(
+        ir.emit(ModuleFormat::EcmaScript)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported_lazy_module_requests")
+    );
+    assert!(ir.simplified_source(ModuleFormat::EcmaScript).is_err());
+    assert_eq!(
+        ir.simplified_source(ModuleFormat::ArkTs).unwrap(),
+        old.simplified_source().unwrap()
+    );
+    assert_eq!(ir.emit(ModuleFormat::ArkTs).unwrap(), old.source);
 }

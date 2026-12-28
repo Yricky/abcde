@@ -1,0 +1,405 @@
+//! Compile recovered ArkTS with a local es2abc and compare serialized facts.
+//! No produced code is executed. Keep each job in a private temporary directory.
+//! Output contains hashes and summary counts, never source or compiler output.
+use abcde::{
+    abc::Abc,
+    isa::Isa,
+    metadata::ModuleRecord,
+    module::{ModuleFormat, recover_module},
+    sendable::{self, SendableClass},
+};
+use abcde_cli::input;
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+};
+
+const RECORD: &str = "&roundtrip&1";
+
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+struct Shared {
+    name: String,
+    fields: Vec<(String, u32, bool)>,
+    members: Vec<(String, bool, u32, u8)>,
+    imports: BTreeMap<(usize, bool, String, String), usize>,
+}
+
+impl Shared {
+    fn read(abc: &Abc, isa: &Isa, metadata: &ModuleRecord, c: &SendableClass) -> Result<Self> {
+        let mut imports = BTreeMap::new();
+        let mut members = Vec::new();
+        let ctor = (c.constructor, "<constructor>", false, c.length);
+        let functions = c
+            .members
+            .iter()
+            .map(|m| (m.method, m.key.as_str(), m.is_static, m.length));
+        for (n, (offset, key, is_static, length)) in
+            std::iter::once(ctor).chain(functions).enumerate()
+        {
+            let method = abc.method(offset).context("missing class member")?;
+            members.push((key.to_owned(), is_static, length, method.function_kind()));
+            for op in method
+                .code
+                .as_ref()
+                .context("missing member code")?
+                .decode(isa)?
+            {
+                if op.name.contains("sendableexternalmodulevar")
+                    || op.name.contains("lazysendablemodulevar")
+                {
+                    let slot = usize::try_from(op.operand(0)?)?;
+                    let import = metadata
+                        .imports
+                        .get(slot)
+                        .context("invalid shared import")?;
+                    *imports
+                        .entry((
+                            n,
+                            op.name.contains("lazy"),
+                            import.module_request.clone(),
+                            import.import_name.clone(),
+                        ))
+                        .or_default() += 1;
+                }
+            }
+        }
+        Ok(Self {
+            name: c.name.clone(),
+            fields: c
+                .fields
+                .iter()
+                .map(|f| (f.name.clone(), f.type_mask, f.is_static))
+                .collect(),
+            members,
+            imports,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Surface {
+    requests: Vec<(String, bool)>,
+    imports: Vec<(u16, String, bool)>,
+    local: Vec<Vec<String>>,
+    indirect: Vec<(u16, String, String)>,
+    stars: Vec<u16>,
+    shared: Vec<Shared>,
+}
+
+impl Surface {
+    fn new(m: &ModuleRecord, mut shared: Vec<Shared>) -> Result<Self> {
+        let mut imports = m
+            .imports
+            .iter()
+            .filter(|entry| !entry.namespace)
+            .map(|i| (i.module_request_index, i.import_name.clone(), i.namespace))
+            .collect::<Vec<_>>();
+        // Multiple namespace aliases may be synthesized for the same request.
+        imports.extend(
+            m.imports
+                .iter()
+                .filter(|i| i.namespace)
+                .map(|i| (i.module_request_index, String::new(), true)),
+        );
+        imports.sort();
+        imports.dedup();
+        // Preserve alias groups even if the compiler renumbers module slots.
+        let mut aliases = BTreeMap::<u32, Vec<String>>::new();
+        for entry in &m.local_exports {
+            aliases
+                .entry(entry.slot)
+                .or_default()
+                .push(entry.export_name.clone());
+        }
+        let mut local = aliases.into_values().collect::<Vec<_>>();
+        for group in &mut local {
+            group.sort();
+        }
+        local.sort();
+        let mut indirect = m
+            .indirect_exports
+            .iter()
+            .map(|e| {
+                (
+                    e.module_request_index,
+                    e.import_name.clone(),
+                    e.export_name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        indirect.sort();
+        shared.sort();
+        Ok(Self {
+            requests: m
+                .module_requests
+                .iter()
+                .enumerate()
+                .map(|(n, s)| {
+                    Ok((
+                        s.clone(),
+                        m.request_phase(n as u32)? == abcde::metadata::RequestPhase::Lazy,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            imports,
+            local,
+            indirect,
+            stars: m
+                .star_exports
+                .iter()
+                .map(|e| e.module_request_index)
+                .collect(),
+            shared,
+        })
+    }
+    fn decoded(bytes: Vec<u8>, isa: &Isa) -> Result<Self> {
+        let abc = Abc::parse(bytes)?;
+        let m = abc
+            .module_record(RECORD)?
+            .context("missing module record")?;
+        let mut shared = vec![];
+        for method in &abc.methods {
+            let Some(code) = &method.code else { continue };
+            for i in code
+                .decode(isa)?
+                .iter()
+                .filter(|op| op.name == sendable::DEFINE)
+            {
+                shared.push(Shared::read(
+                    &abc,
+                    isa,
+                    &m,
+                    &sendable::decode(&abc, method, i)?,
+                )?);
+            }
+        }
+        Self::new(&m, shared)
+    }
+}
+
+struct Job {
+    hash: String,
+    original: Surface,
+    full: String,
+    simplified: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Summary {
+    attempted: usize,
+    compiled: usize,
+    reparsed: usize,
+    changed_requests: usize,
+    changed_imports: usize,
+    changed_exports: usize,
+    shared_classes: usize,
+    changed_shared_structure: usize,
+    changed_shared_read_counts_only: usize,
+}
+
+impl Summary {
+    fn check(
+        &mut self,
+        compiler: &Path,
+        isa: &Isa,
+        job: &Job,
+        mode: &str,
+        source: &str,
+    ) -> Result<()> {
+        self.attempted += 1;
+        self.shared_classes += job.original.shared.len();
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("input.ts");
+        let bin = dir.path().join("output.abc");
+        fs::write(&src, source)?;
+        let status = Command::new(compiler)
+            .current_dir(dir.path())
+            .args([
+                "--module",
+                "--merge-abc",
+                "--target-api-version",
+                "18",
+                "--opt-level",
+                "2",
+                "--record-name",
+                RECORD,
+                "--output",
+                "output.abc",
+                "input.ts",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        let note = |reason: &str| println!("{} {mode} {reason}", job.hash);
+        if !status.success() || !bin.is_file() {
+            note("compile_error");
+            return Ok(());
+        }
+        self.compiled += 1;
+        let Ok(after) = Surface::decoded(fs::read(bin)?, isa) else {
+            note("decode_error");
+            return Ok(());
+        };
+        self.reparsed += 1;
+        let before = &job.original;
+        if before.requests != after.requests {
+            self.changed_requests += 1;
+            note("requests");
+        }
+        if before.imports != after.imports {
+            self.changed_imports += 1;
+            note("imports");
+        }
+        if before.local != after.local
+            || before.indirect != after.indirect
+            || before.stars != after.stars
+        {
+            self.changed_exports += 1;
+            note("exports");
+        }
+        if before.shared != after.shared {
+            // Compare the same class/method/mask and per-method import sets
+            // independently of the number of static load sites.
+            fn same_structure(a: &[Shared], b: &[Shared]) -> bool {
+                fn keys(shared: &[Shared]) -> Vec<impl Ord + '_> {
+                    let mut result = shared
+                        .iter()
+                        .map(|v| {
+                            (
+                                &v.name,
+                                &v.fields,
+                                &v.members,
+                                v.imports.keys().collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    result.sort();
+                    result
+                }
+                keys(a) == keys(b)
+            }
+            if same_structure(&before.shared, &after.shared) {
+                self.changed_shared_read_counts_only += 1;
+            } else {
+                self.changed_shared_structure += 1;
+                note("shared_structure");
+            }
+        }
+        Ok(())
+    }
+    fn valid(&self) -> bool {
+        self.attempted == self.reparsed
+            && self.changed_requests == 0
+            && self.changed_imports == 0
+            && self.changed_exports == 0
+            && self.changed_shared_structure == 0
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.attempted += other.attempted;
+        self.compiled += other.compiled;
+        self.reparsed += other.reparsed;
+        self.changed_requests += other.changed_requests;
+        self.changed_imports += other.changed_imports;
+        self.changed_exports += other.changed_exports;
+        self.shared_classes += other.shared_classes;
+        self.changed_shared_structure += other.changed_shared_structure;
+        self.changed_shared_read_counts_only += other.changed_shared_read_counts_only;
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let path = args.next().context("expected ABC or HAP file")?;
+    let path = Path::new(&path);
+    let compiler = fs::canonicalize(args.next().context("expected path to local es2abc")?)?;
+    let workers = args
+        .next()
+        .map_or(Ok(2), |v| v.to_string_lossy().parse::<usize>())?;
+    ensure!(
+        (1..=8).contains(&workers) && args.next().is_none(),
+        "expected 1 to 8 workers"
+    );
+    let isa = Isa::load()?;
+    let mut valid = true;
+    for entry in input::entries(path)? {
+        let bytes = input::read(path, &entry)?;
+        let sha = input::digest(&bytes);
+        let abc = Abc::parse(bytes)?;
+        let (send, receive) = mpsc::sync_channel::<Job>(workers);
+        let jobs = Arc::new(Mutex::new(receive));
+        let (full, simplified) = std::thread::scope(|scope| -> Result<_> {
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let jobs = Arc::clone(&jobs);
+                let compiler = &compiler;
+                let isa = &isa;
+                handles.push(scope.spawn(move || -> Result<_> {
+                    let mut full = Summary::default();
+                    let mut simplified = Summary::default();
+                    loop {
+                        let Ok(job) = jobs.lock().unwrap().recv() else {
+                            break;
+                        };
+                        full.check(compiler, isa, &job, "full", &job.full)?;
+                        simplified.check(compiler, isa, &job, "simplified", &job.simplified)?;
+                    }
+                    Ok((full, simplified))
+                }));
+            }
+            // A failed worker must close its receiver. Drop the parent copy
+            // so send cannot wait forever if all compiler invocations fail.
+            drop(jobs);
+            let mut disconnected = false;
+            for (n, class) in abc.classes.iter().enumerate() {
+                if n % 1000 == 0 {
+                    eprintln!("{n}/{} records", abc.classes.len());
+                }
+                let Ok(m) = recover_module(&abc, &class.name, &isa) else {
+                    continue;
+                };
+                let shared = m
+                    .lowered
+                    .classes
+                    .iter()
+                    .filter_map(|c| c.sendable.as_ref())
+                    .map(|c| Shared::read(&abc, &isa, &m.metadata, c))
+                    .collect::<Result<_>>()?;
+                let job = Job {
+                    hash: input::digest(class.name.as_bytes()),
+                    original: Surface::new(&m.metadata, shared)?,
+                    full: m.emit(ModuleFormat::ArkTs)?,
+                    simplified: m.simplified_source(ModuleFormat::ArkTs)?,
+                };
+                if send.send(job).is_err() {
+                    disconnected = true;
+                    break;
+                }
+            }
+            drop(send);
+            let mut full = Summary::default();
+            let mut simplified = Summary::default();
+            for handle in handles {
+                let (a, b) = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("worker panicked"))??;
+                full.merge(a);
+                simplified.merge(b);
+            }
+            ensure!(!disconnected, "compiler workers disconnected");
+            Ok((full, simplified))
+        })?;
+        valid &= full.valid() && simplified.valid();
+        eprintln!(
+            "{}",
+            serde_json::json!({"abc_sha256":sha,"records":abc.classes.len(),"full":full,"simplified":simplified})
+        );
+    }
+    ensure!(valid, "one or more round-trip checks failed");
+    Ok(())
+}
