@@ -28,6 +28,9 @@ struct Frame {
     before_call: BTreeMap<u32, u32>,
     // Private constructor proof: native super's result, with all writes checked.
     receiver_slots: BTreeSet<u32>,
+    // The original this of a class method, including undefined on a
+    // detached call. Only arrows within this exact owner may use super.
+    home_slot: Option<u32>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
@@ -111,6 +114,19 @@ pub struct Capture {
     frames: Vec<Frame>,
 }
 impl Capture {
+    pub(crate) fn home_receiver(&self, owner: u32) -> Option<(i64, i64)> {
+        self.frames
+            .iter()
+            .rev()
+            .enumerate()
+            .find_map(|(depth, frame)| {
+                if frame.owner != owner {
+                    return None;
+                }
+                Some((depth as i64, i64::from(frame.home_slot?)))
+            })
+    }
+
     /// A receiver certificate is stronger than initialization: undefined is an
     /// ordinary initialized value but still fails Ark's receiver guard.
     pub(crate) fn proven_receiver_slots(&self) -> BTreeSet<(i64, i64)> {
@@ -329,12 +345,13 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    pub(crate) fn certify_constructor_receiver(
+    pub(crate) fn certify_receiver(
         &mut self,
         owner: u32,
-        receiver: Option<(u32, u32)>,
+        derived: Option<(u32, u32)>,
+        ordinary: Option<(u32, u32)>,
     ) -> Result<()> {
-        let Some((site, slot)) = receiver else {
+        let Some((site, slot)) = derived.or(ordinary) else {
             return Ok(());
         };
         for capture in self.captures.values_mut() {
@@ -347,7 +364,10 @@ impl Recovery {
                 frame.slots.get(&slot) == Some(&VALUE),
                 "unsupported_super_protocol: captured receiver is not initialized"
             );
-            frame.receiver_slots.insert(slot);
+            frame.home_slot = Some(slot);
+            if derived.is_some() {
+                frame.receiver_slots.insert(slot);
+            }
         }
         Ok(())
     }
@@ -780,6 +800,7 @@ fn step(
                 slots: BTreeMap::new(),
                 before_call: BTreeMap::new(),
                 receiver_slots: BTreeSet::new(),
+                home_slot: None,
             });
             state.acc = ENV;
             return Ok(Some(vec![]));
@@ -800,7 +821,8 @@ fn step(
             let value = state.acc;
             let frame = state.frame(depth, slot)?;
             ensure!(
-                name != "stlexvar" || !frame.receiver_slots.contains(&slot),
+                name != "stlexvar"
+                    || (!frame.receiver_slots.contains(&slot) && frame.home_slot != Some(slot)),
                 "unsupported_super_protocol: captured receiver write invalidates constructor certificate"
             );
             let site = frame.site;
@@ -1331,6 +1353,7 @@ mod class_self_tests {
         let capture = Capture {
             frames: vec![Frame {
                 receiver_slots: BTreeSet::new(),
+                home_slot: None,
                 owner: 42,
                 site: 0,
                 size: 1,

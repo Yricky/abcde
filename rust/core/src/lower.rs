@@ -352,7 +352,11 @@ fn lower_inner(
         capture,
         &layout,
     )?;
-    lexical.certify_constructor_receiver(method.offset, class_recovery.captured_receiver)?;
+    lexical.certify_receiver(
+        method.offset,
+        class_recovery.captured_receiver,
+        class_recovery.home_receiver,
+    )?;
     let mut bindings =
         crate::bindings::recover_with_layout(abc, method, instructions, &layout, role.sendable())?;
     let spreads = spread::recover(abc, method, instructions, &layout, role, &bindings)?;
@@ -655,7 +659,7 @@ fn lower_inner(
                         &decoded,
                         captured,
                         module_bindings.children.get(&ins.offset),
-                        crate::classes::Role::Function,
+                        role.for_child(method.offset, matches!(kind, 2 | 6)),
                     )
                     .with_context(|| {
                         format!("closure_body at 0x{:x} -> 0x{child_id:x}", ins.offset)
@@ -1079,7 +1083,11 @@ fn reg(code: &Code, n: i64) -> Result<Expr> {
 }
 
 fn reg_in_role(code: &Code, n: i64, role: crate::classes::Role) -> Result<Expr> {
-    if role != crate::classes::Role::Function && n == i64::from(code.num_vregs + 1) {
+    if !matches!(
+        role,
+        crate::classes::Role::Function | crate::classes::Role::HomeArrow(_)
+    ) && n == i64::from(code.num_vregs + 1)
+    {
         return Ok(Expr::NewTarget);
     }
     reg(code, n)

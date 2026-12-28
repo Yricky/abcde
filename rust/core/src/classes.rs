@@ -124,11 +124,24 @@ pub(crate) enum Role {
     Constructor,
     DerivedConstructor,
     Method,
+    /// An arrow inherits its enclosing class method's home object.
+    HomeArrow(u32),
     SendableConstructor,
     SendableMethod,
 }
 
 impl Role {
+    pub(crate) fn for_child(self, method: u32, arrow: bool) -> Self {
+        if !arrow {
+            return Self::Function;
+        }
+        match self {
+            Self::Constructor | Self::DerivedConstructor | Self::Method => Self::HomeArrow(method),
+            Self::HomeArrow(_) => self,
+            _ => Self::Function,
+        }
+    }
+
     pub(crate) fn sendable(self) -> bool {
         matches!(self, Self::SendableConstructor | Self::SendableMethod)
     }
@@ -144,12 +157,68 @@ enum Value {
     Undefined,
     // A certified outer receiver; it need not be this function's native this.
     CapturedThis,
+    // Identity with the home method's this in an arrow. Unlike the
+    // derived receiver certificate, this alone never proves non-null.
+    HomeThis { initialized: bool },
 }
 
 pub(crate) struct Recovery {
     pub instructions: Vec<Instruction>,
     pub overrides: std::collections::BTreeMap<u32, Vec<crate::ir::Statement>>,
     pub captured_receiver: Option<(u32, u32)>,
+    pub home_receiver: Option<(u32, u32)>,
+}
+
+/// Only a single immutable entry-frame store can establish this fact.
+/// Competing stores from nested functions are rejected by lexical recovery.
+fn method_receiver_slot(
+    ins: &[Instruction],
+    graph: &crate::cfg::Graph,
+    hidden: i64,
+) -> Option<(u32, u32)> {
+    let mut frames = ins.iter().enumerate().filter(|(_, i)| {
+        matches!(
+            i.name.strip_prefix("wide.").unwrap_or(&i.name),
+            "newlexenv" | "newlexenvwithname" | "poplexenv"
+        )
+    });
+    let (position, frame) = frames.next()?;
+    if frames.next().is_some()
+        || frame.name == "poplexenv"
+        || ins.iter().any(|i| crate::flow::writes_register(i, hidden))
+    {
+        return None;
+    }
+    let entry = &ins[graph.blocks.first()?.instructions.clone()];
+    let store = entry.windows(2).enumerate().find_map(|(n, pair)| {
+        (n > position
+            && pair[0].name == "lda"
+            && pair[0].operand(0).ok() == Some(hidden)
+            && pair[1].name == "stlexvar"
+            && pair[1].operand(0).ok() == Some(0))
+        .then_some(n + 1)
+    })?;
+    let slot = entry[store].operand(1).ok()?;
+    for (n, i) in ins.iter().enumerate() {
+        if n < store
+            && matches!(
+                i.name.as_str(),
+                "definefunc" | "definemethod" | "defineclasswithbuffer"
+            )
+        {
+            return None;
+        }
+        if matches!(
+            i.name.as_str(),
+            "stlexvar" | "wide.stlexvar" | "ldlexvar" | "wide.ldlexvar"
+        ) && i.operand(0).ok()? == 0
+            && i.operand(1).ok()? == slot
+            && (n < store || (i.name.contains("stlexvar") && n != store))
+        {
+            return None;
+        }
+    }
+    Some((frame.offset, u32::try_from(slot).ok()?))
 }
 
 /// Fuse only the compiler's effect-free gap between constructing the superclass
@@ -172,6 +241,7 @@ pub(crate) fn recover(
         instructions: instructions.to_vec(),
         overrides: BTreeMap::new(),
         captured_receiver: None,
+        home_receiver: None,
     };
     let derived = role == Role::DerivedConstructor;
     ensure!(
@@ -240,22 +310,34 @@ pub(crate) fn recover(
             u32::try_from(slot)?,
         ));
     }
+    // Ordinary class methods can store this in a local lexical frame.
+    // This proves identity, not that a borrowed method was called with
+    // a non-null receiver. Only a constructor proves initialization.
+    if matches!(role, Role::Method | Role::Constructor) {
+        result.home_receiver = method_receiver_slot(instructions, graph, hidden_this);
+    }
+    let inherited_home = if let Role::HomeArrow(owner) = role {
+        capture.home_receiver(owner)
+    } else {
+        None
+    };
     // A function may allocate local frames before using an outer
     // certified receiver. Translate lexical depth only for unconditional
     // entry allocations. A later push/pop needs per-PC stack facts.
     let mut outer_receivers = capture.proven_receiver_slots();
     let mut local_depth = 0;
-    if !outer_receivers.is_empty()
-        && instructions.iter().enumerate().any(|(pos, i)| {
+    let stable_depth = (outer_receivers.is_empty() && inherited_home.is_none())
+        || !instructions.iter().enumerate().any(|(pos, i)| {
             match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
                 "newlexenv" | "newlexenvwithname" => !graph.blocks[0].instructions.contains(&pos),
                 "poplexenv" => true,
                 _ => false,
             }
-        })
-    {
+        });
+    if !stable_depth {
         outer_receivers.clear();
     }
+    let inherited_home = inherited_home.filter(|_| stable_depth);
     let mut receiver_slot = Value::This(0);
     let mut acc = Value::Unknown;
     let mut epoch = if derived { 0 } else { 1 };
@@ -319,7 +401,9 @@ pub(crate) fn recover(
                 continue;
             }
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-            if !outer_receivers.is_empty() && matches!(name, "newlexenv" | "newlexenvwithname") {
+            if (!outer_receivers.is_empty() || inherited_home.is_some())
+                && matches!(name, "newlexenv" | "newlexenvwithname")
+            {
                 local_depth += 1;
             }
             let forward_all = name == "callruntime.supercallforwardallargs";
@@ -497,7 +581,12 @@ pub(crate) fn recover(
             }
             if name == "throw.ifsupernotcorrectcall" {
                 ensure!(
-                    (derived || acc == Value::CapturedThis) && i.operand(0)? == 0,
+                    (derived
+                        || matches!(
+                            acc,
+                            Value::CapturedThis | Value::HomeThis { initialized: true }
+                        ))
+                        && i.operand(0)? == 0,
                     "unsupported_super_protocol: unpaired duplicate check or invalid mode"
                 );
                 match acc {
@@ -519,9 +608,10 @@ pub(crate) fn recover(
                         acc = Value::Object;
                     }
                     Value::This(n) if n == epoch => erase(&mut result, index),
-                    Value::Object | Value::Primitive | Value::CapturedThis => {
-                        erase(&mut result, index)
-                    }
+                    Value::Object
+                    | Value::Primitive
+                    | Value::CapturedThis
+                    | Value::HomeThis { initialized: true } => erase(&mut result, index),
                     _ => anyhow::bail!("unsupported_super_protocol: unchecked receiver provenance"),
                 }
                 continue;
@@ -552,11 +642,33 @@ pub(crate) fn recover(
                     );
                 }
                 ensure!(
-                    receiver == Value::This(epoch) && epoch != 0,
+                    if matches!(role, Role::HomeArrow(_)) {
+                        matches!(receiver, Value::HomeThis { .. })
+                    } else {
+                        receiver == Value::This(epoch) && epoch != 0
+                    },
                     "unsupported_super_receiver: receiver is not proven native this"
                 );
             }
             match name {
+                "ldlexvar"
+                    if result.home_receiver.is_some_and(|(_, slot)| {
+                        i.operand(0).ok() == Some(0) && i.operand(1).ok() == Some(i64::from(slot))
+                    }) =>
+                {
+                    acc = Value::This(1)
+                }
+                "ldlexvar"
+                    if inherited_home.is_some_and(|(depth, slot)| {
+                        i.operand(0).ok() == Some(depth + local_depth)
+                            && i.operand(1).ok() == Some(slot)
+                    }) =>
+                {
+                    acc = Value::HomeThis {
+                        initialized: inherited_home
+                            .is_some_and(|home| outer_receivers.contains(&home)),
+                    }
+                }
                 "ldlexvar"
                     if captured_slot.is_some()
                         && i.operand(0)? == 0
