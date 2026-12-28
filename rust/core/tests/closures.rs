@@ -382,7 +382,7 @@ fn recursive_expansion_and_expansion_depth_are_rejected() {
         ],
         "closure_expansion_limit: nested instruction budget exceeded",
     );
-    // Repeated independent sites exercise the total expansion cap without deep nesting.
+    // Repeated sites for a single method still have an independent budget.
     let mut fanout = Vec::new();
     for _ in 0..128 {
         fanout.extend_from_slice(&[51, 0, 1, 0, 0]);
@@ -636,4 +636,33 @@ fn hoisted_slot_proof_stops_at_barriers_and_keeps_live_bindings() {
             "{err:#}"
         );
     }
+}
+
+#[test]
+fn wide_records_count_distinct_methods_separately_from_repeated_expansion() {
+    fn wide(n: u16) -> Vec<Method<'static>> {
+        let mut code = Vec::new();
+        let mut children = Vec::new();
+        for id in 1..=n {
+            code.extend([51, 0]);
+            code.extend(id.to_le_bytes());
+            code.push(0);
+            let mut child = vec![98];
+            child.extend(i32::from(id).to_le_bytes());
+            child.push(100);
+            children.push(method("child", 1, 0, 0, &child));
+        }
+        code.push(100);
+        children.insert(0, method("parent", 1, 0, 0, &code));
+        children
+    }
+
+    let result = recover(&wide(160), &[]).unwrap();
+    assert_eq!(result.lowered.closures.len(), 160);
+    abcde::analysis::Index::method(&result.lowered)
+        .unwrap()
+        .dataflow()
+        .unwrap();
+    execute(&result, "assert.equal($FN()(),160);");
+    rejects(&wide(1024), "distinct method budget exceeded");
 }

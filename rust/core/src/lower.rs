@@ -119,7 +119,8 @@ pub fn lower_with_isa(
         isa,
         arkts: false,
         active: vec![],
-        expanded: 0,
+        expansions: BTreeMap::new(),
+        instances: 0,
         instructions: 0,
     };
     context.lower(
@@ -146,7 +147,8 @@ pub(crate) fn lower_module(
         isa,
         arkts,
         active: vec![],
-        expanded: 0,
+        expansions: BTreeMap::new(),
+        instances: 0,
         instructions: 0,
     };
     context.lower(
@@ -163,7 +165,10 @@ struct ClosureContext<'a> {
     arkts: bool,
     isa: &'a Isa,
     active: Vec<u32>,
-    expanded: usize,
+    // Distinguish many independent methods in large records from repeated
+    // expansion of one shared method at different creation sites.
+    expansions: BTreeMap<u32, usize>,
+    instances: usize,
     instructions: usize,
 }
 impl ClosureContext<'_> {
@@ -181,8 +186,23 @@ impl ClosureContext<'_> {
             "recursive_closure_expansion: method already on expansion path"
         );
         ensure!(
-            self.active.len() < 16 && self.expanded < 128,
-            "closure_expansion_limit: depth/count exceeded"
+            self.active.len() < 16,
+            "closure_expansion_limit: depth exceeded"
+        );
+        self.instances += 1;
+        ensure!(
+            self.instances <= 2048,
+            "closure_expansion_limit: total instance budget exceeded"
+        );
+        let expansions = self.expansions.entry(method.offset).or_default();
+        *expansions += 1;
+        ensure!(
+            *expansions < 128,
+            "closure_expansion_limit: repeated method budget exceeded"
+        );
+        ensure!(
+            self.expansions.len() <= 1024,
+            "closure_expansion_limit: distinct method budget exceeded"
         );
         if !self.active.is_empty() {
             self.instructions += instructions.len();
@@ -191,7 +211,6 @@ impl ClosureContext<'_> {
                 "closure_expansion_limit: nested instruction budget exceeded"
             );
         }
-        self.expanded += 1;
         self.active.push(method.offset);
         let result = lower_inner(abc, method, instructions, capture, module_state, role, self);
         self.active.pop();
@@ -1919,7 +1938,8 @@ pub(crate) fn lower_context_template(
         isa,
         arkts: false,
         active: vec![],
-        expanded: 0,
+        expansions: BTreeMap::new(),
+        instances: 0,
         instructions: 0,
     };
     context.lower(

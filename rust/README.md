@@ -149,7 +149,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 - 捕获采用“所属方法 + 环境分配点 + 槽位”的共享 `let` 绑定，保留父子/兄弟函数之间的后续写入及不同父函数调用的独立性。普通闭包可以捕获创建时尚未初始化的外层槽位：共享绑定携带独立初始化标记，真正读取时才检查 TDZ，初始化为 `undefined` 也能正确区分。只接受有紧邻、无可观察副作用且异常分派等价的 Hole 检查的读取；中间复制不能改变 handler 可见状态。`lexical_slots[].initialized_binding` 显式描述模板所需的共享初始化标记。类自身槽位仍接受下述经证明的创建后立即提交模式。拒绝捕获环境中的 Hole/internal 写入和 CFG 环上的重复分配。`poplexenv` 后返回的函数仍可引用已捕获绑定。
 - 箭头函数通过已恢复的词法槽位获取捕获值；活跃的隐式 this/new.target/FunctionObject、arguments 用法仍拒绝。已证明无用的隐藏参数复制会删除。普通嵌套函数保留动态 this、arguments 和可构造性。
 - 嵌套函数的 `.name` 按 MethodLiteral 规则解码，`.length` 使用 definefunc 的显式操作数；用 `Object.defineProperties` 和无原型描述符设置元信息，输出诊断说明依赖未被替换的标准 intrinsic。显式 ESCallType annotation 暂时拒绝，缺失时采用运行时默认的三个隐藏参数。
-- 子函数 imports 合并到同 record 的模块片段中，保持活绑定；跨 record 定义暂不接受。递归展开限制为 16 层、128 个方法实例、10 万条嵌套指令；循环方法引用报错，不生成占位函数。
+- 子函数 imports 合并到同 record 的模块片段中，保持活绑定；跨 record 定义暂不接受。递归展开的上限为 16 层、1,024 个不同方法、2,048 个方法实例和 10 万条嵌套指令。单个方法最多展开 127 次，各创建点保留独立的捕获环境。循环引用会报错。
 
 `decompile` / `scan` 的成功输出仍是**方法体恢复结果**。没有 import 的结果标为 `strict_callable_method_body`，带 import 的结果标为 `es_module_method_fragment`。后者不是完整模块：没有恢复初始化顺序、side-effect-only imports 或导出变量状态。顶层方法仍是调用投影，需调用者提供原始调用环境；嵌套 definefunc 已保留受支持的函数种类和经证明的捕获。派生类仅支持下述经验证的构造协议；尚未恢复独立扫描时缺失的外层环境、无有效 TDZ 检查的延迟读取/循环捕获、未证明的 async/generator 协议和 TypeScript 类型。调用者需提供原有 this、实参、全局环境及依赖链接方式。函数和局部参数采用合成名称，部分结果仍带有较多寄存器临时变量。
 
