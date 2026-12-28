@@ -75,7 +75,7 @@ fn plan(
             continue;
         }
         let s = index.expressions[r.expression.0].statement;
-        if super::aggregate::receiver(&index.statements[s.0].node.kind) == Some(r.name)
+        if super::aggregate::candidate(&index.statements[s.0].node.kind) == Some(r.name)
             && flow.control.reachable[s.0]
             && !flow.liveness[s.0].exceptional_out.contains(&b)
         {

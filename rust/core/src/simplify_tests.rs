@@ -1161,3 +1161,36 @@ assert.equal(subject(true,obj),1);assert.equal(subject(false,obj),2);
     );
     assert!(detached.contains('?'), "{detached}");
 }
+
+#[test]
+fn closing_iterator_can_observe_last_write_even_on_literal_return_or_break() {
+    for exit in [ret(n(V0)), ret(num(1.)), Stmt::Break] {
+        compare(
+            body(vec![
+                Stmt::Try {
+                    body: statements(vec![Stmt::ForOf {
+                        binding: "item".into(),
+                        iterable: n("arg0"),
+                        body: statements(vec![assign(V0, Expr::Array(vec![n("item")])), exit]),
+                    }]),
+                    catch: Some(CatchClause {
+                        binding: "err".into(),
+                        body: statements(vec![ret(Expr::Array(vec![n("err"), n(V0)]))]),
+                    }),
+                    finally: vec![],
+                },
+                ret(Expr::Undefined),
+            ]),
+            r#"
+const marker={}, item={};
+let acquisitions=0,closed=0;
+const seq={ [Symbol.iterator]() {
+    acquisitions++;
+    return { next(){return {value:item,done:false}}, return(){closed++; throw marker} };
+} };
+assert.deepEqual(subject(seq),[marker,[item]]);
+assert.equal(acquisitions,1);assert.equal(closed,1);
+"#,
+        );
+    }
+}

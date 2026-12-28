@@ -5,8 +5,9 @@
 use super::{Names, expression_size, has_update, named_definition, occurrences};
 use crate::ir::{Expr, Statement, Stmt};
 
-pub(super) fn receiver(stmt: &Stmt) -> Option<&str> {
+pub(super) fn candidate(stmt: &Stmt) -> Option<&str> {
     let object = match stmt {
+        Stmt::Return(Some(Expr::Name(name))) => return Some(name),
         Stmt::Expr(Expr::DefineDataProperty {
             object,
             enumerable: true,
@@ -40,7 +41,7 @@ fn absorb(previous: &mut Statement, store: &mut Statement, eligible: &Names) -> 
         return false;
     };
     if previous.owner_method != store.owner_method
-        || receiver(&store.kind) != Some(target)
+        || candidate(&store.kind) != Some(target)
         || !eligible.contains(target)
         || !matches!(literal, Expr::Object(_) | Expr::Array(_))
     {
@@ -95,9 +96,10 @@ pub(super) fn combine(
     for mut stmt in body {
         let initialize = allowed.next().unwrap_or(false);
         // This may only become adjacent after the last pass has absorbed
-        // a whole sequence. Return reads an initialized, uncaptured local
-        // and cannot expose its write, even if the literal throws.
-        if let Stmt::Return(Some(Expr::Name(result))) = &stmt.kind
+        // a whole sequence. IteratorClose can still throw on return, so
+        // apply the same exceptional liveness guard as for a store.
+        if initialize
+            && let Stmt::Return(Some(Expr::Name(result))) = &stmt.kind
             && let Some(previous) = out.last_mut()
             && previous.owner_method == stmt.owner_method
             && let Stmt::Assign {

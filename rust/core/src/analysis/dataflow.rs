@@ -249,7 +249,7 @@ impl DataFlow {
                     sent[i] = incoming[i];
                     let edges = &self.control.edges[i];
                     // A throw observes the previous value of a written binding.
-                    if let Some(to) = edges.exceptional {
+                    for &to in &edges.exceptional {
                         send(&mut work, &mut incoming, to, delta)?;
                     }
                     if transfers[i]
@@ -347,7 +347,7 @@ fn liveness(
             continue;
         }
         work.push(i);
-        for target in edges.normal.iter().copied().chain(edges.exceptional) {
+        for target in edges.normal.iter().chain(&edges.exceptional) {
             predecessors[target.0].push(i);
         }
     }
@@ -359,10 +359,10 @@ fn liveness(
             work.charge(1 + next.len())?;
             fact.normal_out.extend(next);
         }
-        if let Some(target) = control.edges[i].exceptional {
+        for target in &control.edges[i].exceptional {
             let next = &live[target.0].live_in;
             work.charge(1 + next.len())?;
-            fact.exceptional_out.clone_from(next);
+            fact.exceptional_out.extend(next);
         }
         fact.live_in.clone_from(&fact.normal_out);
         if let Some(d) = transfers[i].write {

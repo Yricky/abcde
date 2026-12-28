@@ -252,7 +252,10 @@ fn reaching_definitions_join_branches_and_split_exception_prestates() {
     assert!(flow.liveness[6].normal_out.contains(&b));
     assert!(flow.liveness[6].exceptional_out.contains(&b));
     assert!(flow.liveness[6].live_in.contains(&b));
-    assert_eq!(flow.control.edges[6].exceptional.unwrap().0, 7);
+    assert_eq!(
+        flow.control.edges[6].exceptional,
+        [abcde::analysis::StatementId(7)]
+    );
 }
 
 #[test]
@@ -598,4 +601,78 @@ fn data_descriptors_index_the_actual_write_and_value_without_fabricated_calls() 
         Root::CallResult
     );
     assert!(index.references.iter().all(|r| r.access == Access::Read));
+}
+
+#[test]
+fn empty_handler_at_end_of_for_of_resumes_step_without_rereading_the_iterable() {
+    use abcde::analysis::StatementId;
+    let f = function(vec![
+        local("v"),
+        set("v", Expr::name("x")),
+        stmt(Stmt::ForOf {
+            binding: "item".into(),
+            iterable: Expr::name("v"),
+            body: vec![
+                set("v", Expr::Number(9.)),
+                stmt(Stmt::Try {
+                    body: vec![stmt(Stmt::Throw(Expr::name("item")))],
+                    catch: Some(CatchClause {
+                        binding: "e".into(),
+                        body: vec![],
+                    }),
+                    finally: vec![],
+                }),
+            ],
+        }),
+        read("v"),
+    ]);
+    let index = Index::function(&f, &[]).unwrap();
+    let flow = index.dataflow().unwrap();
+    assert_eq!(definitions_at(&index, &flow, 2, "v"), [Some(1)]);
+    assert_eq!(
+        flow.control.edges[5].exceptional,
+        [StatementId(3), StatementId(6)]
+    );
+    assert_eq!(definitions_at(&index, &flow, 6, "v"), [Some(1), Some(3)]);
+}
+
+#[test]
+fn iterator_close_targets_the_handler_outside_the_loop_on_break_and_return() {
+    use abcde::analysis::StatementId;
+    for exit in [
+        Stmt::Break,
+        Stmt::Return(None),
+        Stmt::Return(Some(Expr::Number(12.))),
+    ] {
+        let f = function(vec![
+            local("v"),
+            stmt(Stmt::Try {
+                body: vec![stmt(Stmt::ForOf {
+                    binding: "item".into(),
+                    iterable: Expr::name("x"),
+                    body: vec![
+                        set("v", Expr::name("item")),
+                        stmt(Stmt::Try {
+                            body: vec![stmt(exit)],
+                            catch: Some(CatchClause {
+                                binding: "inner".into(),
+                                body: vec![read("inner")],
+                            }),
+                            finally: vec![],
+                        }),
+                    ],
+                })],
+                catch: Some(CatchClause {
+                    binding: "outer".into(),
+                    body: vec![read("v")],
+                }),
+                finally: vec![],
+            }),
+        ]);
+        let index = Index::function(&f, &[]).unwrap();
+        let flow = index.dataflow().unwrap();
+        assert_eq!(flow.control.edges[5].exceptional, [StatementId(7)]);
+        assert!(!flow.control.reachable[6]);
+        assert!(definitions_at(&index, &flow, 7, "v").contains(&Some(3)));
+    }
 }
