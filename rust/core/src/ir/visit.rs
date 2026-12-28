@@ -22,6 +22,12 @@ macro_rules! visitor {
                 $expr(self, expr);
             }
 
+            /// Carries the final rest binding through nested scopes.
+            /// Visitors concerned only with scoping may keep overriding visit_function.
+            fn visit_callable(&mut self, params: &'ir $($mut)? [String], _has_rest: bool, body: &'ir $($mut)? [Statement]) {
+                self.visit_function(params, body);
+            }
+
             fn visit_function(&mut self, _params: &'ir $($mut)? [String], body: &'ir $($mut)? [Statement]) {
                 self.visit_body(body);
             }
@@ -64,13 +70,13 @@ macro_rules! visitor {
 
         pub fn $expr<'ir, V: $trait<'ir> + ?Sized>(v: &mut V, e: &'ir $($mut)? Expr) {
             match e {
-                Expr::Closure { params, body, .. } | Expr::Method { params, body, .. } =>
-                    v.visit_function(params, body),
+                Expr::Closure { params, has_rest, body, .. } | Expr::Method { params, has_rest, body, .. } =>
+                    v.visit_callable(params, *has_rest, body),
                 Expr::Class { heritage, constructor, methods, .. } => {
                     if let Some(base) = heritage { v.visit_expr(base); }
-                    v.visit_function(& $($mut)? constructor.params, & $($mut)? constructor.body);
+                    v.visit_callable(& $($mut)? constructor.params, constructor.has_rest, & $($mut)? constructor.body);
                     for m in methods {
-                        v.visit_function(& $($mut)? m.function.params, & $($mut)? m.function.body);
+                        v.visit_callable(& $($mut)? m.function.params, m.function.has_rest, & $($mut)? m.function.body);
                     }
                 }
                 _ => $children(e, &mut |child| v.visit_expr(child)),

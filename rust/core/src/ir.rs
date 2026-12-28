@@ -104,6 +104,9 @@ pub enum Expr {
     Closure {
         flavor: FunctionFlavor,
         params: Vec<String>,
+        /// The last binding receives the native rest array.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        has_rest: bool,
         body: Vec<Statement>,
         arrow: bool,
     },
@@ -111,6 +114,9 @@ pub enum Expr {
     Method {
         flavor: FunctionFlavor,
         params: Vec<String>,
+        /// The last binding receives the native rest array.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        has_rest: bool,
         body: Vec<Statement>,
     },
     Class {
@@ -130,6 +136,9 @@ pub enum Expr {
 pub struct ClassFunction {
     pub flavor: FunctionFlavor,
     pub params: Vec<String>,
+    /// The last binding receives the native rest array.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_rest: bool,
     pub body: Vec<Statement>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -208,6 +217,9 @@ pub struct Function {
     pub flavor: FunctionFlavor,
     pub name: String,
     pub params: Vec<String>,
+    /// The last binding receives the native rest array.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_rest: bool,
     pub body: Vec<Statement>,
 }
 

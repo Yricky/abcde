@@ -75,6 +75,7 @@ pub fn effect(i: &Instruction) -> Effect {
         | "definefunc"
         | "definemethod"
         | "getunmappedargs"
+        | "copyrestargs"
         | "getmodulenamespace"
         | "stmodulevar" => Pure,
         "defineclasswithbuffer"

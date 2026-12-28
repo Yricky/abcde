@@ -788,6 +788,7 @@ fn accessor(
         value: Expr::call(
             Expr::Closure {
                 flavor: FunctionFlavor::Sync,
+                has_rest: false,
                 params: ["target", "key", "getter", "setter"]
                     .iter()
                     .map(|s| format!("__abc_accessor_{s}"))

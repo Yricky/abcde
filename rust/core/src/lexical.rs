@@ -719,6 +719,7 @@ fn native_tdz() -> Expr {
     Expr::call(
         Expr::Closure {
             flavor: crate::ir::FunctionFlavor::Sync,
+            has_rest: false,
             params: vec![],
             body: vec![
                 Statement::synthetic(Stmt::Return(Some(Expr::name("__abc_uninitialized")))),

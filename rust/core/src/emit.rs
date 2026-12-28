@@ -382,8 +382,22 @@ impl<'a> Emitter<'a> {
             .binding_pattern_binding_identifier(SPAN, self.ast.ident(name)))
     }
 
-    fn parameters(&self, names: &[String]) -> Result<FormalParameters<'a>> {
+    fn parameters(&self, names: &[String], has_rest: bool) -> Result<FormalParameters<'a>> {
         let a = self.ast;
+        let (names, rest) = if has_rest {
+            let (last, fixed) = names.split_last().context("missing rest parameter")?;
+            (
+                fixed,
+                Some(a.alloc_formal_parameter_rest(
+                    SPAN,
+                    a.vec(),
+                    a.binding_rest_element(SPAN, self.binding(last)?),
+                    NONE,
+                )),
+            )
+        } else {
+            (names, None)
+        };
         let mut parameters = a.vec_with_capacity(names.len());
         for name in names {
             parameters.push(a.formal_parameter(
@@ -398,18 +412,22 @@ impl<'a> Emitter<'a> {
                 false,
             ));
         }
-        Ok(a.formal_parameters(SPAN, FormalParameterKind::FormalParameter, parameters, NONE))
+        Ok(a.formal_parameters(SPAN, FormalParameterKind::FormalParameter, parameters, rest))
     }
 
     fn program(&self, function: &ir::Function) -> Result<Program<'a>> {
         let a = self.ast;
         self.check_name(&function.name)?;
-        let params = self.parameters(&function.params)?;
-        let body = a.function_body(
-            SPAN,
-            a.vec1(a.use_strict_directive()),
-            self.statements(&function.body)?,
-        );
+        let params = self.parameters(&function.params, function.has_rest)?;
+        // Non-simple parameter lists cannot have their own strict
+        // directive. Preserve strictness for standalone script callers
+        // by placing it at program scope instead.
+        let (directives, inner) = if function.has_rest {
+            (a.vec1(a.use_strict_directive()), a.vec())
+        } else {
+            (a.vec(), a.vec1(a.use_strict_directive()))
+        };
+        let body = a.function_body(SPAN, inner, self.statements(&function.body)?);
         let declaration = a.declaration_function(
             SPAN,
             FunctionType::FunctionDeclaration,
@@ -429,7 +447,7 @@ impl<'a> Emitter<'a> {
             "",
             a.vec(),
             None,
-            a.vec(),
+            directives,
             a.vec1(declaration.into()),
         ))
     }
@@ -739,7 +757,7 @@ impl<'a> Emitter<'a> {
             false,
             NONE,
             NONE,
-            self.parameters(&function.params)?,
+            self.parameters(&function.params, function.has_rest)?,
             NONE,
             Some(a.function_body(SPAN, directives, self.statements(&function.body)?)),
         );
@@ -784,6 +802,7 @@ impl<'a> Emitter<'a> {
         let statement = ir::Statement::synthetic;
         let next = Expr::Closure {
             flavor: ir::FunctionFlavor::Sync,
+            has_rest: false,
             params: vec![],
             arrow: true,
             body: vec![
@@ -817,6 +836,7 @@ impl<'a> Emitter<'a> {
         };
         let iterator = Expr::Closure {
             flavor: ir::FunctionFlavor::Sync,
+            has_rest: false,
             params: vec![],
             arrow: true,
             body: vec![statement(Stmt::Return(Some(Expr::Object(vec![(
@@ -850,7 +870,7 @@ impl<'a> Emitter<'a> {
             false,
             false,
             NONE,
-            self.parameters(&["__abc_forward_args".into()])?,
+            self.parameters(&["__abc_forward_args".into()], false)?,
             NONE,
             a.function_body(SPAN, a.vec(), body),
         );
@@ -885,12 +905,17 @@ impl<'a> Emitter<'a> {
             && self.local_name(target) == name
         {
             let arity = match value.as_ref() {
-                Expr::Closure { params, .. } => Some(params.len()),
+                Expr::Closure {
+                    params, has_rest, ..
+                } => params.len().checked_sub(usize::from(*has_rest)),
                 Expr::Class {
                     sendable_name: None,
                     constructor,
                     ..
-                } => Some(constructor.params.len()),
+                } => constructor
+                    .params
+                    .len()
+                    .checked_sub(usize::from(constructor.has_rest)),
                 _ => None,
             };
             if arity == Some(*length as usize) {
@@ -968,6 +993,7 @@ impl<'a> Emitter<'a> {
                 body.push(ir::Statement::synthetic(Stmt::Return(Some(class))));
                 self.expr(&Expr::Closure {
                     flavor: ir::FunctionFlavor::Sync,
+                    has_rest: false,
                     params: vec!["__abc_class".into()],
                     body,
                     arrow: true,
@@ -1114,10 +1140,11 @@ impl<'a> Emitter<'a> {
             Expr::Closure {
                 flavor,
                 params,
+                has_rest,
                 body,
                 arrow,
             } => {
-                let params = self.parameters(params)?;
+                let params = self.parameters(params, *has_rest)?;
                 // Both forms inherit strict mode from the enclosing function.
                 let body = a.function_body(SPAN, a.vec(), self.statements(body)?);
                 if *arrow {
@@ -1149,6 +1176,7 @@ impl<'a> Emitter<'a> {
             Expr::Method {
                 flavor,
                 params,
+                has_rest,
                 body,
             } => {
                 // An actual object-method node supplies [[Call]] without [[Construct]]
@@ -1162,7 +1190,7 @@ impl<'a> Emitter<'a> {
                     false,
                     NONE,
                     NONE,
-                    self.parameters(params)?,
+                    self.parameters(params, *has_rest)?,
                     NONE,
                     Some(a.function_body(SPAN, a.vec(), self.statements(body)?)),
                 );
@@ -1276,6 +1304,7 @@ mod tests {
     fn function(body: Vec<Stmt>) -> ir::Function {
         ir::Function {
             flavor: ir::FunctionFlavor::Sync,
+            has_rest: false,
             name: "example".into(),
             params: vec!["a".into(), "b".into(), "c".into()],
             body: body.into_iter().map(ir::Statement::synthetic).collect(),
@@ -1291,10 +1320,12 @@ mod tests {
         for arrow in [false, true] {
             let closure = Expr::Closure {
                 flavor: ir::FunctionFlavor::Sync,
+                has_rest: false,
                 params: vec!["value".into()],
                 body: vec![ir::Statement::synthetic(Stmt::Return(Some(
                     Expr::Closure {
                         flavor: ir::FunctionFlavor::Sync,
+                        has_rest: false,
                         params: vec![],
                         body: vec![ir::Statement::synthetic(Stmt::Return(Some(Expr::name(
                             "value",
@@ -1369,6 +1400,7 @@ mod tests {
             ] {
                 let result = emit(&function(vec![Stmt::Return(Some(Expr::Closure {
                     flavor: ir::FunctionFlavor::Sync,
+                    has_rest: false,
                     params: params.iter().map(|name| (*name).into()).collect(),
                     body: vec![],
                     arrow,
@@ -1386,6 +1418,7 @@ mod tests {
         for arrow in [false, true] {
             let expr = Expr::Closure {
                 flavor: ir::FunctionFlavor::Async,
+                has_rest: false,
                 params: vec![],
                 body: vec![],
                 arrow,
@@ -1396,6 +1429,7 @@ mod tests {
         }
         let source = returns(Expr::Method {
             flavor: ir::FunctionFlavor::Async,
+            has_rest: false,
             params: vec![],
             body: vec![],
         });
@@ -1405,6 +1439,7 @@ mod tests {
             heritage: None,
             constructor: ir::ClassFunction {
                 flavor: ir::FunctionFlavor::Async,
+                has_rest: false,
                 params: vec![],
                 body: vec![],
             },

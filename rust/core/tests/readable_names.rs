@@ -16,6 +16,7 @@ fn let_value(name: &str, value: Expr) -> Statement {
 fn closure(params: &[&str], body: Vec<Statement>) -> Expr {
     Expr::Closure {
         flavor: FunctionFlavor::Sync,
+        has_rest: false,
         params: params.iter().map(|p| (*p).into()).collect(),
         body,
         arrow: false,
@@ -298,6 +299,7 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
             heritage: None,
             constructor: ClassFunction {
                 flavor: FunctionFlavor::Sync,
+                has_rest: false,
                 params: vec![],
                 body: vec![],
             },
@@ -306,6 +308,7 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
                 is_static: true,
                 function: ClassFunction {
                     flavor: FunctionFlavor::Sync,
+                    has_rest: false,
                     params: vec!["CameraRule".into()],
                     body: vec![stmt(Stmt::Return(Some(Expr::name("__abc_import_0"))))],
                 },
@@ -332,6 +335,7 @@ fn intrinsic_realm_object_and_named_class_scope_block_import_shadowing() {
                 heritage: None,
                 constructor: ClassFunction {
                     flavor: FunctionFlavor::Sync,
+                    has_rest: false,
                     params: vec![],
                     body: vec![],
                 },

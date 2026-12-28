@@ -51,6 +51,7 @@ pub struct ExpressionInfo<'ir> {
 pub enum BindingKind {
     Import,
     Parameter,
+    RestParameter,
     Catch,
     Iteration,
     ClassName,
@@ -139,7 +140,13 @@ pub struct Index<'ir> {
 
 impl<'ir> Index<'ir> {
     pub fn function(function: &'ir Function, imports: &'ir [Import]) -> Result<Self> {
-        Self::build(&function.body, Some(&function.params), imports, true, None)
+        Self::build(
+            &function.body,
+            Some((&function.params, function.has_rest)),
+            imports,
+            true,
+            None,
+        )
     }
 
     /// Index a recovered method together with its original call instructions.
@@ -180,7 +187,7 @@ impl<'ir> Index<'ir> {
         let lowered = &template.lowered;
         Ok(Self::build(
             &lowered.function.body,
-            Some(&lowered.function.params),
+            Some((&lowered.function.params, lowered.function.has_rest)),
             &lowered.imports,
             true,
             Some(template),
@@ -195,12 +202,12 @@ impl<'ir> Index<'ir> {
     }
 
     pub(crate) fn scope(body: &'ir [Statement], params: &'ir [String]) -> Result<Self> {
-        Self::build(body, Some(params), &[], false, None)
+        Self::build(body, Some((params, false)), &[], false, None)
     }
 
     fn build(
         body: &'ir [Statement],
-        params: Option<&'ir [String]>,
+        params: Option<(&'ir [String], bool)>,
         imports: &'ir [Import],
         descend: bool,
         template: Option<&'ir crate::context::ContextTemplate>,
@@ -235,9 +242,9 @@ impl<'ir> Index<'ir> {
                 builder.declare(name, kind, None);
             }
         }
-        if let Some(params) = params {
+        if let Some((params, has_rest)) = params {
             builder.begin_scope();
-            builder.parameters(params);
+            builder.parameters(params, has_rest);
         }
         builder.visit_body(body);
         if let Some(name) = builder.duplicate {
@@ -278,9 +285,14 @@ impl<'ir> Builder<'ir> {
         });
     }
 
-    fn parameters(&mut self, params: &'ir [String]) {
-        for p in params {
-            self.declare(p, BindingKind::Parameter, None);
+    fn parameters(&mut self, params: &'ir [String], has_rest: bool) {
+        for (i, p) in params.iter().enumerate() {
+            let kind = if has_rest && i + 1 == params.len() {
+                BindingKind::RestParameter
+            } else {
+                BindingKind::Parameter
+            };
+            self.declare(p, kind, None);
         }
     }
 
@@ -424,7 +436,7 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
         self.expr(e, Access::Read);
     }
 
-    fn visit_function(&mut self, params: &'ir [String], body: &'ir [Statement]) {
+    fn visit_callable(&mut self, params: &'ir [String], has_rest: bool, body: &'ir [Statement]) {
         if !self.descend {
             return;
         }
@@ -436,7 +448,7 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
             enclosing_expression: self.parent,
         });
         self.begin_scope();
-        self.parameters(params);
+        self.parameters(params, has_rest);
         self.visit_body(body);
         self.scopes.pop();
         self.function = outer;

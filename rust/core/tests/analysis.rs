@@ -25,6 +25,7 @@ fn function(body: Vec<Statement>) -> Function {
     Function {
         name: "example".into(),
         flavor: FunctionFlavor::Sync,
+        has_rest: false,
         params: vec!["x".into()],
         body,
     }
@@ -41,6 +42,7 @@ fn shadowing_captures_and_accesses_have_separate_identities() {
                 local("x"),
                 stmt(Stmt::Expr(Expr::Closure {
                     flavor: FunctionFlavor::Sync,
+                    has_rest: false,
                     arrow: true,
                     params: vec![],
                     body: vec![stmt(Stmt::Assign {
@@ -179,6 +181,7 @@ fn visitors_walk_receiver_and_deferred_expressions_once() {
             Expr::name("a"),
             Expr::Method {
                 flavor: FunctionFlavor::Sync,
+                has_rest: false,
                 params: vec![],
                 body: vec![read("b")],
             },
@@ -307,6 +310,7 @@ fn dataflow_keeps_function_boundaries_and_reports_untracked_bindings() {
         read("v"),
         stmt(Stmt::Expr(Expr::Closure {
             flavor: FunctionFlavor::Sync,
+            has_rest: false,
             params: vec!["v".into()],
             arrow: true,
             body: vec![read("x"), read("v")],
@@ -557,6 +561,7 @@ fn named_class_inner_scope_never_resolves_to_an_import_of_the_same_name() {
         heritage: None,
         constructor: ClassFunction {
             flavor: FunctionFlavor::Sync,
+            has_rest: false,
             params: vec![],
             body: vec![read("Packet")],
         },

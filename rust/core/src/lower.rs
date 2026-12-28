@@ -2,6 +2,7 @@
 mod exception;
 mod iteration;
 mod region;
+mod rest;
 mod spread;
 use crate::ir::visit::{Visitor, VisitorMut};
 use crate::{
@@ -326,13 +327,21 @@ fn lower_inner(
     }
     let instructions = normalized.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
+    let rest = rest::verify(
+        code,
+        instructions,
+        &layout,
+        role,
+        module_state.is_some_and(|s| s.entry == method.offset),
+    )?;
     let iterations =
         crate::iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
     crate::dynamic_import::verify(instructions, &graph)?;
     let mut class_recovery =
         crate::classes::recover(abc, method, code, instructions, &graph, role, capture)?;
     iterations.hide_completion_sentinels(&mut class_recovery.instructions);
-    let dead_copies = dead_hidden_copies(code, instructions)?;
+    let mut dead_copies = dead_hidden_copies(code, instructions)?;
+    dead_copies.extend(rest.elided);
     let mut lexical = crate::lexical::recover_with_capture_layout(
         abc,
         method,
@@ -502,6 +511,7 @@ fn lower_inner(
                     names.push(runtime_function_name(&child.name));
                     functions.push(crate::ir::ClassFunction {
                         flavor: nested.function.flavor,
+                        has_rest: nested.function.has_rest,
                         params: nested.function.params,
                         body: nested.function.body,
                     });
@@ -541,7 +551,9 @@ fn lower_inner(
                     // Ordinary function templates can override the name or length.
                     // Shared methods have already been proved exact and immutable.
                     if shared.is_none()
-                        && (name != member.key || member.length as usize != function.params.len())
+                        && (name != member.key
+                            || member.length as usize
+                                != function.params.len() - usize::from(function.has_rest))
                     {
                         member_overrides.push(crate::ir::MethodDescriptor {
                             member_index: methods.len(),
@@ -685,12 +697,14 @@ fn lower_inner(
                 let function = if is_method {
                     Expr::Method {
                         flavor: nested.function.flavor,
+                        has_rest: nested.function.has_rest,
                         params: nested.function.params,
                         body: nested.function.body,
                     }
                 } else {
                     Expr::Closure {
                         flavor: nested.function.flavor,
+                        has_rest: nested.function.has_rest,
                         params: nested.function.params,
                         body: nested.function.body,
                         arrow: matches!(kind, 2 | 6),
@@ -850,6 +864,7 @@ fn lower_inner(
                 FunctionFlavor::Sync
             },
             name: function_name(method),
+            has_rest: rest.present,
             params: (0..code.num_args - 3).map(|n| format!("arg{n}")).collect(),
             body: declarations,
         },
@@ -1166,6 +1181,7 @@ fn lower_instruction(
             diagnostics.insert("Default constructor argument forwarding uses the standard Symbol.iterator key; Symbol must not be replaced by application code. Application Array/arguments iterator hooks are not used.".into());
             assign(Expr::SuperForwardAllArgs)
         }
+        "copyrestargs" => assign(Expr::name(format!("arg{}", i.operand(0)?))),
         "getunmappedargs" => assign(Expr::name("arguments")),
         "typeof" => assign(Expr::unary("typeof", acc())),
         "neg" => assign(Expr::unary("-", acc())),
@@ -1638,6 +1654,7 @@ mod shared_leaf_tests {
         ];
         let source = crate::emit::emit(&crate::ir::Function {
             flavor: crate::ir::FunctionFlavor::Sync,
+            has_rest: false,
             name: "subject".into(),
             params: vec!["a".into(), "b".into(), "tick".into()],
             body: structure(&blocks).expect("shared leaf is bounded and closed"),

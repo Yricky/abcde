@@ -339,6 +339,7 @@ fn unsupported_parent_does_not_erase_captured_templates_or_binding_identity() {
         }
         closures.push(Expr::Closure {
             flavor: abcde::ir::FunctionFlavor::Sync,
+            has_rest: template.lowered.function.has_rest,
             params: template.lowered.function.params,
             body: template.lowered.function.body,
             arrow: false,
@@ -346,6 +347,7 @@ fn unsupported_parent_does_not_erase_captured_templates_or_binding_identity() {
     }
     let function = Function {
         flavor: abcde::ir::FunctionFlavor::Sync,
+        has_rest: false,
         name: "factory".into(),
         params: vec!["initial".into()],
         body: vec![

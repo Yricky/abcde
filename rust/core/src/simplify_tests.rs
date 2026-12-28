@@ -47,6 +47,7 @@ fn body(items: Vec<Stmt>) -> Vec<Statement> {
 fn closure(items: Vec<Stmt>) -> Expr {
     Expr::Closure {
         flavor: FunctionFlavor::Sync,
+        has_rest: false,
         params: vec![],
         body: statements(items),
         arrow: false,
@@ -59,6 +60,7 @@ fn compare(body: Vec<Statement>, assertion: &str) -> String {
     let source = |name: &str, body| {
         crate::emit::emit(&Function {
             flavor: FunctionFlavor::Sync,
+            has_rest: false,
             name: name.into(),
             params: params.clone(),
             body,
