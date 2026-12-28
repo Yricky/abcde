@@ -20,6 +20,13 @@ pub(crate) struct Iterations {
     protocol: BTreeSet<u32>,
 }
 
+/// A fresh lexical frame in the single-entry prefix of a verified body.
+/// A block outside this interval must never inherit the active frame.
+pub(crate) struct IterationScope {
+    pub head: u32,
+    pub body: std::ops::Range<u32>,
+}
+
 pub(crate) struct Loop {
     pub(crate) head: usize,
     pub(crate) body: usize,
@@ -103,6 +110,46 @@ impl Loop {
 }
 
 impl Iterations {
+    pub(crate) fn scopes(
+        &self,
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+    ) -> BTreeMap<u32, IterationScope> {
+        let mut scopes = BTreeMap::new();
+        for info in &self.loops {
+            let Some(site) = ins[info.body..info.back]
+                .iter()
+                .find(|i| !matches!(i.name.as_str(), "mov" | "lda" | "sta" | "nop"))
+            else {
+                continue;
+            };
+            if !matches!(
+                site.name.strip_prefix("wide.").unwrap_or(&site.name),
+                "newlexenv" | "newlexenvwithname"
+            ) {
+                continue;
+            }
+            // Even after a pop, no ordinary or exceptional edge may start
+            // another allocation in the same native iteration.
+            let prefix = ins[info.body].offset..=site.offset;
+            if ins
+                .iter()
+                .any(|i| is_jump(&i.name) && jump_target(i).is_ok_and(|pc| prefix.contains(&pc)))
+                || layout.regions.iter().any(|r| prefix.contains(&r.handler))
+            {
+                continue;
+            }
+            scopes.insert(
+                site.offset,
+                IterationScope {
+                    head: ins[info.head].offset,
+                    body: ins[info.body].offset..ins[info.back].offset,
+                },
+            );
+        }
+        scopes
+    }
+
     pub(crate) fn contains(&self, pc: u32) -> bool {
         self.protocol.contains(&pc)
     }
@@ -773,7 +820,7 @@ fn verify_loop(
         handler,
         exit,
     }
-    .verify(body, body_end, &key, &child_owns)?;
+    .verify(body, body_end, &key, &child_owns, &children)?;
     ensure!(
         normal_back
             || body_cycle
@@ -825,10 +872,13 @@ fn verify_loop(
         );
         let start = ins[child.head].offset;
         let stop = ins[child.end].offset;
+        // A detached latch after the final rethrow is a nonthrowing
+        // jump. A surrounding cleanup may end immediately before it.
+        let throw_end = ins[child.last_throw].offset + ins[child.last_throw].size;
         ensure!(
             protected.regions.iter().all(|r| (r.end <= start
                 || r.start >= stop
-                || (r.start <= start && r.end >= stop))
+                || (r.start <= start && r.end >= throw_end))
                 && (r.handler <= start || r.handler >= stop)),
             "partially protected nested iterator"
         );

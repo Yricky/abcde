@@ -25,7 +25,7 @@ pub struct ExceptionLayout {
     pub regions: Vec<Region>,
 }
 /// A PC-preserving view for compiler cleanup that is provably unreachable.
-/// Only a validated empty interval can authorize replacing instructions.
+/// Require a validated empty interval or a copy-only protected prefix.
 pub(crate) struct CheckedCode<'a> {
     pub layout: ExceptionLayout,
     pub instructions: Cow<'a, [Instruction]>,
@@ -138,6 +138,16 @@ impl ExceptionLayout {
                     "unsupported_exception_region: crossing protected ranges"
                 );
             }
+            // O0 creates a temporary lexical frame around the iterable.
+            // A register load cannot dispatch to its isolated pop/rethrow
+            // stub. Retain the jump and table boundaries, and erase only
+            // this unreachable handler, never the live pop at the target.
+            if let Some(stub) = isolated_stub(code, instructions, t)
+                && stub.len() == 5
+                && instructions[stub.start + 2].name == "poplexenv"
+            {
+                cleanups.push(stub.start + 1..stub.end);
+            }
             regions.push(r);
         }
         Ok((Self { regions }, cleanups))
@@ -173,9 +183,9 @@ pub(crate) fn isolated_rethrow(
     Some(ins[range.end - 1].offset)
 }
 
-/// The skip must bypass the entire handler. Only an empty protected interval
-/// may contain additional local copies or scope cleanup. For real dispatch
-/// even an otherwise dead-looking register write can be visible to a caller.
+/// The skip must bypass the entire handler. Extended stubs must have no
+/// exceptional or ordinary entry. For real dispatch even an otherwise
+/// dead-looking register write can be visible to a caller.
 fn isolated_stub(
     code: &Code,
     ins: &[Instruction],
@@ -196,7 +206,13 @@ fn isolated_stub(
         return None;
     };
     if handler.type_index != 0
-        || (region.length != 0 && !cleanup.is_empty())
+        || (region.length != 0
+            && !cleanup.is_empty()
+            && !(cleanup.len() == 1
+                && cleanup[0].name == "poplexenv"
+                && ins[ins.binary_search_by_key(&region.start, |i| i.offset).ok()?..at]
+                    .iter()
+                    .all(|i| matches!(i.name.as_str(), "lda" | "sta" | "mov" | "nop"))))
         || handler.handler_pc != save.offset
         || save.name != "sta"
         || reload.name != "lda"

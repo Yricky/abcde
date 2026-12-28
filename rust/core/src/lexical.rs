@@ -21,6 +21,7 @@ const ACC: &str = "__abc_acc";
 struct Frame {
     owner: u32,
     site: u32,
+    iteration_pc: Option<u32>,
     size: u32,
     slots: BTreeMap<u32, u8>,
     // Slot -> first unconditional store after this closure's creation. Kept
@@ -271,10 +272,18 @@ impl Capture {
         None
     }
 
-    fn at_creation(state: &State, owner: u32, stores: &crate::bindings::HoistedStores) -> Self {
+    fn at_creation(
+        state: &State,
+        owner: u32,
+        stores: &crate::bindings::HoistedStores,
+        scopes: &BTreeMap<u32, crate::iteration::IterationScope>,
+    ) -> Self {
         let mut capture = Self {
             frames: state.frames.clone(),
         };
+        for frame in capture.frames.iter_mut().filter(|f| f.owner == owner) {
+            frame.iteration_pc = scopes.get(&frame.site).map(|scope| scope.head);
+        }
         if let Some(frame) = capture.frames.last_mut().filter(|f| f.owner == owner) {
             for (&slot, &pc) in &stores.lexical {
                 if slot < frame.size && frame.slots.get(&slot).copied().unwrap_or(HOLE) == HOLE {
@@ -299,6 +308,7 @@ impl Capture {
             .map(|f| CaptureEnvironment {
                 owner_method: f.owner,
                 allocation_pc: f.site,
+                iteration_pc: f.iteration_pc,
                 size: f.size,
                 initialized_before_call: f.before_call.clone(),
                 initialized_slots: f
@@ -345,6 +355,42 @@ pub struct Recovery {
 }
 
 impl Recovery {
+    /// Descendants may be the only users of an uninitialized slot or its
+    /// readiness flag. Materialize both in their owner's lexical scope.
+    pub(crate) fn declarations_by_scope(
+        &self,
+        owner: u32,
+        scopes: &BTreeMap<u32, crate::iteration::IterationScope>,
+    ) -> (Vec<Statement>, BTreeMap<u32, Vec<Statement>>) {
+        let mut seen = BTreeSet::new();
+        let mut outer = Vec::new();
+        let mut scoped = BTreeMap::<u32, Vec<Statement>>::new();
+        for slot in self.slots.iter().filter(|s| s.owner_method == owner) {
+            for (name, value) in std::iter::once((&slot.binding, None)).chain(
+                slot.initialized_binding
+                    .iter()
+                    .map(|flag| (flag, Some(Expr::Bool(false)))),
+            ) {
+                if !seen.insert(name) {
+                    continue;
+                }
+                let kind = Stmt::Let {
+                    name: name.clone(),
+                    value,
+                };
+                if let Some(scope) = scopes.get(&slot.environment_offset) {
+                    scoped
+                        .entry(scope.head)
+                        .or_default()
+                        .push(Statement::at(slot.environment_offset, kind));
+                } else {
+                    outer.push(Statement::synthetic(kind));
+                }
+            }
+        }
+        (outer, scoped)
+    }
+
     pub(crate) fn certify_receiver(
         &mut self,
         owner: u32,
@@ -411,17 +457,60 @@ pub fn recover_with_capture(
 ) -> Result<Recovery> {
     let code = method.code.as_ref().context("no code")?;
     let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
-    recover_with_capture_layout(abc, method, instructions, graph, capture, &layout)
+    let scopes = BTreeMap::new();
+    let mut result = recover_with_capture_layout(
+        abc,
+        method,
+        instructions,
+        capture,
+        Control {
+            graph,
+            layout: &layout,
+            scopes: &scopes,
+        },
+    )?;
+    result.declarations = result.declarations_by_scope(method.offset, &scopes).0;
+    Ok(result)
+}
+
+/// Context discovery and source lowering must agree on the lifetime of a
+/// captured frame. Neither can infer per-iteration storage from a CFG cycle.
+pub(crate) struct Control<'a> {
+    pub graph: &'a Graph,
+    pub layout: &'a crate::exception::ExceptionLayout,
+    pub scopes: &'a BTreeMap<u32, crate::iteration::IterationScope>,
+}
+
+impl Control<'_> {
+    fn check_entry(&self, owner: u32, state: &State, pc: u32) -> Result<()> {
+        if !self.scopes.is_empty() {
+            for frame in &state.frames {
+                if frame.owner == owner
+                    && let Some(scope) = self.scopes.get(&frame.site)
+                {
+                    ensure!(
+                        scope.body.contains(&pc),
+                        "unsupported_loop_capture: live lexical frame escapes iteration"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn recover_with_capture_layout(
     abc: &Abc,
     method: &Method,
     instructions: &[Instruction],
-    graph: &Graph,
     capture: &Capture,
-    layout: &crate::exception::ExceptionLayout,
+    control: Control<'_>,
 ) -> Result<Recovery> {
+    let Control {
+        graph,
+        layout,
+        scopes,
+    } = control;
     let mut result = Recovery::default();
     if !instructions.iter().any(|i| relevant(&i.name)) {
         return Ok(result);
@@ -506,6 +595,7 @@ pub(crate) fn recover_with_capture_layout(
             );
             continue;
         };
+        control.check_entry(method.offset, &state, block.offset)?;
         for pos in block.instructions.clone() {
             let i = &instructions[pos];
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
@@ -526,7 +616,7 @@ pub(crate) fn recover_with_capture_layout(
                 )?;
                 result.captures.insert(
                     i.offset,
-                    Capture::at_creation(&state, method.offset, &stores),
+                    Capture::at_creation(&state, method.offset, &stores, scopes),
                 );
             }
             if name == "stlexvar" && state.acc != VALUE {
@@ -604,7 +694,7 @@ pub(crate) fn recover_with_capture_layout(
                 })
                 .context("capture allocation block")?;
             ensure!(
-                !discovery_block_in_cycle(graph, index),
+                scopes.contains_key(&site) || !discovery_block_in_cycle(graph, index),
                 "unsupported_loop_capture: captured environment can be allocated repeatedly"
             );
         }
@@ -641,18 +731,6 @@ pub(crate) fn recover_with_capture_layout(
     }
     for (owner, site, slot) in bindings {
         let binding = slot_name(owner, site, slot);
-        if owner == method.offset {
-            result.declarations.push(Statement::synthetic(Stmt::Let {
-                name: binding.clone(),
-                value: None,
-            }));
-            if ready_slots.contains(&(owner, site, slot)) {
-                result.declarations.push(Statement::synthetic(Stmt::Let {
-                    name: initialized_name(owner, site, slot),
-                    value: Some(Expr::Bool(false)),
-                }));
-            }
-        }
         result.slots.push(Slot {
             owner_method: owner,
             environment_offset: site,
@@ -796,6 +874,7 @@ fn step(
             state.frames.push(Frame {
                 owner,
                 site: i.offset,
+                iteration_pc: None,
                 size,
                 slots: BTreeMap::new(),
                 before_call: BTreeMap::new(),
@@ -1020,6 +1099,10 @@ fn step(
 pub struct CaptureEnvironment {
     pub owner_method: u32,
     pub allocation_pc: u32,
+    /// A static allocation in a verified for-of body represents a fresh
+    /// shared environment on each visit to this iterator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iteration_pc: Option<u32>,
     pub size: u32,
     pub initialized_slots: Vec<u32>,
     /// Slot -> owner store PC proven to execute before the first possible call.
@@ -1052,12 +1135,16 @@ impl DiscoveryState {
 pub(crate) fn discover(
     method: &Method,
     instructions: &[Instruction],
-    graph: &Graph,
-    layout: &crate::exception::ExceptionLayout,
+    control: Control<'_>,
     capture: &Capture,
     module: &crate::module::State,
     visits: &mut usize,
 ) -> Result<Discovery> {
+    let Control {
+        graph,
+        layout,
+        scopes,
+    } = control;
     let code = method.code.as_ref().context("no code")?;
     let guarded_loads = guarded_deferred_loads(layout, instructions)?;
     let block_at: BTreeMap<_, _> = graph
@@ -1208,6 +1295,7 @@ pub(crate) fn discover(
         let Some(mut state) = entries[index].clone() else {
             continue;
         };
+        control.check_entry(method.offset, &state.lexical, block.offset)?;
         for pos in block.instructions.clone() {
             let i = &instructions[pos];
             *visits += 1;
@@ -1234,7 +1322,8 @@ pub(crate) fn discover(
                     &instructions[pos..block.instructions.end],
                     &mut hoist_budget,
                 )?;
-                let child_capture = Capture::at_creation(&state.lexical, method.offset, &stores);
+                let child_capture =
+                    Capture::at_creation(&state.lexical, method.offset, &stores, scopes);
                 let child_module = module.child(method.offset, &state.initialized, &stores);
                 snapshot_cost += child_capture.storage_cost()
                     + state.initialized.len()
@@ -1246,6 +1335,7 @@ pub(crate) fn discover(
                     .insert(i.offset, (child_capture, child_module));
             }
             if matches!(name, "newlexenv" | "newlexenvwithname")
+                && !scopes.contains_key(&i.offset)
                 && discovery_block_in_cycle(graph, index)
             {
                 unsafe_environments.insert((method.offset, i.offset));
@@ -1356,6 +1446,7 @@ mod class_self_tests {
                 home_slot: None,
                 owner: 42,
                 site: 0,
+                iteration_pc: None,
                 size: 1,
                 slots: BTreeMap::new(),
                 before_call: BTreeMap::new(),

@@ -344,13 +344,17 @@ fn lower_inner(
     iterations.hide_completion_sentinels(&mut class_recovery.instructions);
     let mut dead_copies = dead_hidden_copies(code, instructions)?;
     dead_copies.extend(rest.elided);
+    let scopes = iterations.scopes(instructions, &layout);
     let mut lexical = crate::lexical::recover_with_capture_layout(
         abc,
         method,
         &class_recovery.instructions,
-        &graph,
         capture,
-        &layout,
+        crate::lexical::Control {
+            graph: &graph,
+            layout: &layout,
+            scopes: &scopes,
+        },
     )?;
     lexical.certify_receiver(
         method.offset,
@@ -802,6 +806,7 @@ fn lower_inner(
             offset: last.offset,
         });
     }
+    let (mut declarations, scoped) = lexical.declarations_by_scope(method.offset, &scopes);
     let mut state_machine = false;
     let (pcs, source_layout) = if iterations.is_empty() {
         (graph.blocks.iter().map(|b| b.offset).collect(), &layout)
@@ -813,6 +818,7 @@ fn lower_inner(
                 &mut blocks,
                 method.offset,
                 &mut exception_origins,
+                scoped,
             )
             .context("unsupported_iterator_protocol")?;
         (pcs, &iterations.outer)
@@ -847,34 +853,6 @@ fn lower_inner(
     }
     let mut names = BTreeSet::new();
     LocalNames(&mut names).visit_body(&body);
-    let mut declarations = lexical.declarations;
-    // A descendant can capture a never-initialized slot which its owner never
-    // otherwise mentions. Materialize storage in the owner, not in the child.
-    let mut declared: BTreeSet<String> = declarations
-        .iter()
-        .filter_map(|s| {
-            if let Stmt::Let { name, .. } = &s.kind {
-                Some(name.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    for slot in lexical
-        .slots
-        .iter()
-        .filter(|slot| slot.owner_method == method.offset)
-    {
-        for (name, value) in std::iter::once((slot.binding.clone(), None)).chain(
-            slot.initialized_binding
-                .iter()
-                .map(|name| (name.clone(), Some(Expr::Bool(false)))),
-        ) {
-            if declared.insert(name.clone()) {
-                declarations.push(Statement::synthetic(Stmt::Let { name, value }));
-            }
-        }
-    }
     for name in names {
         if name == ACC || name.starts_with("__abc_v") || name.starts_with("__abc_pending_") {
             declarations.push(Statement::synthetic(Stmt::Let { name, value: None }));

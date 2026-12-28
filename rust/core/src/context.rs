@@ -607,8 +607,14 @@ impl ContextIndex {
                 // Only the verified private completion comparison may
                 // consume Hole. Preserve independent discovery for other
                 // iterator shapes where source contraction is unavailable.
-                if instructions.iter().any(|i| i.name == "ldhole")
-                    && instructions.iter().any(|i| i.name == "getiterator")
+                let mut scopes = BTreeMap::new();
+                if instructions.iter().any(|i| i.name == "getiterator")
+                    && instructions.iter().any(|i| {
+                        matches!(
+                            i.name.strip_prefix("wide.").unwrap_or(&i.name),
+                            "ldhole" | "newlexenv" | "newlexenvwithname"
+                        )
+                    })
                     && let Ok(iterations) = crate::iteration::Iterations::verify(
                         abc,
                         method,
@@ -617,6 +623,7 @@ impl ContextIndex {
                         &layout,
                     )
                 {
+                    scopes = iterations.scopes(&instructions, &layout);
                     iterations.hide_completion_sentinels(instructions.to_mut());
                 }
                 let completions =
@@ -628,8 +635,11 @@ impl ContextIndex {
                 crate::lexical::discover(
                     method,
                     &instructions,
-                    &graph,
-                    &layout,
+                    crate::lexical::Control {
+                        graph: &graph,
+                        layout: &layout,
+                        scopes: &scopes,
+                    },
                     &parent.capture,
                     &module,
                     &mut visits,

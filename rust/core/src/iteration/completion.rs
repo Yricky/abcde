@@ -281,6 +281,7 @@ impl Protocol<'_> {
         end: usize,
         key: &impl Fn(&Instruction) -> Result<String>,
         child_owns: &impl Fn(&crate::exception::Region) -> bool,
+        children: &[&super::Loop],
     ) -> Result<Vec<Completion>> {
         let ins = self.ins;
         let mut completions = vec![];
@@ -290,6 +291,8 @@ impl Protocol<'_> {
                 continue;
             }
             // A user catch can also be nested entirely in the body.
+            // A nested loop owns its own return lookup even when the
+            // enclosing frame cleanup protects the complete child.
             // Its instructions must remain visible to normal lowering.
             let at = ins
                 .binary_search_by_key(&close.start, |i| i.offset)
@@ -298,7 +301,13 @@ impl Protocol<'_> {
             if !ins[at..]
                 .iter()
                 .take_while(|i| i.offset < close.end)
-                .any(|i| i.name == "ldobjbyname" && key(i).as_deref().is_ok_and(|k| k == "return"))
+                .any(|i| {
+                    i.name == "ldobjbyname"
+                        && !children
+                            .iter()
+                            .any(|l| (ins[l.head].offset..ins[l.end].offset).contains(&i.offset))
+                        && key(i).as_deref().is_ok_and(|k| k == "return")
+                })
             {
                 continue;
             }

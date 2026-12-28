@@ -20,6 +20,7 @@ impl Iterations {
         blocks: &mut Vec<LoweredBlock>,
         owner: u32,
         origins: &mut Vec<crate::exception::ExceptionOrigin>,
+        mut scoped: BTreeMap<u32, Vec<Statement>>,
     ) -> Result<Vec<u32>> {
         let mut removed = vec![false; blocks.len()];
         for info in &self.loops {
@@ -44,7 +45,10 @@ impl Iterations {
                 "iterator CFG boundary mismatch"
             );
             let binding = format!("__abc_item_{}", info.offsets[0]);
-            let mut body = vec![
+            // A fresh let for each iteration. Closures created in this body
+            // share storage, including a deferred-initialization flag.
+            let mut body = scoped.remove(&info.offsets[0]).unwrap_or_default();
+            body.extend([
                 Statement::at(
                     info.value_pc,
                     Stmt::Assign {
@@ -59,7 +63,7 @@ impl Iterations {
                         value: Expr::name(&binding),
                     },
                 ),
-            ];
+            ]);
             let test = find(info.test);
             // Pure, local initializer copies execute once, including on the
             // empty path. No surrounding handler can observe the acquisition.
@@ -220,6 +224,7 @@ impl Iterations {
             blocks[start].end = End::Goto(exit);
             removed[start + 1..find(info.end)].fill(true);
         }
+        ensure!(scoped.is_empty(), "unowned iteration declarations");
         let mut ids = vec![None; blocks.len()];
         let mut pcs = Vec::new();
         for (n, block) in graph.blocks.iter().enumerate() {
