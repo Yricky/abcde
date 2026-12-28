@@ -202,7 +202,7 @@ pub(super) fn verify_refreshes(
         let pair = (i.operand(0)?, i.operand(1)?);
         ensure!(
             (0..locals).contains(&pair.0)
-                && ((0..locals).contains(&pair.1) || (locals + 3..limit).contains(&pair.1))
+                && ((0..locals).contains(&pair.1) || (locals + 2..limit).contains(&pair.1))
                 && !scratch.contains(&pair.0)
                 && !scratch.contains(&pair.1),
             "pc 0x{:x}: refresh aliases resume scratch",

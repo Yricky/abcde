@@ -331,22 +331,45 @@ impl Protocol<'_> {
             .rev()
             .find(|&p| ins[p].name == "ldtrue")
             .context("missing done store")?;
-        let start = match ins.get(init.saturating_sub(3)..init) {
-            Some([load, test, jump])
-                if load.name == "lda"
-                    && load.operand(0)? == self.done
-                    && test.name == "callruntime.istrue"
-                    && jump.name == "jnez" =>
-            {
-                init - 3
+        // Async recovery preserves bytecode PCs with nops. Repeated
+        // copies between done tests must be exact snapshot refreshes.
+        // The interpreter below still executes every one inside the arm.
+        let previous = |at: usize| -> Result<usize> {
+            for p in (body..at).rev().take(32) {
+                let i = &ins[p];
+                if i.name == "nop"
+                    || (i.name == "mov"
+                        && [
+                            (self.saved_iterator, self.iterator),
+                            (self.saved_done, self.done),
+                        ]
+                        .contains(&(i.operand(0)?, i.operand(1)?)))
+                {
+                    continue;
+                }
+                return Ok(p);
             }
-            Some([_, load, jump]) if load.name == "ldfalse" && jump.name == "jnez" => init - 2,
+            bail!("missing inline done test")
+        };
+        let jump = previous(init)?;
+        ensure!(ins[jump].name == "jnez", "unverified inline done branch");
+        let test = previous(jump)?;
+        let start = match ins[test].name.as_str() {
+            "ldfalse" => test,
+            "callruntime.istrue" => {
+                let load = previous(test)?;
+                ensure!(
+                    ins[load].name == "lda" && ins[load].operand(0)? == self.done,
+                    "unverified inline done flag"
+                );
+                load
+            }
             _ => bail!("unverified inline done check"),
         };
         // End this particular arm at its terminal transfer, leaving any
         // other user paths and later completions in the original graph.
         let mut checked = false;
-        let end = (lookup..body_end.min(start + 96))
+        let end = (lookup..body_end.min(start + 256))
             .find(|&p| {
                 let i = &ins[p];
                 checked |= i.name == "throw.ifnotobject";

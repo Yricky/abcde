@@ -444,11 +444,32 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         .enumerate()
         .filter(|(_, i)| i.name == "asyncfunctionresolve")
     {
-        let end = body[index + 1..]
-            .iter()
-            .position(|j| !copies.contains(&j.offset))
-            .map(|delta| index + 1 + delta)
-            .context("missing return after resolve")?;
+        // O2 refreshes exception snapshots even between resolve and
+        // return. This straight-line suffix cannot throw or observe any
+        // register after these local writes. Retain PCs as nops and
+        // reject all incoming branches and handler entries below.
+        let mut end = index + 1;
+        let locals = i64::from(code.num_vregs);
+        while let Some(j) = body.get(end).filter(|j| j.name == "mov") {
+            if !copies.contains(&j.offset) {
+                let (dest, src) = (j.operand(0)?, j.operand(1)?);
+                ensure!(
+                    (0..locals).contains(&dest)
+                        && ![carrier, reject_carrier].contains(&dest)
+                        && ((0..locals).contains(&src)
+                            || (locals + 2..register_limit).contains(&src))
+                        && ![carrier, reject_carrier].contains(&src),
+                    "pc 0x{:x}: invalid local snapshot after resolve",
+                    j.offset
+                );
+                let raw = &mut normalized[enter + 2 + end];
+                raw.name = "nop".into();
+                raw.acc = AccEffect::None;
+                raw.operands.clear();
+            }
+            end += 1;
+        }
+        ensure!(end < body.len(), "missing return after resolve");
         ensure!(
             body[end].name == "return"
                 && if reject_carrier == carrier {
@@ -539,7 +560,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             .regions
             .iter()
             .filter(|r| r.handler != region.handler)
-            .all(|r| !protocol.contains(&r.handler)),
+            .all(|r| !protocol.contains(&r.handler) && !paired_returns.contains(&r.handler)),
         "user handler enters await protocol"
     );
     let retained_layout = ExceptionLayout {
@@ -611,7 +632,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             reject_carrier_copies: copies.into_iter().collect(),
             removed_offsets,
             await_offsets: awaits,
-            proof: "isolated local carrier; bounded await/resume pattern and dead resume scratch; preserved user catch dispatch; each resolve immediately returns; isolated compiler reject handler".into(),
+            proof: "isolated local carrier; bounded await/resume pattern and dead resume scratch; preserved user catch dispatch; each resolve returns through a private copy suffix; isolated compiler reject handler".into(),
         },
     })
 }
