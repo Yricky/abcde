@@ -182,7 +182,7 @@ impl Iterations {
                 let sites = &graph.throw_sites;
                 let first_site = sites.partition_point(|site| site.origin_pc < pcs[0]);
                 let after = sites.partition_point(|site| site.origin_pc < stop);
-                let (statements, evidence) = super::structure_exceptions(
+                let (statements, evidence) = super::exception::structure(
                     &region,
                     &pcs,
                     &sites[first_site..after],
