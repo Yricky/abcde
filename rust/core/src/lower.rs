@@ -1,5 +1,6 @@
 //! Conservative VM lowering. Unsupported semantics are errors, never comments or stub calls.
 mod iteration;
+mod region;
 mod spread;
 use crate::ir::visit::{Visitor, VisitorMut};
 use crate::{
@@ -1369,7 +1370,8 @@ fn structure_exceptions(
             };
             compact.push(block);
         }
-        structure(&compact).context("unsupported_exception_region: region cannot be structured")
+        region::structure(&compact)
+            .context("unsupported_exception_region: region cannot be structured")
     }
     // Sorting is solely a structural contraction order. Runtime dispatch above
     // remains the original first-match table order, including reversed nesting.

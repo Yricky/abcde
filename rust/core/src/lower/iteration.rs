@@ -184,7 +184,7 @@ impl Iterations {
                     offset: block.offset,
                 });
             }
-            body.extend(super::structure(&region).context("unstructured iterator body")?);
+            body.extend(super::region::structure(&region).context("unstructured iterator body")?);
             let mut statement = Statement::synthetic(Stmt::ForOf {
                 binding,
                 iterable: Expr::name(ACC),
