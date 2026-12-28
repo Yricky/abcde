@@ -35,7 +35,8 @@ impl Iterations {
             ensure!(
                 start < first
                     && first < end
-                    && end < exit
+                    && end < blocks.len()
+                    && (exit < start || end < exit)
                     && exit < blocks.len()
                     && graph.blocks[first].instructions.start == info.body
                     && graph.blocks[end].instructions.start == info.back
@@ -95,7 +96,9 @@ impl Iterations {
                 arms.insert(head, c);
                 skip.extend(head + 1..after);
             }
-            let kept: Vec<_> = (first..end).filter(|i| !skip.contains(i)).collect();
+            let kept: Vec<_> = (first..end)
+                .filter(|i| !removed[*i] && !skip.contains(i))
+                .collect();
             let compact = |target: usize| -> Result<usize> {
                 let target = if target == end { back_target } else { target };
                 if target == test {

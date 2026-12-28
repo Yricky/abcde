@@ -154,3 +154,104 @@ fn a_stale_handler_copy_or_intercepted_close_must_not_be_erased() {
     tries.swap(0, 2);
     assert!(abcde::decompile(&abc, &abc.methods[index], &isa).is_err());
 }
+
+#[test]
+fn nested_cleanup_closes_in_reverse_order_and_preserves_the_original_error() {
+    compare(
+        "nested",
+        r#"
+    for(const where of ['ok','outer-iterator','outer-next','inner-iterator','inner-next','inner-value','visit']) {
+        const log=[], marker={};
+        const fail=label=>{if(where===label)throw marker};
+        function items(name,value) {
+            let count=0;
+            return {
+                [Symbol.iterator](){fail(name+'-iterator');return this},
+                next(){
+                    fail(name+'-next');
+                    return {done: count++>0,get value(){fail(name+'-value');return value}}
+                },
+                return(){log.push(name);throw new Error('cleanup')}
+            }
+        }
+        const inner=items('inner',42);
+        const run=()=>fn(items('outer',inner),(group,item)=>{
+            assert.equal(group,inner);assert.equal(item,42);log.push('visit');fail('visit')
+        });
+        if(where==='ok')assert.equal(run(),undefined);
+        else assert.throws(run,e=>e===marker);
+        const expected=where==='visit'?['visit','inner','outer']:where==='ok'?['visit']:
+            where.startsWith('inner')?['outer']:[];
+        assert.deepEqual(log,expected,where);
+    }
+    const actual=[];
+    fn([[1,2],[],[3]],(group,item)=>actual.push([group.length,item]));
+    assert.deepEqual(actual,[[2,1],[2,2],[1,3]]);
+    "#,
+    );
+}
+
+#[test]
+fn projected_module_keeps_distinct_loop_origins_and_dataflow() {
+    use abcde::{
+        ir::Stmt,
+        module::{self, ModuleFormat},
+    };
+    let isa = Isa::load().unwrap();
+    for bytes in [O0, O2] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let module = module::recover_module(&abc, "&iterator_protected&1", &isa).unwrap();
+        let index = Index::module(&module).unwrap();
+        let flow = index.dataflow().unwrap();
+        let mut origins = std::collections::BTreeSet::new();
+        let mut count = 0;
+        for (n, stmt) in index.statements.iter().enumerate() {
+            if matches!(stmt.node.kind, Stmt::ForOf { .. }) {
+                assert_eq!(flow.control.edges[n].normal.len(), 2);
+                assert!(stmt.offsets.len() >= 34);
+                for &pc in stmt.offsets {
+                    assert!(
+                        origins.insert((stmt.owner_method.unwrap(), pc)),
+                        "shared protocol offset {pc:x}"
+                    );
+                }
+                count += 1;
+            }
+        }
+        assert_eq!(count, 5);
+        for source in [
+            module.emit(ModuleFormat::EcmaScript).unwrap(),
+            module.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            assert_eq!(source.matches("for (const ").count(), 5);
+            assert_eq!(source.matches("catch (").count(), 3);
+            assert!(!source.contains("__abc_pc"));
+        }
+    }
+}
+
+#[test]
+fn nested_exit_cannot_jump_past_the_parent_or_overwrite_its_state() {
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let m = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#nested"))
+        .unwrap();
+    let code = m.code.as_ref().unwrap().decode(&isa).unwrap();
+    for (pc, operand, value) in [
+        (0x80, 0, 0x14c - 0x80),  // skip the parent
+        (0x117, 0, 0x18 - 0x117), // bypass the inner step
+        (0x9c, 1, 1),             // leak parent next as a callback argument
+        (0x4c, 1, 1),             // overwrite an outer snapshot
+        (0x104, 1, 11),           // replace the saved user error on close
+    ] {
+        let mut bad = code.clone();
+        bad.iter_mut().find(|i| i.offset == pc).unwrap().operands[operand].value = value;
+        assert!(
+            abcde::decompile_decoded(&abc, m, &bad).is_err(),
+            "accepted pc {pc:x}"
+        );
+    }
+}

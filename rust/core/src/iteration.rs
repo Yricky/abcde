@@ -60,9 +60,8 @@ impl Loop {
         code: &Code,
         ins: &[Instruction],
         layout: &ExceptionLayout,
-        outer: &ExceptionLayout,
+        expected: Dispatch,
     ) -> Result<()> {
-        let expected = outer.dispatch(ins[self.head].offset);
         for i in &ins[self.head..self.body] {
             ensure!(
                 layout.dispatch(i.offset) == expected,
@@ -79,7 +78,7 @@ impl Loop {
             // iterator, result, or close scratch registers. Retained user
             // body stores are represented by the original IR.
             let mut scratch = BTreeSet::new();
-            for i in &ins[self.head..self.exit] {
+            for i in &ins[self.head..self.end] {
                 if self.offsets.binary_search(&i.offset).is_ok()
                     && matches!(i.name.as_str(), "sta" | "mov")
                 {
@@ -177,10 +176,13 @@ impl Iterations {
         layout: &ExceptionLayout,
     ) -> Result<Self> {
         let mut result = Self::default();
+        // Prove inner loops first. A verified child has one ordinary
+        // continuation and an exceptional exit to its enclosing handler.
         for (at, i) in ins
             .iter()
             .enumerate()
             .filter(|(_, i)| i.name == "getiterator")
+            .rev()
         {
             let core = || format!("unsupported_instruction: getiterator at 0x{:x}", i.offset);
             ensure!(
@@ -189,15 +191,8 @@ impl Iterations {
                 "{}: iterator analysis budget",
                 core()
             );
-            let info = verify_loop(abc, method, code, ins, layout, at).with_context(core)?;
-            ensure!(
-                result
-                    .loops
-                    .last()
-                    .is_none_or(|previous| previous.exit <= at),
-                "{}: overlapping loops",
-                core()
-            );
+            let info = verify_loop(abc, method, code, ins, layout, at, &result.loops)
+                .with_context(core)?;
             result.protocol.extend(info.offsets.iter().copied());
             result.loops.push(info);
         }
@@ -238,14 +233,29 @@ impl Iterations {
                         && result
                             .loops
                             .iter()
-                            .all(|l| r.end <= ins[l.head].offset || r.start >= ins[l.exit].offset)
+                            .all(|l| r.end <= ins[l.head].offset || r.start >= ins[l.end].offset)
                 })
             });
             if !isolated {
                 result.outer.regions = remaining;
             }
             for info in &result.loops {
-                info.check_dispatch(code, ins, layout, &result.outer)?;
+                let parent = result
+                    .loops
+                    .iter()
+                    .find(|l| (l.body..l.back).contains(&info.head));
+                let head = ins[info.head].offset;
+                let expected = if let Some(parent) = parent {
+                    let inherited = parent.protected.dispatch(head);
+                    match inherited {
+                        Dispatch::Propagate => Dispatch::Handler(ins[parent.handler].offset),
+                        handler => handler,
+                    }
+                } else {
+                    ensure!(info.exit >= info.end, "orphaned backward iterator exit");
+                    result.outer.dispatch(head)
+                };
+                info.check_dispatch(code, ins, layout, expected)?;
             }
         }
         Ok(result)
@@ -313,6 +323,7 @@ fn verify_loop(
     ins: &[Instruction],
     layout: &ExceptionLayout,
     at: usize,
+    later: &[Loop],
 ) -> Result<Loop> {
     const HEAD: [&str; 16] = [
         "getiterator",
@@ -430,7 +441,7 @@ fn verify_loop(
         .iter()
         .filter(|r| {
             r.start <= ins[at].offset
-                && r.handler < exit_pc
+                && (r.handler < exit_pc || exit < at)
                 && r.handler > ins[test].offset
                 && r.end <= r.handler
         })
@@ -441,6 +452,21 @@ fn verify_loop(
         })
         .min()
         .unwrap_or(exit);
+    ensure!(end > body, "missing physical iterator end");
+    // Collect immediate children only. Grandchildren have already been
+    // verified and contracted by their own parent.
+    let mut children = Vec::new();
+    let mut after = at;
+    for child in later.iter().rev().take_while(|l| l.head < end) {
+        if child.head >= after {
+            ensure!(
+                child.head >= body && child.end <= end,
+                "overlapping iterator headers"
+            );
+            children.push(child);
+            after = child.end;
+        }
+    }
     // Async normalization preserves PCs with nops. O2 may also spill
     // the pending exception into a second local around the close call.
     let detached_backedge = !debug
@@ -601,9 +627,37 @@ fn verify_loop(
     };
     let mut continue_pcs = BTreeSet::from([ins[test].offset]);
     continue_pcs.extend(latches.iter().map(|&pos| ins[pos].offset));
-    let normal_back = backedge.name == "jmp" && continue_pcs.contains(&jump_target(backedge)?);
     let handler = back + 1;
-    let body_end = if normal_back { back } else { handler };
+    // Optimized nested loops can jump from inner done straight to
+    // the outer test. The last jump before the outer handler then
+    // belongs to the inner loop and is not another outer continue.
+    let shared_latch = children.last().is_some_and(|c| {
+        c.end == handler
+            && c.exit == test
+            && f[0].name == "jmp"
+            && jump_target(f[0]).ok() == Some(ins[c.test].offset)
+    });
+    let normal_back =
+        shared_latch || (backedge.name == "jmp" && continue_pcs.contains(&jump_target(backedge)?));
+    let body_end = if normal_back && !shared_latch {
+        back
+    } else {
+        handler
+    };
+    for child in &children {
+        ensure!(
+            child.end <= body_end
+                && child.completions.iter().all(|c| c.exit == Exit::Break)
+                && (continue_pcs.contains(&ins[child.exit].offset)
+                    || (child.end..=body_end).contains(&child.exit) && child.exit != handler),
+            "overlapping iterator or nonlocal nested exit"
+        );
+    }
+    let child_owns = |r: &crate::exception::Region| {
+        later
+            .iter()
+            .any(|l| (body..body_end).contains(&l.head) && l.owns(r, ins))
+    };
     ensure!(
         (normal_back || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
             && jump_target(f[4])? == footer[first_nop(footer, close_indices[16])].offset
@@ -648,7 +702,7 @@ fn verify_loop(
         handler,
         exit,
     }
-    .verify(body, body_end, &key)?;
+    .verify(body, body_end, &key, &child_owns)?;
     ensure!(
         normal_back
             || f[0].name == "throw"
@@ -666,6 +720,7 @@ fn verify_loop(
                     && r.handler <= ins[body_end].offset
                     && r.handler != f[1].offset
                     && !completions.iter().any(|c| c.close_pc == r.start)
+                    && !child_owns(r)
             })
             .cloned()
             .collect(),
@@ -675,6 +730,23 @@ fn verify_loop(
             || (normal_back && latches.is_empty() && completions.is_empty()),
         "unsupported mixed iterator body completions"
     );
+    for child in &children {
+        ensure!(
+            completions
+                .iter()
+                .all(|c| c.end <= child.head || c.start >= child.end),
+            "overlapping iterator and inline close"
+        );
+        let start = ins[child.head].offset;
+        let stop = ins[child.end].offset;
+        ensure!(
+            protected.regions.iter().all(|r| (r.end <= start
+                || r.start >= stop
+                || (r.start <= start && r.end >= stop))
+                && (r.handler <= start || r.handler >= stop)),
+            "partially protected nested iterator"
+        );
+    }
     let user_end = body_end;
     let mut private = BTreeSet::from([iterator, next, done]);
     if item != step {
@@ -754,6 +826,18 @@ fn verify_loop(
                 hidden.insert(index);
                 continue;
             }
+            for &r in private
+                .iter()
+                .filter(|&&r| r != next || !protected.regions.is_empty() || !children.is_empty())
+            {
+                ensure!(
+                    !writes_register(i, r) && !reads_register(i, r, limit)?,
+                    "iterator state escapes loop body"
+                );
+            }
+            if children.iter().any(|c| (c.head..c.end).contains(&index)) {
+                continue;
+            }
             let expected = match protected.dispatch(i.offset) {
                 Dispatch::Propagate => Dispatch::Handler(f[1].offset),
                 local => local,
@@ -776,15 +860,6 @@ fn verify_loop(
                     "iterator body may only branch forward or continue"
                 );
             }
-            for &r in private
-                .iter()
-                .filter(|&&r| r != next || !protected.regions.is_empty())
-            {
-                ensure!(
-                    !writes_register(i, r) && !reads_register(i, r, limit)?,
-                    "iterator state escapes loop body"
-                );
-            }
         } else if !(at..end).contains(&index) && is_jump(&i.name) {
             let target = jump_target(i)?;
             ensure!(
@@ -799,14 +874,21 @@ fn verify_loop(
         .iter()
         .map(|c| (ins[c.start].offset, c.exit))
         .collect();
-    verify_next_lifetime(
-        &ins[user_start..user_end],
-        next,
-        &continue_pcs,
-        normal_back.then_some(f[0].offset),
-        &exits,
-        limit,
-    )?;
+    if children.is_empty() {
+        verify_next_lifetime(
+            &ins[user_start..user_end],
+            next,
+            &continue_pcs,
+            normal_back.then_some(f[0].offset),
+            &exits,
+            limit,
+        )?;
+    } else {
+        ensure!(
+            !exits.values().any(|e| *e == Exit::Return(Some(next))),
+            "nested iterator returns next"
+        );
+    }
     // When .done is true, step is the final result object. Neither it nor
     // the compiler's iterator record is exposed by a native for-of statement.
     for r in private.into_iter().chain([step]) {

@@ -267,11 +267,13 @@ impl Protocol<'_> {
         body: usize,
         end: usize,
         key: &impl Fn(&Instruction) -> Result<String>,
+        child_owns: &impl Fn(&crate::exception::Region) -> bool,
     ) -> Result<Vec<Completion>> {
         let ins = self.ins;
         let mut completions = vec![];
         for close in &self.layout.regions {
-            if close.start <= ins[body].offset || close.end >= ins[end].offset {
+            if close.start <= ins[body].offset || close.end >= ins[end].offset || child_owns(close)
+            {
                 continue;
             }
             // A user catch can also be nested entirely in the body.
