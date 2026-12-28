@@ -21,22 +21,37 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def category(message):
-    # Mirror CLI failure_key, folding all enclosing method wrappers.
-    while message.startswith(("closure_body at ", "class_body at ", "lexical_analysis at ",
-                              "lexical_recovery at ", "invalid_literal_buffer at ")):
-        _, sep, cause = message.partition(": ")
-        if not sep:
-            return "other"
-        message = cause
-    key = message.partition(":")[0]
-    if key == "orphaned backward iterator exit":
-        return key
-    if key == "unsupported_instruction":
-        op = message.partition(": ")[2].partition(" at ")[0]
-        if re.fullmatch(r"[a-z0-9_.]+", op):
-            return f"{key}: {op}"
-    return key if re.fullmatch(r"[a-z][a-z0-9_]*", key) else "other"
+def failure_key(message: str) -> str:
+    """Mirror failure_key in rust/cli/src/main.rs 1:1 (pure string operations).
+
+    Unwraps closure_body/class_body wrappers while preserving their prefixes
+    (deduplicating repeated same-body prefixes), unwraps lexical_analysis,
+    lexical_recovery and invalid_literal_buffer wrappers transparently, and
+    otherwise keeps the prefix before ':' or the whole message verbatim.
+    """
+    for body in ("closure_body", "class_body"):
+        if message.startswith(body + " at "):
+            _, sep, cause = message.partition(": ")
+            if sep:
+                key = failure_key(cause)
+                return key if key.startswith(body + ": ") else f"{body}: {key}"
+    for marker in ("lexical_analysis at ", "lexical_recovery at ",
+                   "invalid_literal_buffer at "):
+        if message.startswith(marker):
+            _, sep, cause = message.partition(": ")
+            if sep:
+                return failure_key(cause)
+    if message.startswith("unsupported_instruction: "):
+        return message.split(" at ", 1)[0]
+    prefix, sep, _ = message.partition(":")
+    if sep:
+        return prefix
+    return message
+
+
+def category(message: str) -> str:
+    """Backward-compatible alias for failure_key (matches CLI keys 1:1)."""
+    return failure_key(message)
 
 
 def scan(directory):
@@ -57,7 +72,7 @@ def scan(directory):
                 require(status in ("emitted", "recovery_failed", "ast_validation_failed"),
                         "unknown module status")
                 counts[status] += 1
-                records[key] = None if status == "emitted" else category(row["error"])
+                records[key] = None if status == "emitted" else failure_key(row["error"])
         expected = abc["counts"]
         require(sum(counts.values()) == expected["records_total"] == expected["records_scanned"]
                 and all(counts[key] == expected[key] for key in

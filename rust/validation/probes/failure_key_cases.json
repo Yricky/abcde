@@ -1,0 +1,234 @@
+[
+  {
+    "error": "closure_body at 0x12 -> 0x456: closure_body at 0x9 -> 0xabc: lexical_recovery at 0x2: unresolved_outer_lexical: depth reaches outer environment",
+    "key": "closure_body: unresolved_outer_lexical"
+  },
+  {
+    "error": "closure_body at 0x77 -> 0x888: lexical_analysis at 0x1: unresolved_outer_lexical: different method",
+    "key": "closure_body: unresolved_outer_lexical"
+  },
+  {
+    "error": "class_body at 0x123 -> 0x456: class_body at 0x55 -> 0x777: unsupported_instruction: ldglobal at 0x13: not verified",
+    "key": "class_body: unsupported_instruction: ldglobal"
+  },
+  {
+    "error": "closure_body at 0x1 -> 0x10: closure_body at 0x2 -> 0x20: budget_exceeded: depth",
+    "key": "closure_body: budget_exceeded"
+  },
+  {
+    "error": "closure_body at 0x1: closure_body at 0x2: closure_body at 0x3: simple_cause: x",
+    "key": "closure_body: simple_cause"
+  },
+  {
+    "error": "class_body at 0x1 -> 0x10: class_body at 0x2 -> 0x20: missing_super_class: detail",
+    "key": "class_body: missing_super_class"
+  },
+  {
+    "error": "class_body at 0xa: class_body at 0xb: unsupported_instruction: sta at 0xc",
+    "key": "class_body: unsupported_instruction: sta"
+  },
+  {
+    "error": "closure_body at 0x10: class_body at 0x20: unsupported_instruction: foo at 0x30: bar",
+    "key": "closure_body: class_body: unsupported_instruction: foo"
+  },
+  {
+    "error": "class_body at 0x10: closure_body at 0x20: budget: exceeded",
+    "key": "class_body: closure_body: budget"
+  },
+  {
+    "error": "closure_body at 0x1: class_body at 0x2: closure_body at 0x3: mixed_cause: detail",
+    "key": "closure_body: class_body: closure_body: mixed_cause"
+  },
+  {
+    "error": "class_body at 0x1: closure_body at 0x2: class_body at 0x3: mixed_cause: detail",
+    "key": "class_body: closure_body: class_body: mixed_cause"
+  },
+  {
+    "error": "lexical_analysis at 0x4: unresolved_outer_lexical: depth reaches outer environment",
+    "key": "unresolved_outer_lexical"
+  },
+  {
+    "error": "lexical_recovery at 0x9: unresolved_outer_lexical: different method",
+    "key": "unresolved_outer_lexical"
+  },
+  {
+    "error": "invalid_literal_buffer at 0x20: literal_pool_overflow: too many entries",
+    "key": "literal_pool_overflow"
+  },
+  {
+    "error": "lexical_analysis at 0x1: lexical_recovery at 0x2: invalid_literal_buffer at 0x3: nested_cause: inner",
+    "key": "nested_cause"
+  },
+  {
+    "error": "closure_body at 0x1: lexical_analysis at 0x2: unresolved_outer_lexical: inner",
+    "key": "closure_body: unresolved_outer_lexical"
+  },
+  {
+    "error": "closure_body at 0x1: lexical_recovery at 0x2: closure_body at 0x3: lexical_analysis at 0x4: nested_lexical: msg",
+    "key": "closure_body: nested_lexical"
+  },
+  {
+    "error": "class_body at 0x1: invalid_literal_buffer at 0x2: unsupported_instruction: ldobj at 0x3",
+    "key": "class_body: unsupported_instruction: ldobj"
+  },
+  {
+    "error": "lexical_analysis at 0x1: ",
+    "key": ""
+  },
+  {
+    "error": "unsupported_instruction: ldglobal at 0x13: not verified",
+    "key": "unsupported_instruction: ldglobal"
+  },
+  {
+    "error": "unsupported_instruction: foo",
+    "key": "unsupported_instruction: foo"
+  },
+  {
+    "error": "unsupported_instruction: foo at 0x99",
+    "key": "unsupported_instruction: foo"
+  },
+  {
+    "error": "unsupported_instruction: callruntime at pc at 0x10: detail at 0x20",
+    "key": "unsupported_instruction: callruntime"
+  },
+  {
+    "error": "unsupported_instruction: foo: detail at 0x99: trailing",
+    "key": "unsupported_instruction: foo: detail"
+  },
+  {
+    "error": "unsupported_instruction:foo at 0x1",
+    "key": "unsupported_instruction"
+  },
+  {
+    "error": "unsupported_instruction:",
+    "key": "unsupported_instruction"
+  },
+  {
+    "error": "unsupported_instruction: ",
+    "key": "unsupported_instruction: "
+  },
+  {
+    "error": "closure_body at 0x1: unsupported_instruction: throwmsg at 0x2: detail",
+    "key": "closure_body: unsupported_instruction: throwmsg"
+  },
+  {
+    "error": "snake_case: detail with: more: colons",
+    "key": "snake_case"
+  },
+  {
+    "error": "budget:detail",
+    "key": "budget"
+  },
+  {
+    "error": "snake_case:",
+    "key": "snake_case"
+  },
+  {
+    "error": "JavaScript parse error",
+    "key": "JavaScript parse error"
+  },
+  {
+    "error": "orphaned backward iterator exit",
+    "key": "orphaned backward iterator exit"
+  },
+  {
+    "error": "orphaned backward iterator exit: pc 0x10",
+    "key": "orphaned backward iterator exit"
+  },
+  {
+    "error": ": leading colon gives empty prefix",
+    "key": ""
+  },
+  {
+    "error": ":",
+    "key": ""
+  },
+  {
+    "error": "   ",
+    "key": "   "
+  },
+  {
+    "error": "closure_body at 0x12",
+    "key": "closure_body at 0x12"
+  },
+  {
+    "error": "closure_body at 0x12:detail without space",
+    "key": "closure_body at 0x12"
+  },
+  {
+    "error": "closure_body at ",
+    "key": "closure_body at "
+  },
+  {
+    "error": "closure_body at 0x12 -> 0x34",
+    "key": "closure_body at 0x12 -> 0x34"
+  },
+  {
+    "error": "class_body at 0x12:nospace",
+    "key": "class_body at 0x12"
+  },
+  {
+    "error": "class_body at 0x12",
+    "key": "class_body at 0x12"
+  },
+  {
+    "error": "class_body at 0x1: ",
+    "key": "class_body: "
+  },
+  {
+    "error": "lexical_recovery at 0x12",
+    "key": "lexical_recovery at 0x12"
+  },
+  {
+    "error": "lexical_recovery at 0x12:no space",
+    "key": "lexical_recovery at 0x12"
+  },
+  {
+    "error": "lexical_analysis at 0x7",
+    "key": "lexical_analysis at 0x7"
+  },
+  {
+    "error": "invalid_literal_buffer at 0x8",
+    "key": "invalid_literal_buffer at 0x8"
+  },
+  {
+    "error": "closure_body: already keyed",
+    "key": "closure_body"
+  },
+  {
+    "error": "class_body: unsupported_instruction: foo",
+    "key": "class_body"
+  },
+  {
+    "error": "closure_body at 0x1:bare colon first: then spaced colon",
+    "key": "closure_body: then spaced colon"
+  },
+  {
+    "error": "closure_body at 0x1: detail: with: colons",
+    "key": "closure_body: detail"
+  },
+  {
+    "error": "closure_body at 0x1: 词法错误: 详情",
+    "key": "closure_body: 词法错误"
+  },
+  {
+    "error": "类初始化失败: 详情",
+    "key": "类初始化失败"
+  },
+  {
+    "error": "🚀 failed without colon",
+    "key": "🚀 failed without colon"
+  },
+  {
+    "error": "lexical_analysis at 0x1: unsupported_instruction: 未知指令 at 0x2",
+    "key": "unsupported_instruction: 未知指令"
+  },
+  {
+    "error": "closure_body at 0x🚀: unsupported_instruction: 调用 at 0x2: 备注",
+    "key": "closure_body: unsupported_instruction: 调用"
+  },
+  {
+    "error": "",
+    "key": ""
+  }
+]
