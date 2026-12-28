@@ -120,6 +120,8 @@ fn receiver_call_tracks_arguments_nested_method_and_instruction_origin() {
             .unwrap();
         let expr = &index.expressions[call.expression.0];
         assert!(matches!(expr.node, Expr::CallWithReceiver { .. }));
+        let invocation = call.invocation.unwrap();
+        assert_eq!(invocation.opcode, "callthis1");
         assert_eq!(call.arguments.len(), 1);
         for id in [call.callee, call.receiver.unwrap(), call.arguments[0]] {
             assert_eq!(index.expressions[id.0].parent, Some(call.expression));
@@ -127,10 +129,12 @@ fn receiver_call_tracks_arguments_nested_method_and_instruction_origin() {
         let stmt = &index.statements[expr.statement.0];
         let method = abc.method(stmt.owner_method.unwrap()).unwrap();
         assert_ne!(method.offset, module.entry_method);
+        assert_eq!(invocation.method, method.offset);
+        assert!(stmt.offsets.contains(&invocation.pc));
         let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
         assert!(
             code.iter()
-                .any(|ins| ins.name.starts_with("callthis") && stmt.offsets.contains(&ins.offset))
+                .any(|ins| ins.name == invocation.opcode && ins.offset == invocation.pc)
         );
         assert!(
             module
@@ -675,4 +679,19 @@ fn iterator_close_targets_the_handler_outside_the_loop_on_break_and_return() {
         assert!(!flow.control.reachable[6]);
         assert!(definitions_at(&index, &flow, 7, "v").contains(&Some(3)));
     }
+}
+
+#[test]
+fn accessor_helpers_have_no_invocation_even_when_they_have_owner_offsets() {
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(include_bytes!("fixtures/property-recovery/O2.abc").to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#accessors"))
+        .unwrap();
+    let lowered = abcde::recover_method(&abc, method, &isa).unwrap();
+    let index = Index::method(&lowered).unwrap();
+    assert!(!index.calls.is_empty());
+    assert!(index.calls.iter().all(|site| site.invocation.is_none()));
 }

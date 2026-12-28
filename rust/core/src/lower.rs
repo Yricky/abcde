@@ -9,7 +9,7 @@ use crate::{
     isa::{Instruction, Isa, OperandKind},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ACC: &str = "__abc_acc";
 const PC: &str = "__abc_pc";
@@ -57,7 +57,33 @@ pub struct ClassOrigin {
     pub sendable: Option<crate::sendable::SendableClass>,
 }
 
+/// An invocation emitted by a verified bytecode operation. The same method
+/// can appear more than once in an expanded tree, or in duplicated CFG tails.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Invocation {
+    pub method: u32,
+    pub pc: u32,
+    pub opcode: String,
+}
+
+type Invocations = BTreeMap<(u32, u32), Invocation>;
+
+impl Invocation {
+    fn record(index: &mut Invocations, method: u32, i: &Instruction) {
+        index.insert(
+            (method, i.offset),
+            Self {
+                method,
+                pc: i.offset,
+                opcode: i.name.clone(),
+            },
+        );
+    }
+}
+
 pub struct Lowered {
+    /// Indexed by method and PC before any IR copy propagation or inlining.
+    pub(crate) invocations: Invocations,
     pub function: Function,
     pub graph: Graph,
     pub state_machine: bool,
@@ -293,6 +319,7 @@ fn lower_inner(
     let mut closures = Vec::new();
     let mut classes = Vec::new();
     let mut exception_origins = Vec::new();
+    let mut invocations = Invocations::new();
     let mut blocks = Vec::new();
     let mut diagnostics = BTreeSet::new();
     if spreads.uses_apply {
@@ -422,6 +449,7 @@ fn lower_inner(
                         body: nested.function.body,
                     });
                     closures.extend(nested.closures);
+                    invocations.extend(nested.invocations);
                     classes.extend(nested.classes);
                     exception_origins.extend(nested.exception_origins);
                     async_origins.extend(nested.async_origins);
@@ -572,6 +600,7 @@ fn lower_inner(
                     environments: captured.environments(),
                 });
                 closures.extend(nested.closures);
+                invocations.extend(nested.invocations);
                 classes.extend(nested.classes);
                 exception_origins.extend(nested.exception_origins);
                 async_origins.extend(nested.async_origins);
@@ -634,12 +663,23 @@ fn lower_inner(
                 .or_else(|| properties.overrides.get(&ins.offset))
                 .or_else(|| module_bindings.overrides.get(&ins.offset))
             {
+                if matches!(ins.name.as_str(), "apply" | "newobjapply") {
+                    Invocation::record(&mut invocations, method.offset, ins);
+                }
                 statements.extend(items.clone());
                 continue;
             }
             if !is_jump(&ins.name) && !is_exit(&ins.name) {
-                let mut items = lower_instruction(abc, method, code, ins, role, &mut diagnostics)
-                    .with_context(|| {
+                let mut items = lower_instruction(
+                    abc,
+                    method,
+                    code,
+                    ins,
+                    role,
+                    &mut diagnostics,
+                    &mut invocations,
+                )
+                .with_context(|| {
                     format!(
                         "unsupported_instruction: {} at 0x{:x}",
                         ins.name, ins.offset
@@ -732,6 +772,7 @@ fn lower_inner(
     declarations.extend(body);
     SetOwner(method.offset).visit_body(&mut declarations);
     Ok(Lowered {
+        invocations,
         function: Function {
             flavor: if async_recovery.is_some() {
                 FunctionFlavor::Async
@@ -936,6 +977,7 @@ fn lower_instruction(
     i: &Instruction,
     role: crate::classes::Role,
     diagnostics: &mut BTreeSet<String>,
+    invocations: &mut Invocations,
 ) -> Result<Vec<Statement>> {
     let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
     let acc = || Expr::name(ACC);
@@ -1033,6 +1075,7 @@ fn lower_instruction(
         "stsuperbyname" => store(Expr::property(Expr::Super, Expr::String(string()?)), acc()),
         "stsuperbyvalue" => store(Expr::property(Expr::Super, v(2)?), acc()),
         "supercallthisrange" => {
+            Invocation::record(invocations, m.offset, i);
             let count = u32::try_from(i.operand(usize::from(!i.name.starts_with("wide.")))?)?;
             let start = i.operands.last().context("super range")?.value;
             ensure!(
@@ -1106,6 +1149,7 @@ fn lower_instruction(
             assign(Expr::name(text))
         }
         "callarg0" | "callarg1" | "callargs2" | "callargs3" => {
+            Invocation::record(invocations, m.offset, i);
             let args = i
                 .operands
                 .iter()
@@ -1115,6 +1159,7 @@ fn lower_instruction(
             assign(Expr::call(acc(), args))
         }
         "callrange" | "callthisrange" | "newobjrange" => {
+            Invocation::record(invocations, m.offset, i);
             let count_pos = if i.name.starts_with("wide.") { 0 } else { 1 };
             let count = u32::try_from(i.operand(count_pos)?)?;
             let start = i.operands.last().context("range register")?.value;
@@ -1146,6 +1191,7 @@ fn lower_instruction(
             }
         }
         "callthis0" | "callthis1" | "callthis2" | "callthis3" => {
+            Invocation::record(invocations, m.offset, i);
             let args = i
                 .operands
                 .iter()

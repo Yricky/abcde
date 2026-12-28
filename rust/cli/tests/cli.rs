@@ -605,6 +605,10 @@ fn method_ir_reports_lazy_origins_when_a_standalone_js_fragment_is_unavailable()
     assert_eq!(result["abc_sha256"], abcde_cli::input::digest(bytes));
     assert!(result.get("source").is_none());
     assert!(result["dataflow_diagnostic"].is_null() && result["call_origins_diagnostic"].is_null());
+    let invocation = &result["analysis"]["calls"][0]["invocation"];
+    assert_eq!(invocation["method"], method.offset);
+    assert_eq!(invocation["pc"], 11);
+    assert_eq!(invocation["opcode"], "callarg0");
     let call = &result["call_origins"][0];
     let origin = &call["callee"]["origins"][0];
     assert_eq!(origin["root"], "Import");

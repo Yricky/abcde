@@ -32,6 +32,26 @@ fn only_the_input_is_iterated_and_receiver_getter_precedes_expansion() {
         let values = index.values().unwrap();
         for c in calls {
             assert!(c.arguments.is_empty());
+            let op = c.invocation.unwrap();
+            assert_eq!(
+                op.opcode,
+                if c.kind == CallKind::Construct {
+                    "newobjapply"
+                } else {
+                    "apply"
+                }
+            );
+            assert!(
+                abc.method(op.method)
+                    .unwrap()
+                    .code
+                    .as_ref()
+                    .unwrap()
+                    .decode(&isa)
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.offset == op.pc && i.name == op.opcode)
+            );
             assert!(
                 !values
                     .trace(c.arguments_array.unwrap())

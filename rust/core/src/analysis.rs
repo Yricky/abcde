@@ -100,7 +100,11 @@ pub enum CallKind {
 /// Structural IR calls include generated helpers. No target or reachability
 /// inference is implied. Arguments and callee are available through expression.
 #[derive(Debug, Serialize)]
-pub struct CallSite {
+pub struct CallSite<'ir> {
+    /// Present only when the recovered IR maps this expression to exactly
+    /// one invocation PC. Synthetic helper calls have no such evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<&'ir crate::lower::Invocation>,
     pub expression: ExprId,
     pub kind: CallKind,
     pub callee: ExprId,
@@ -129,7 +133,7 @@ pub struct Index<'ir> {
     pub expressions: Vec<ExpressionInfo<'ir>>,
     pub bindings: Vec<Binding<'ir>>,
     pub references: Vec<Reference<'ir>>,
-    pub calls: Vec<CallSite>,
+    pub calls: Vec<CallSite<'ir>>,
     pub properties: Vec<PropertyAccess>,
 }
 
@@ -138,20 +142,50 @@ impl<'ir> Index<'ir> {
         Self::build(&function.body, Some(&function.params), imports, true, None)
     }
 
+    /// Index a recovered method together with its original call instructions.
+    pub fn method(lowered: &'ir crate::lower::Lowered) -> Result<Self> {
+        Ok(Self::function(&lowered.function, &lowered.imports)?.with_invocations(lowered))
+    }
+
     pub fn module(module: &'ir crate::module::RecoveredModule) -> Result<Self> {
-        Self::build(module.body(), None, &module.lowered.imports, true, None)
+        Ok(
+            Self::build(module.body(), None, &module.lowered.imports, true, None)?
+                .with_invocations(&module.lowered),
+        )
+    }
+
+    fn with_invocations(mut self, lowered: &'ir crate::lower::Lowered) -> Self {
+        for call in &mut self.calls {
+            let expr = &self.expressions[call.expression.0];
+            let stmt = &self.statements[expr.statement.0];
+            if expr.parent.is_none()
+                && let Some(owner) = stmt.owner_method
+            {
+                let mut matched = stmt
+                    .offsets
+                    .iter()
+                    .filter_map(|&pc| lowered.invocations.get(&(owner, pc)));
+                if let Some(first) = matched.next()
+                    && matched.next().is_none()
+                {
+                    call.invocation = Some(first);
+                }
+            }
+        }
+        self
     }
 
     /// Resolve required outer bindings without inventing local definitions.
     pub fn template(template: &'ir crate::context::ContextTemplate) -> Result<Self> {
         let lowered = &template.lowered;
-        Self::build(
+        Ok(Self::build(
             &lowered.function.body,
             Some(&lowered.function.params),
             &lowered.imports,
             true,
             Some(template),
-        )
+        )?
+        .with_invocations(lowered))
     }
 
     pub fn references_to(&self, id: BindingId) -> impl Iterator<Item = &Reference<'ir>> {
@@ -339,6 +373,7 @@ impl<'ir> Builder<'ir> {
                     .map(|arg| self.expr(arg, Access::Read))
                     .collect();
                 self.index.calls.push(CallSite {
+                    invocation: None,
                     expression: id,
                     kind,
                     callee,
@@ -362,6 +397,7 @@ impl<'ir> Builder<'ir> {
                 };
                 let arguments_array = Some(self.expr(arguments, Access::Read));
                 self.index.calls.push(CallSite {
+                    invocation: None,
                     expression: id,
                     kind,
                     callee,

@@ -35,6 +35,11 @@ fn main() -> Result<()> {
         let mut origin_modules = 0;
         let mut traced_calls = 0;
         let mut import_calls = 0;
+        let mut invocation_sites = 0;
+        let mut import_sites = 0;
+        let mut mapped_import_calls = 0;
+        let mut import_modules = 0;
+        let mut evidenced = 0;
         let mut cyclic_calls = 0;
         let mut truncated_calls = 0;
         for class in &abc.classes {
@@ -48,6 +53,16 @@ fn main() -> Result<()> {
                 "missing statement owner"
             );
             calls += index.calls.len();
+            let pcs = index
+                .calls
+                .iter()
+                .filter_map(|site| site.invocation.map(|op| (op.method, op.pc)))
+                .collect::<Vec<_>>();
+            evidenced += pcs.len();
+            invocation_sites += pcs
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
             property_definitions += index
                 .properties
                 .iter()
@@ -63,13 +78,21 @@ fn main() -> Result<()> {
                 if let Ok(origins) = values.call_origins() {
                     origin_modules += 1;
                     traced_calls += origins.len();
-                    for call in origins {
+                    let mut imports = std::collections::BTreeSet::new();
+                    for (call, site) in origins.into_iter().zip(&index.calls) {
                         use abcde::analysis::values::Root;
-                        import_calls +=
-                            usize::from(call.callee.origins.iter().any(|o| o.root == Root::Import));
+                        if call.callee.origins.iter().any(|o| o.root == Root::Import) {
+                            import_calls += 1;
+                            if let Some(op) = site.invocation {
+                                mapped_import_calls += 1;
+                                imports.insert((op.method, op.pc));
+                            }
+                        }
                         cyclic_calls += usize::from(call.callee.cycle);
                         truncated_calls += usize::from(call.callee.truncated);
                     }
+                    import_sites += imports.len();
+                    import_modules += usize::from(!imports.is_empty());
                 }
                 analyzed += 1;
                 def_use_edges += flow.definitions.iter().map(|d| d.uses.len()).sum::<usize>();
@@ -108,6 +131,9 @@ fn main() -> Result<()> {
                 "callees_with_import_origin":import_calls, "cyclic_callees":cyclic_calls,
                 "truncated_callees":truncated_calls,
                 "ir_data_definitions":property_definitions,"ir_for_of":for_of,
+                "calls_with_invocation":evidenced,"distinct_invocations":invocation_sites,
+                "mapped_import_callees":mapped_import_calls,"distinct_import_invocations":import_sites,
+                "modules_with_import_invocations":import_modules,
                 "ir_calls":calls,"emitted":emitted,"simplified":simplified
             })
         );

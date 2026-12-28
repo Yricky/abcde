@@ -101,7 +101,7 @@ pub(super) fn method(
         method: super::metadata(method),
         function: &lowered.function,
     };
-    let index = Index::function(&lowered.function, &lowered.imports)?;
+    let index = Index::method(lowered)?;
     write(out, entry, hash, subject, lowered, index)
 }
 
@@ -179,7 +179,7 @@ fn write(
             notes: &[
                 "IDs are zero-based positions in the corresponding index tables for this IR snapshot.",
                 "Data flow is intraprocedural. Check tracking before interpreting empty reaching-definition lists.",
-                "Calls include generated helpers. They do not establish runtime targets or reachability.",
+                "Calls include generated helpers. Use invocation for confirmed bytecode calls, then check control.reachable separately.",
                 "Call origins follow local copies and property reads only. Check cycle, truncated, and dynamic keys.",
                 "A binding's import_index refers to imports. Bytecode slot numbers are recorded in import_origins.",
                 "Offsets are relative to the owning method. The bytecode CFG describes the root method only.",
