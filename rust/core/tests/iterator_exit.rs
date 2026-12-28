@@ -1,0 +1,178 @@
+//! Execute only the public source, its two ABC variants and recovered views.
+use abcde::{
+    abc::Abc,
+    analysis::Index,
+    ir::Stmt,
+    isa::Isa,
+    module::{self, ModuleFormat},
+};
+use std::process::Command;
+
+const O0: &[u8] = include_bytes!("fixtures/iterator-exit/o0.abc");
+const O2: &[u8] = include_bytes!("fixtures/iterator-exit/o2.abc");
+
+#[test]
+fn native_iteration_preserves_completion_order_and_error_priority() {
+    let isa = Isa::load().unwrap();
+    for bytes in [O0, O2] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&iterator_exit&1", &isa).unwrap();
+        let index = Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        assert_eq!(
+            index
+                .statements
+                .iter()
+                .filter(|s| matches!(s.node.kind, Stmt::ForOf { .. }))
+                .count(),
+            5
+        );
+        assert!(
+            index
+                .statements
+                .iter()
+                .any(|s| matches!(s.node.kind, Stmt::Break))
+        );
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js = format!(
+                r#"
+const assert = require('node:assert/strict'), vm = require('node:vm');
+async function load(text) {{
+    const m = new vm.SourceTextModule(text);
+    await m.link(() => assert.fail()); await m.evaluate(); return m.namespace;
+}}
+function observe(fn, event, close) {{
+    let log=[], bodyError={{}}, closeError={{}}, item={{}}, result={{}}, n=0;
+    const it = {{
+        get next() {{
+            log.push('next-get');
+            return function() {{
+                assert.equal(this,it); log.push('next');
+                if (event === 'next') throw bodyError;
+                let done = ++n > 2;
+                return {{
+                    get done() {{log.push('done');if(event==='done')throw bodyError;return done}},
+                    get value() {{log.push('value');if(event==='value')throw bodyError;return n===2?item:null}}
+                }};
+            }}
+        }},
+        get return() {{
+            assert.equal(this,it);log.push('return-get');
+            if (close==='getter') throw closeError;
+            if (close==='absent') return undefined;
+            if (close==='null') return null;
+            if (close==='noncallable') return 42;
+            return function(...args) {{
+                assert.equal(this,it);assert.deepEqual(args,[]);log.push('return');
+                if (close==='call') throw closeError;
+                if (close==='primitive') return 1;
+                return {{get done() {{throw Error('unexpected inspection')}}}};
+            }}
+        }}
+    }};
+    const items={{[Symbol.iterator](){{log.push('iterator'); return it}}}};
+    function test(x) {{
+        log.push('test');
+        if(event==='test')throw bodyError;
+        return x===item && event!=='exhaust';
+    }}
+    function after(x) {{
+        log.push(x===item?'map':'finish');
+        if(event==='after') throw bodyError;
+        return result;
+    }}
+    try {{
+        const value = fn(items,test,after);
+        return [log,'ok',value===item?'item':value===result?'result':value];
+    }} catch(e) {{
+        if(e===item) return [log,'item'];
+        if(e===bodyError) return [log,'body'];
+        if(e===closeError) return [log,'close'];
+        if(e instanceof TypeError) return [log,'type'];
+        throw e;
+    }}
+}}
+(async()=>{{
+    const a=await load({}),b=await load({});
+    for(const name of Object.keys(a))
+      for(const event of ['normal','exhaust','test','after','next','done','value'])
+        for(const close of ['absent','null','noncallable','getter','call','primitive','object'])
+            assert.deepEqual(observe(b[name],event,close),observe(a[name],event,close),[name,event,close].join('/'));
+}})().catch(e=>{{console.error(e);process.exitCode=1}});
+"#,
+                serde_json::to_string(include_str!("fixtures/iterator-exit/source.js")).unwrap(),
+                serde_json::to_string(&source).unwrap()
+            );
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &js])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn mutated_completion_dataflow_and_external_entries_are_rejected() {
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#first"))
+        .unwrap();
+    let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let at = |pc| code.iter().position(|i| i.offset == pc).unwrap();
+    assert!(abcde::decompile_decoded(&abc, method, &code).is_ok());
+    let rejected = |changed: &[_], pc: u32| {
+        let error = abcde::decompile_decoded(&abc, method, changed)
+            .err()
+            .unwrap_or_else(|| panic!("accepted corrupted close at {pc:#x}"));
+        assert!(format!("{error:#}").contains("getiterator"), "{error:#}");
+    };
+    for (pc, operand, value) in [
+        (0x34, 1, 1),                                 // wrong iterator snapshot
+        (0x38, 0, 1),                                 // expose next as a callback
+        (0x40, 0, 0x54 - 0x40),                       // skip setup
+        (0x4a, 0, 8),                                 // do not mark generator as done
+        (0x56, 1, code[at(0xf)].operand(1).unwrap()), // wrong return key
+        (0x60, 0, 0x62 - 0x60),                       // call missing return
+        (0x64, 1, 3),                                 // wrong receiver
+        (0x6d, 1, 1),                                 // drop close exception
+        (0x71, 1, 3),                                 // clobber result
+        (0x89, 0, 3),                                 // check the wrong value
+        (0x90, 0, 1),                                 // return a private value
+        (0xb1, 0, 3),                                 // wrong throw priority
+    ] {
+        let mut changed = code.clone();
+        changed[at(pc)].operands[operand].value = value;
+        rejected(&changed, pc);
+    }
+    let mut changed = code.clone();
+    changed[at(0x87)].name = "return".into();
+    rejected(&changed, 0x87);
+    let mut changed = code.clone();
+    changed[at(0x38)].name = "sta".into();
+    changed[at(0x38)].operands[0].value = 1;
+    rejected(&changed, 0x38);
+
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#leave"))
+        .unwrap();
+    let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let after = code.iter().position(|i| i.offset == 0xb4).unwrap();
+    for r in [1, 7, 8] {
+        let mut changed = code.clone();
+        changed[after].operands[0].value = r;
+        assert!(abcde::decompile_decoded(&abc, method, &changed).is_err());
+    }
+}

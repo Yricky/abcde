@@ -303,8 +303,9 @@ fn lower_inner(
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
     let iterations = iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
     crate::dynamic_import::verify(instructions, &graph)?;
-    let class_recovery =
+    let mut class_recovery =
         crate::classes::recover(abc, method, code, instructions, &graph, role, capture)?;
+    iterations.hide_completion_sentinels(&mut class_recovery.instructions);
     let dead_copies = dead_hidden_copies(code, instructions)?;
     let mut lexical = crate::lexical::recover_with_capture_layout(
         abc,
