@@ -36,18 +36,18 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - name: Install Python test dependencies
         run: |
-          python -m pip install -r requirements-dev.txt
-          python -m playwright install chromium
+          python3 -m pip install -r requirements-dev.txt
+          python3 -m playwright install chromium
       - name: Python probe unit tests and ISA schema check
         run: |
-          python -B rust/validation/probes/test_compare_modules.py
-          python -B rust/tools/update_isa.py --check
+          python3 -B rust/validation/probes/test_compare_modules.py
+          python3 -B rust/tools/update_isa.py --check
       - name: Browser contract tests (mocked API)
         run: |
           (cd web && exec ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort) &
           PREVIEW_PID=$!
           trap 'kill "$PREVIEW_PID" 2>/dev/null || true' EXIT
-          python - <<'PY'
+          python3 - <<'PY'
           import time, urllib.request
           for _ in range(50):
               try:
@@ -58,10 +58,10 @@ jobs:
           else:
               raise SystemExit("vite preview did not start on 127.0.0.1:4173")
           PY
-          python -B web/scripts/check_contract.py --url http://127.0.0.1:4173
+          python3 -B web/scripts/check_contract.py --url http://127.0.0.1:4173
       - name: Rust tests (default parallelism)
         run: cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace
       - name: Embedded HTTP and CLI consistency E2E
         run: |
           cargo +stable build --release --locked --manifest-path rust/Cargo.toml --workspace --bins
-          python -B web/scripts/check_recovered_source.py --bin-dir rust/target/release
+          python3 -B web/scripts/check_recovered_source.py --bin-dir rust/target/release

@@ -37,14 +37,14 @@ python3 -m pip install -r requirements-dev.txt
 python3 -m playwright install chromium
 ```
 
-用已构建的内嵌网页验证真实 HTTP 接口时，在 `web/` 目录运行以下命令。需要 Python Playwright、Chromium 和空闲的本地 16566 端口。
+用已构建的内嵌网页验证真实 HTTP 接口时，在 `web/` 目录运行以下命令。需要 Python Playwright 和 Chromium（依赖见上方 `requirements-dev.txt`），不需要预留固定端口。
 
 ```sh
 cargo build --release --locked --manifest-path ../rust/Cargo.toml --workspace --bins
 python3 scripts/check_recovered_source.py
 ```
 
-脚本启动独立的 `abcdecoder` 子进程，打开仓库中的 Sendable 样例，逐字比较前端复制内容与 CLI 两种源码，核对两次跳转的反汇编行号、调用指令和请求缓存。剪贴板写入只发生在测试页面内。脚本结束时关闭该子进程。端口已占用时直接报错，不接入其他工作区。
+脚本启动独立的 `abcdecoder --port 0` 子进程，自动绑定空闲本地端口并从启动行读取实际端口，打开仓库中的 Sendable 样例，逐字比较前端复制内容与 CLI 两种源码，核对两次跳转的反汇编行号、调用指令和请求缓存。剪贴板写入只发生在测试页面内。脚本结束时关闭该子进程，不接入任何其他已运行的工作区，也不占用固定 16566 端口。手动启动服务时默认监听 `127.0.0.1:16566`，也可用 `abcdecoder --port <端口>` 指定端口。
 
 客户端测试验证异步创建后取消、轮询连接失败、源失效、取消后的迟到结果。浏览器契约测试需 Python Playwright / Chromium；它拦截测试浏览器中的 API 并使用显式测试响应，覆盖全量模块/包文件虚拟树、同名条目身份、标签切换不重新请求、只读源码/调试、恢复诊断、No Code、资源类型与动态限定条件、搜索取消、文件变化、标签关闭和偏好。报告写入 `/tmp/abcdecoder-contract`，不进入仓库。**该契约测试不证明 Rust 解析正确性、真实 HAP 流程或 macOS 原生文件选择已经验收。**
 
