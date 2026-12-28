@@ -988,6 +988,19 @@ mod report_tests {
     }
 
     #[test]
+    fn failure_key_matches_shared_python_golden_vectors() {
+        let raw = include_str!("../../validation/probes/failure_key_cases.json");
+        let cases: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cases = cases.as_array().unwrap();
+        assert!(cases.len() >= 50);
+        for case in cases {
+            let error = case["error"].as_str().unwrap();
+            let expected = case["key"].as_str().unwrap();
+            assert_eq!(super::failure_key(error), expected, "input {error:?}");
+        }
+    }
+
+    #[test]
     fn sidecar_ir_is_written_even_when_simplified_view_fails() {
         let dir = std::env::temp_dir().join(format!(
             "abcde-sidecar-order-test-{}-{}",
