@@ -71,7 +71,9 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         instructions.len() <= 100_000,
         "async_analysis_limit: instruction budget exceeded"
     );
-    let layout = ExceptionLayout::new(code, instructions)?;
+    let checked = ExceptionLayout::checked(code, instructions)?;
+    let layout = checked.layout;
+    let instructions = checked.instructions.as_ref();
     let positions: std::collections::BTreeMap<_, _> = instructions
         .iter()
         .enumerate()
@@ -529,6 +531,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                     .is_some_and(|&n| normalized[n].name == "nop")
         }))
         .chain(handler_body.iter().map(|i| i.offset))
+        .chain(checked.removed)
         .collect();
     let removed: std::collections::BTreeSet<_> = removed_offsets.iter().copied().collect();
     for i in &mut normalized {

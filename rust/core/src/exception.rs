@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Dispatch {
@@ -24,8 +24,43 @@ pub struct Region {
 pub struct ExceptionLayout {
     pub regions: Vec<Region>,
 }
+/// A PC-preserving view for compiler cleanup that is provably unreachable.
+/// Only a validated empty interval can authorize replacing instructions.
+pub(crate) struct CheckedCode<'a> {
+    pub layout: ExceptionLayout,
+    pub instructions: Cow<'a, [Instruction]>,
+    pub removed: Vec<u32>,
+}
+
 impl ExceptionLayout {
     pub fn new(code: &Code, instructions: &[Instruction]) -> Result<Self> {
+        Ok(Self::validate(code, instructions)?.0)
+    }
+
+    pub(crate) fn checked<'a>(code: &Code, ins: &'a [Instruction]) -> Result<CheckedCode<'a>> {
+        let (layout, cleanups) = Self::validate(code, ins)?;
+        let mut instructions = Cow::Borrowed(ins);
+        let mut removed = Vec::new();
+        for range in cleanups {
+            for i in &mut instructions.to_mut()[range] {
+                removed.push(i.offset);
+                i.name = "nop".into();
+                i.operands.clear();
+                i.acc = crate::isa::AccEffect::None;
+            }
+        }
+        Ok(CheckedCode {
+            layout,
+            instructions,
+            removed,
+        })
+    }
+
+    fn validate(
+        code: &Code,
+        instructions: &[Instruction],
+    ) -> Result<(Self, Vec<std::ops::Range<usize>>)> {
+        let mut cleanups = Vec::new();
         ensure!(
             instructions.len().saturating_mul(code.tries.len()) <= 1_000_000,
             "unsupported_exception_region: table/instruction analysis budget"
@@ -71,10 +106,17 @@ impl ExceptionLayout {
                 // The empty half-open interval can never participate in
                 // dispatch. Require the compiler's isolated rethrow stub;
                 // arbitrary zero-length metadata remains an input error.
-                ensure!(
-                    isolated_rethrow(code, instructions, t).is_some(),
-                    "unsupported_exception_region: invalid protected boundary (empty region)"
-                );
+                let stub = isolated_stub(code, instructions, t).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unsupported_exception_region: invalid protected boundary (empty region)"
+                    )
+                })?;
+                // Preserve the original minimal save/reload form for existing
+                // iteration templates. Extended stubs can mention a stale
+                // carrier alias or pop a frame that has no reachable entry.
+                if stub.len() > 4 {
+                    cleanups.push(stub);
+                }
                 continue;
             }
             let r = Region {
@@ -98,7 +140,7 @@ impl ExceptionLayout {
             }
             regions.push(r);
         }
-        Ok(Self { regions })
+        Ok((Self { regions }, cleanups))
     }
     /// Method::FindCatchBlock scans the serialized table, not interval depth.
     pub fn dispatch(&self, pc: u32) -> Dispatch {
@@ -127,17 +169,34 @@ pub(crate) fn isolated_rethrow(
     ins: &[Instruction],
     region: &TryRegion,
 ) -> Option<u32> {
+    let range = isolated_stub(code, ins, region)?;
+    Some(ins[range.end - 1].offset)
+}
+
+/// The skip must bypass the entire handler. Only an empty protected interval
+/// may contain additional local copies or scope cleanup. For real dispatch
+/// even an otherwise dead-looking register write can be visible to a caller.
+fn isolated_stub(
+    code: &Code,
+    ins: &[Instruction],
+    region: &TryRegion,
+) -> Option<std::ops::Range<usize>> {
     let end = region.start.checked_add(region.length)?;
     let at = ins.binary_search_by_key(&end, |i| i.offset).ok()?;
-    let [skip, save, reload, throw, after, ..] = &ins[at..] else {
+    let skip = &ins[at];
+    if skip.name != "jmp" {
+        return None;
+    }
+    let target = jump_target(skip).ok()?;
+    let next = ins.binary_search_by_key(&target, |i| i.offset).ok()?;
+    let [save, cleanup @ .., reload, throw] = ins.get(at + 1..next)? else {
         return None;
     };
     let [handler] = region.catches.as_slice() else {
         return None;
     };
     if handler.type_index != 0
-        || skip.name != "jmp"
-        || jump_target(skip).ok() != Some(after.offset)
+        || (region.length != 0 && !cleanup.is_empty())
         || handler.handler_pc != save.offset
         || save.name != "sta"
         || reload.name != "lda"
@@ -147,11 +206,22 @@ pub(crate) fn isolated_rethrow(
             .operand(0)
             .is_ok_and(|r| (0..i64::from(code.num_vregs)).contains(&r))
         || (handler.code_size != 0
-            && handler.handler_pc.checked_add(handler.code_size) != Some(after.offset))
+            && handler.handler_pc.checked_add(handler.code_size) != Some(target))
     {
         return None;
     }
-    let stub = save.offset..after.offset;
+    let locals = 0..i64::from(code.num_vregs);
+    for i in cleanup {
+        match i.name.as_str() {
+            "poplexenv" => {}
+            "mov"
+                if locals.contains(&i.operand(0).ok()?)
+                    && locals.contains(&i.operand(1).ok()?)
+                    && i.operand(0).ok()? != save.operand(0).ok()? => {}
+            _ => return None,
+        }
+    }
+    let stub = save.offset..target;
     (!ins
         .iter()
         .filter(|i| is_jump(&i.name))
@@ -161,5 +231,5 @@ pub(crate) fn isolated_rethrow(
             .iter()
             .filter(|other| !std::ptr::eq(*other, region))
             .any(|other| other.catches.iter().any(|c| stub.contains(&c.handler_pc))))
-    .then_some(throw.offset)
+    .then_some(at..next)
 }

@@ -285,13 +285,20 @@ fn lower_inner(
             .is_some_and(|n| n <= 65536),
         "excessive register count"
     );
-    let layout = if let Some(recovery) = &async_recovery {
-        recovery.layout.clone()
-    } else if normalized_instructions.is_some() {
-        crate::exception::ExceptionLayout::default()
+    let checked = if async_recovery.is_some() || normalized_instructions.is_some() {
+        crate::exception::CheckedCode {
+            layout: async_recovery
+                .as_ref()
+                .map(|r| r.layout.clone())
+                .unwrap_or_default(),
+            instructions: std::borrow::Cow::Borrowed(instructions),
+            removed: vec![],
+        }
     } else {
-        crate::exception::ExceptionLayout::new(code, instructions)?
+        crate::exception::ExceptionLayout::checked(code, instructions)?
     };
+    let layout = checked.layout;
+    let instructions = checked.instructions.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
     let iterations = iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
     crate::dynamic_import::verify(instructions, &graph)?;
@@ -789,6 +796,7 @@ fn lower_inner(
         elided_offsets: dead_copies
             .into_iter()
             .chain(removed_handlers)
+            .chain(checked.removed)
             .chain(
                 async_recovery
                     .iter()

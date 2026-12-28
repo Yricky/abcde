@@ -595,10 +595,13 @@ impl ContextIndex {
                 let raw = code.decode(isa)?;
                 let (instructions, layout) =
                     match crate::async_recovery::normalize(method, &raw, parent.module_entry)? {
-                        Some(async_body) => (async_body.instructions, async_body.layout),
+                        Some(async_body) => (
+                            std::borrow::Cow::Owned(async_body.instructions),
+                            async_body.layout,
+                        ),
                         None => {
-                            let layout = crate::exception::ExceptionLayout::new(code, &raw)?;
-                            (raw, layout)
+                            let checked = crate::exception::ExceptionLayout::checked(code, &raw)?;
+                            (checked.instructions, checked.layout)
                         }
                     };
                 let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;

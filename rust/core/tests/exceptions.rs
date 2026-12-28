@@ -372,3 +372,45 @@ fn rejects_unproven_protected_protocols_dead_regions_and_budget_exhaustion() {
         "analysis budget",
     );
 }
+
+#[test]
+fn empty_catch_cleanup_can_only_elide_an_isolated_identity_rethrow() {
+    // The optimizer saved the exception, copied two locals and popped a
+    // lexical environment on an unreachable cleanup path.
+    let code = [
+        9, 1, 77, 12, 97, 0, 69, 1, 2, 105, 96, 0, 254, 0, 105, 96, 6, 100,
+    ];
+    let empty = (2, 0, 0, 4, 10);
+    let recovered = recover(&code, 3, 1, &[], &[empty]).unwrap();
+    assert!(recovered.lowered.exception_origins.is_empty());
+    for pc in [2, 4, 6, 9, 10, 12] {
+        assert!(recovered.lowered.elided_offsets.contains(&pc));
+    }
+    execute(&recovered, "const obj={};assert.equal($FN(obj),obj);");
+    for (at, byte) in [
+        (3, 10), // jump into the stub
+        (7, 0),  // clobber the saved exception
+        (7, 3),  // write an implicit argument
+        (8, 8),  // bad register
+        (9, 0),  // a non-cleanup operation
+        (11, 1), // rethrow another register
+    ] {
+        let mut wrong = code;
+        wrong[at] = byte;
+        rejects(&wrong, 3, 1, &[empty], "invalid protected boundary");
+    }
+    rejects(
+        &code,
+        3,
+        1,
+        &[empty, (0, 2, 0, 6, 0)],
+        "invalid protected boundary",
+    );
+    rejects(
+        &code,
+        3,
+        1,
+        &[(2, 0, 0, 4, 8)],
+        "invalid protected boundary",
+    );
+}
