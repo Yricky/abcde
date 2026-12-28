@@ -1,4 +1,4 @@
-# Sendable capability diagnostic
+# Sendable class recovery and diagnostics
 
 Public TypeScript in the compiler's lowered form: the constructor's `"use sendable"` directive represents the sendable marker normally introduced by the ArkTS frontend.
 
@@ -6,7 +6,18 @@ Public TypeScript in the compiler's lowered form: the constructor's `"use sendab
 es2abc --module --merge-abc --target-api-version 18 --opt-level 2 --record-name '&sendable&1' --output o2.abc source.ts
 ```
 
-This produces ABC 13.0.1.0 with `ldhole; sta; callruntime.definesendableclass`. The test asserts explicit `unsupported_sendable_class`, not successful recovery and not an internal-value-leak diagnosis. This is a diagnostic fix only: no ordinary class is emitted in place of a shared class.
+The original `o2.abc` includes a shared field and the `ldhole`, `sta`, `callruntime.definesendableclass` sequence. The structural index exposes its constructor, methods, field key and type mask. Generating source for that layout produces `unsupported_sendable_class`.
+
+The following ABC 13.0.1.0 fixtures cover fieldless classes, instance and static methods, eager and lazy module reads and the Ark-specific constructor directive.
+
+```sh
+for opt in 0 2; do
+  es2abc --module --merge-abc --target-api-version 18 --opt-level "$opt" \
+    --record-name '&shared&1' --output "fieldless-o$opt.abc" fieldless.ts
+done
+es2abc --module --merge-abc --target-api-version 18 --opt-level 2 \
+  --record-name '&eager&1' --output eager.abc eager.ts
+```
 
 Authoritative OHOS sources under `/opt/ohos/arkcompiler/ets_runtime`:
 
@@ -14,4 +25,4 @@ Authoritative OHOS sources under `/opt/ohos/arkcompiler/ets_runtime`:
 - `ecmascript/stubs/runtime_stubs-inl.h:1105`: RuntimeCreateSharedClass accepts shared bases or Hole, marks the method sendable, obtains SendableEnv, separates the trailing field-type literal, constructs shared static and instance layouts, and sets SENDABLE inheritance.
 - The inheritance implementation explicitly treats Hole as no superclass.
 
-Full source support requires a separate Sendable class kind, field-type literal recovery, shared inheritance/layout constraints, sendable environment/access operations, and an Ark-aware output/runtime contract. Treating the instruction as ordinary defineclasswithbuffer would discard observable semantics. Plain standard-JS .mjs has no shared-class equivalent.
+The source path requires ArkTS, a verified constructor and member layout, no declared shared fields or shared superclass, and supported external reads. Additional field layouts, inheritance and sendable environments still require recovery. Plain standard-JS .mjs has no shared-class equivalent.

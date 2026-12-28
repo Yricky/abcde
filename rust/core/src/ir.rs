@@ -1,6 +1,8 @@
 //! Owned source IR: no source-text expressions, independent of Oxc arena lifetimes.
 use serde::Serialize;
 
+pub mod visit;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FunctionFlavor {
     Sync,
@@ -21,6 +23,8 @@ pub enum Expr {
         binding: Import,
     },
     This,
+    /// Ark LDGLOBAL, distinct from a lexical read of the same spelling.
+    GlobalObject,
     Super,
     /// Validated default-derived-constructor protocol: forwards the caller's
     /// actual argument list, without consulting any application iterator.
@@ -46,13 +50,50 @@ pub enum Expr {
         object: Box<Expr>,
         key: Box<Expr>,
     },
+    /// Define an own, writable, configurable data property. This operation
+    /// bypasses prototype setters and does not change the accumulator. The
+    /// expression result is the object, as for Object.defineProperty.
+    DefineDataProperty {
+        object: Box<Expr>,
+        key: Box<Expr>,
+        value: Box<Expr>,
+        enumerable: bool,
+    },
     Call {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// The callee is an already evaluated function value. The receiver
+    /// need not be the object from which the function was loaded.
+    CallWithReceiver {
+        callee: Box<Expr>,
+        receiver: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    /// An already materialized argument array, never re-iterated at the call.
+    Apply {
+        callee: Box<Expr>,
+        receiver: Box<Expr>,
+        arguments: Box<Expr>,
+    },
+    ConstructWithArray {
+        callee: Box<Expr>,
+        arguments: Box<Expr>,
+    },
+    SpreadArray(Box<Expr>),
     New {
         callee: Box<Expr>,
         args: Vec<Expr>,
+    },
+    /// Native callable plus the VM template descriptors. These are metadata,
+    /// not source-level calls to Object.defineProperties. The emitter supplies
+    /// descriptor fixups only when the selected spelling needs them.
+    FunctionObject {
+        value: Box<Expr>,
+        name: String,
+        length: u32,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        member_overrides: Vec<MethodDescriptor>,
     },
     Closure {
         flavor: FunctionFlavor,
@@ -67,6 +108,10 @@ pub enum Expr {
         body: Vec<Statement>,
     },
     Class {
+        /// A named shared class uses the Ark compiler's constructor directive.
+        /// It must never silently fall back to an ordinary ECMAScript class.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sendable_name: Option<String>,
         heritage: Option<Box<Expr>>,
         constructor: ClassFunction,
         methods: Vec<ClassMethod>,
@@ -82,6 +127,13 @@ pub struct ClassFunction {
     pub body: Vec<Statement>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MethodDescriptor {
+    pub member_index: usize,
+    pub name: String,
+    pub length: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ClassMethod {
     pub key: String,
     pub is_static: bool,
@@ -90,6 +142,10 @@ pub struct ClassMethod {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Statement {
+    /// Method owning the relative offsets. A synthetic statement can belong
+    /// to a method even when it has no instructions of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_method: Option<u32>,
     pub offsets: Vec<u32>,
     pub kind: Stmt,
 }
@@ -122,6 +178,12 @@ pub enum Stmt {
         body: Vec<Statement>,
         catch: Option<CatchClause>,
         finally: Vec<Statement>,
+    },
+    /// The RHS is evaluated once, with a fresh immutable binding per step.
+    ForOf {
+        binding: String,
+        iterable: Expr,
+        body: Vec<Statement>,
     },
     While {
         condition: Expr,
@@ -157,12 +219,14 @@ pub struct Import {
 impl Statement {
     pub fn at(offset: u32, kind: Stmt) -> Self {
         Self {
+            owner_method: None,
             offsets: vec![offset],
             kind,
         }
     }
     pub fn synthetic(kind: Stmt) -> Self {
         Self {
+            owner_method: None,
             offsets: vec![],
             kind,
         }
@@ -190,6 +254,13 @@ impl Expr {
         Self::Property {
             object: Box::new(object),
             key: Box::new(key),
+        }
+    }
+    pub fn call_with_receiver(callee: Expr, receiver: Expr, args: Vec<Expr>) -> Self {
+        Self::CallWithReceiver {
+            callee: Box::new(callee),
+            receiver: Box::new(receiver),
+            args,
         }
     }
     pub fn call(callee: Self, args: Vec<Self>) -> Self {

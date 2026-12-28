@@ -11,6 +11,7 @@
 use crate::{
     abc::Method,
     exception::ExceptionLayout,
+    flow::{dead_before_read, reads_register, writes_register},
     isa::{AccEffect, Instruction, OperandKind},
 };
 use anyhow::{Context, Result, ensure};
@@ -21,6 +22,8 @@ pub struct AsyncOrigin {
     pub enter_offset: u32,
     pub resolve_offsets: Vec<u32>,
     pub reject_handler: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reject_carrier_copies: Vec<u32>,
     pub removed_offsets: Vec<u32>,
     pub await_offsets: Vec<u32>,
     pub proof: String,
@@ -35,8 +38,8 @@ pub struct Recovery {
 pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
     let code = method.code.as_ref().context("async method has no code")?;
     ensure!(
-        method.function_kind() == 4,
-        "requires async function kind 4"
+        matches!(method.function_kind(), 4 | 6),
+        "requires a synchronous-entry async function or async arrow"
     );
     ensure!(
         instructions.len() <= 100_000,
@@ -114,16 +117,14 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         .position(|i| i.offset == region.handler)
         .context("missing reject handler")?;
     ensure!(enter + 2 < handler, "empty async body");
-    for i in &instructions[..enter] {
-        ensure!(
-            i.name == "nop"
-                || (i.name == "mov"
-                    && i.operand(0)? >= 0
-                    && i.operand(0)? < i64::from(code.num_vregs)),
-            "pc 0x{:x}: unsupported prelude {}",
-            i.offset,
-            i.name
-        );
+    // Preserve a fresh local environment and parameter snapshots at their
+    // original PCs. No calls, outer writes or hidden function/newTarget reads
+    // may move inside the native async rejection boundary. Lexical recovery
+    // independently checks allocation size, metadata and capture semantics.
+    let mut environment = None;
+    let mut stored = std::collections::BTreeSet::new();
+    let mut prelude = instructions[..enter].iter();
+    while let Some(i) = prelude.next() {
         ensure!(
             !i.operands
                 .iter()
@@ -131,6 +132,46 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "pc 0x{:x}: carrier used before enter",
             i.offset
         );
+        match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+            "nop" => {}
+            "mov" if i.operand(0)? >= 0 && i.operand(0)? < i64::from(code.num_vregs) => {}
+            "newlexenv" | "newlexenvwithname" if environment.is_none() => {
+                environment = Some(i.operand(0)?);
+            }
+            "ldai" | "ldundefined" => {
+                // A compiler may hoist a constant above enter. Preserve both
+                // the load and save. No observable operation is moved.
+                let store = prelude
+                    .next()
+                    .context("missing constant save before enter")?;
+                ensure!(
+                    store.name == "sta"
+                        && (0..i64::from(code.num_vregs)).contains(&store.operand(0)?)
+                        && store.operand(0)? != carrier,
+                    "pc 0x{:x}: invalid constant save before enter",
+                    store.offset
+                );
+            }
+            "lda" => {
+                let size = environment.context("async prelude requires a local environment")?;
+                let arg = i.operand(0)?;
+                ensure!(
+                    arg >= i64::from(code.num_vregs) + 2 && arg < register_limit,
+                    "pc 0x{:x}: expected this or explicit argument before enter",
+                    i.offset
+                );
+                let store = prelude.next().context("missing async prelude slot store")?;
+                ensure!(
+                    matches!(store.name.as_str(), "stlexvar" | "wide.stlexvar")
+                        && store.operand(0)? == 0
+                        && (0..size).contains(&store.operand(1)?)
+                        && stored.insert(store.operand(1)?),
+                    "pc 0x{:x}: expected a fresh local slot before enter",
+                    store.offset
+                );
+            }
+            _ => anyhow::bail!("pc 0x{:x}: unsupported prelude {}", i.offset, i.name),
+        }
     }
     let handler_body = &instructions[handler..];
     let mut reject_index = if handler_body.first().is_some_and(|i| i.name == "sta") {
@@ -159,9 +200,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
     );
     let reject = &handler_body[reject_index];
     ensure!(
-        reject.name == "asyncfunctionreject"
-            && reject.operand(0)? == carrier
-            && handler_body[reject_index + 1].name == "return",
+        reject.name == "asyncfunctionreject" && handler_body[reject_index + 1].name == "return",
         "pc 0x{:x}: malformed reject handler/carrier",
         region.handler
     );
@@ -172,6 +211,43 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
     );
 
     let body = &instructions[enter + 2..handler];
+    let reject_carrier = reject.operand(0)?;
+    let mut copies = std::collections::BTreeSet::new();
+    if reject_carrier != carrier {
+        ensure!(
+            (0..i64::from(code.num_vregs)).contains(&reject_carrier)
+                && !(handler_body[0].name == "sta"
+                    && handler_body[0].operand(0)? == reject_carrier)
+                && region.start >= body[0].offset,
+            "pc 0x{:x}: invalid reject carrier alias",
+            region.handler
+        );
+        // O2 dedicates a second register to the outer reject handler. Its
+        // first copy must dominate every possible throw and branch. The copy
+        // may be refreshed, never read by the body or clobbered on any path.
+        for i in body {
+            if i.name == "mov" && i.operand(0)? == reject_carrier && i.operand(1)? == carrier {
+                copies.insert(i.offset);
+                continue;
+            }
+            ensure!(
+                !reads_register(i, reject_carrier, register_limit)?
+                    && !writes_register(i, reject_carrier),
+                "pc 0x{:x}: reject carrier alias escapes or is overwritten",
+                i.offset
+            );
+            ensure!(
+                !copies.is_empty()
+                    || matches!(
+                        i.name.as_str(),
+                        "ldai" | "lda" | "sta" | "mov" | "nop" | "ldundefined" | "fldai"
+                    ),
+                "pc 0x{:x}: reject carrier alias is not definitely initialized",
+                i.offset
+            );
+        }
+        ensure!(!copies.is_empty(), "missing reject carrier copy");
+    }
     ensure!(
         layout
             .regions
@@ -190,8 +266,16 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         if i.name != "asyncfunctionawaituncaught" {
             continue;
         }
-        let tail = instructions
-            .get(index..index + 14)
+        // Some optimized reject paths refresh the carrier immediately
+        // before reloading and throwing the awaited exception.
+        let extra = usize::from(
+            instructions
+                .get(index + 11)
+                .is_some_and(|i| copies.contains(&i.offset)),
+        );
+        let len = 13 + extra;
+        let tail = instructions[..handler]
+            .get(index..=index + len)
             .context("truncated await protocol")?;
         let names = [
             "asyncfunctionawaituncaught",
@@ -209,8 +293,9 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "throw",
         ];
         ensure!(
-            tail[..13]
+            tail[..11]
                 .iter()
+                .chain(&tail[11 + extra..len])
                 .zip(names)
                 .enumerate()
                 .all(|(j, (i, n))| i.name == n || (j == 8 && i.name == "lda")),
@@ -232,14 +317,14 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 && mode < i64::from(code.num_vregs)
                 && is_one(&tail[8], instructions, &layout)?
                 && tail[9].operand(1)? == mode
-                && tail[11].operand(0)? == result
-                && crate::cfg::jump_target(&tail[10])? == tail[13].offset,
+                && tail[11 + extra].operand(0)? == result
+                && crate::cfg::jump_target(&tail[10])? == tail[len].offset,
             "pc 0x{:x}: malformed await carrier, result or resume mode",
             i.offset
         );
         let dispatch = layout.dispatch(i.offset);
         ensure!(
-            tail[..13]
+            tail[..len]
                 .iter()
                 .all(|i| layout.dispatch(i.offset) == dispatch),
             "pc 0x{:x}: await and resume rejection have different catch dispatch",
@@ -256,14 +341,14 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                     &layout,
                     target,
                     result,
-                    region.handler,
+                    Some(region.handler),
                     register_limit
                 )? && dead_before_read(
                     instructions,
                     &layout,
                     target,
                     mode,
-                    region.handler,
+                    Some(region.handler),
                     register_limit
                 )?,
                 "pc 0x{:x}: catch observes await resume scratch registers",
@@ -274,16 +359,16 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             dead_before_read(
                 instructions,
                 &layout,
-                tail[13].offset,
+                tail[len].offset,
                 mode,
-                region.handler,
+                Some(region.handler),
                 register_limit
             )?,
             "pc 0x{:x}: continuation observes resume mode",
             i.offset
         );
         awaits.push(i.offset);
-        for j in 0..13 {
+        for j in 0..len {
             protocol.insert(tail[j].offset);
             normalized[index + j].name = "nop".into();
             normalized[index + j].operands.clear();
@@ -304,7 +389,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "pc 0x{:x}: body outside compiler wrapper",
             i.offset
         );
-        if protocol.contains(&i.offset) {
+        if protocol.contains(&i.offset) || copies.contains(&i.offset) {
             continue;
         }
         if name == "asyncfunctionresolve" {
@@ -410,6 +495,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
     let removed_offsets: Vec<_> = [enter_instruction.offset, save.offset]
         .into_iter()
         .chain(resolves.iter().copied())
+        .chain(copies.iter().copied().filter(|pc| !protocol.contains(pc)))
         .chain(protocol.iter().copied().filter(|pc| {
             !awaits.contains(pc)
                 && positions
@@ -434,96 +520,12 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             enter_offset: enter_instruction.offset,
             resolve_offsets: resolves,
             reject_handler: region.handler,
+            reject_carrier_copies: copies.into_iter().collect(),
             removed_offsets,
             await_offsets: awaits,
             proof: "isolated local carrier; bounded await/resume pattern and dead resume scratch; preserved user catch dispatch; each resolve immediately returns; isolated compiler reject handler".into(),
         },
     })
-}
-
-fn writes_register(i: &Instruction, register: i64) -> bool {
-    matches!(i.name.as_str(), "sta" | "mov") && i.operand(0).ok() == Some(register)
-}
-fn reads_register(i: &Instruction, register: i64, register_limit: i64) -> Result<bool> {
-    let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-    ensure!(
-        name != "createobjectwithexcludedkeys",
-        "pc 0x{:x}: unproven implicit register range in {}",
-        i.offset,
-        name
-    );
-    if name.contains("range") {
-        ensure!(
-            matches!(
-                name,
-                "callrange" | "callthisrange" | "newobjrange" | "supercallthisrange"
-            ),
-            "pc 0x{:x}: unknown implicit register range",
-            i.offset
-        );
-        let count = i.operand(usize::from(!i.name.starts_with("wide.")))?
-            + i64::from(name == "callthisrange");
-        let start = i.operands.last().context("range start")?.value;
-        let end = start.checked_add(count).context("range overflow")?;
-        ensure!(
-            count >= 0 && start >= 0 && end <= register_limit,
-            "invalid implicit register range"
-        );
-        if start <= register && register < end {
-            return Ok(true);
-        }
-    }
-    Ok(i.operands.iter().enumerate().any(|(n, o)| {
-        o.kind == OperandKind::Register
-            && o.value == register
-            && !(n == 0 && matches!(name, "sta" | "mov"))
-    }))
-}
-fn dead_before_read(
-    instructions: &[Instruction],
-    layout: &ExceptionLayout,
-    start: u32,
-    register: i64,
-    reject: u32,
-    register_limit: i64,
-) -> Result<bool> {
-    let positions: std::collections::BTreeMap<_, _> = instructions
-        .iter()
-        .enumerate()
-        .map(|(n, i)| (i.offset, n))
-        .collect();
-    let mut pending = vec![start];
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(pc) = pending.pop() {
-        if pc == reject || !seen.insert(pc) {
-            continue;
-        }
-        let index = *positions
-            .get(&pc)
-            .context("invalid scratch liveness boundary")?;
-        let i = &instructions[index];
-        if reads_register(i, register, register_limit)? {
-            return Ok(false);
-        }
-        if writes_register(i, register) {
-            continue;
-        }
-        if let crate::exception::Dispatch::Handler(target) = layout.dispatch(pc)
-            && crate::effects::effect(i) != crate::effects::Effect::Pure
-        {
-            pending.push(target);
-        }
-        if crate::cfg::is_jump(&i.name) {
-            pending.push(crate::cfg::jump_target(i)?);
-        }
-        if !crate::cfg::is_exit(&i.name)
-            && i.name != "jmp"
-            && let Some(next) = instructions.get(index + 1)
-        {
-            pending.push(next.offset);
-        }
-    }
-    Ok(true)
 }
 
 // es2abc may hoist the THROW-mode constant when a function awaits twice.
@@ -548,7 +550,7 @@ fn constant_one_at(
     query: u32,
     register: i64,
 ) -> Result<bool> {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::BTreeMap;
     let positions: BTreeMap<_, _> = instructions
         .iter()
         .enumerate()
@@ -557,17 +559,13 @@ fn constant_one_at(
     // (ACC is numeric 1, register is numeric 1); None means unreachable.
     let mut entries = vec![None; instructions.len()];
     entries[0] = Some((false, false));
-    let mut pending = VecDeque::from([0usize]);
-    let mut queued = vec![false; instructions.len()];
-    queued[0] = true;
-    let mut steps = 0usize;
-    while let Some(index) = pending.pop_front() {
-        queued[index] = false;
-        steps += 1;
-        ensure!(
-            steps <= instructions.len().saturating_mul(8),
-            "async_analysis_limit: reaching constant budget"
-        );
+    let mut pending = crate::flow::WorkList::new(
+        instructions.len(),
+        instructions.len().saturating_mul(8),
+        "async_analysis_limit",
+    );
+    pending.push(0);
+    while let Some(index) = pending.pop()? {
         let i = &instructions[index];
         let (mut acc_one, mut register_one) = entries[index].unwrap();
         let mut successors = Vec::with_capacity(3);
@@ -609,10 +607,7 @@ fn constant_one_at(
                 entries[next].map_or(incoming, |old| (old.0 && incoming.0, old.1 && incoming.1));
             if entries[next] != Some(joined) {
                 entries[next] = Some(joined);
-                if !queued[next] {
-                    pending.push_back(next);
-                    queued[next] = true;
-                }
+                pending.push(next);
             }
         }
     }

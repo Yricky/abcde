@@ -1,0 +1,466 @@
+//! Borrowed, deterministic index over a single IR snapshot. IDs are preorder
+//! positions within this index, never bytecode offsets or cross-revision IDs.
+//! The borrow prevents editing the tree underneath an index. Rebuild after edits.
+pub mod control;
+pub mod dataflow;
+pub mod values;
+
+use crate::ir::{
+    Expr, Function, Import, Statement, Stmt,
+    visit::{self, Visitor},
+};
+use anyhow::Result;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct FunctionId(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct StatementId(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ExprId(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct BindingId(pub usize);
+
+#[derive(Debug, Serialize)]
+pub struct FunctionInfo<'ir> {
+    #[serde(skip)]
+    pub body: &'ir [Statement],
+    pub parent: Option<FunctionId>,
+    pub enclosing_expression: Option<ExprId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatementInfo<'ir> {
+    pub function: FunctionId,
+    pub owner_method: Option<u32>,
+    pub offsets: &'ir [u32],
+    #[serde(skip)]
+    pub node: &'ir Statement,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExpressionInfo<'ir> {
+    pub statement: StatementId,
+    pub parent: Option<ExprId>,
+    #[serde(skip)]
+    pub node: &'ir Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum BindingKind {
+    Import,
+    Parameter,
+    Catch,
+    Iteration,
+    ClassName,
+    Local,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Binding<'ir> {
+    pub name: &'ir str,
+    pub kind: BindingKind,
+    pub function: FunctionId,
+    pub declaration: Option<StatementId>,
+    pub captured: bool,
+    /// Index in the supplied imports slice, distinct from the request index
+    /// and from the original ABC slot recorded in BindingOrigin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_index: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Access {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Reference<'ir> {
+    pub expression: ExprId,
+    pub name: &'ir str,
+    /// None means external or unresolved, including implicit runtime names.
+    pub binding: Option<BindingId>,
+    pub access: Access,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum CallKind {
+    Call,
+    ExplicitReceiver,
+    Construct,
+}
+
+/// Structural IR calls include generated helpers. No target or reachability
+/// inference is implied. Arguments and callee are available through expression.
+#[derive(Debug, Serialize)]
+pub struct CallSite {
+    pub expression: ExprId,
+    pub kind: CallKind,
+    pub callee: ExprId,
+    pub receiver: Option<ExprId>,
+    pub arguments: Vec<ExprId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments_array: Option<ExprId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PropertyAccess {
+    pub expression: ExprId,
+    pub object: ExprId,
+    pub key: ExprId,
+    pub access: Access,
+    /// Present only for a data descriptor definition. A normal assignment
+    /// may invoke a setter and is represented by its enclosing statement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defined_value: Option<ExprId>,
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct Index<'ir> {
+    pub functions: Vec<FunctionInfo<'ir>>,
+    pub statements: Vec<StatementInfo<'ir>>,
+    pub expressions: Vec<ExpressionInfo<'ir>>,
+    pub bindings: Vec<Binding<'ir>>,
+    pub references: Vec<Reference<'ir>>,
+    pub calls: Vec<CallSite>,
+    pub properties: Vec<PropertyAccess>,
+}
+
+impl<'ir> Index<'ir> {
+    pub fn function(function: &'ir Function, imports: &'ir [Import]) -> Result<Self> {
+        Self::build(&function.body, Some(&function.params), imports, true)
+    }
+
+    pub fn module(module: &'ir crate::module::RecoveredModule) -> Result<Self> {
+        Self::build(module.body(), None, &module.lowered.imports, true)
+    }
+
+    pub fn references_to(&self, id: BindingId) -> impl Iterator<Item = &Reference<'ir>> {
+        self.references
+            .iter()
+            .filter(move |r| r.binding == Some(id))
+    }
+
+    pub(crate) fn scope(body: &'ir [Statement], params: &'ir [String]) -> Result<Self> {
+        Self::build(body, Some(params), &[], false)
+    }
+
+    fn build(
+        body: &'ir [Statement],
+        params: Option<&'ir [String]>,
+        imports: &'ir [Import],
+        descend: bool,
+    ) -> Result<Self> {
+        let mut builder = Builder {
+            descend,
+            ..Builder::default()
+        };
+        builder.index.functions.push(FunctionInfo {
+            body,
+            parent: None,
+            enclosing_expression: None,
+        });
+        builder.begin_scope();
+        for (n, import) in imports.iter().enumerate() {
+            builder.declare(&import.local, BindingKind::Import, None);
+            builder.index.bindings.last_mut().unwrap().import_index = Some(n);
+        }
+        if let Some(params) = params {
+            builder.begin_scope();
+            builder.parameters(params);
+        }
+        builder.visit_body(body);
+        if let Some(name) = builder.duplicate {
+            anyhow::bail!("duplicate binding {name:?} in one scope");
+        }
+        Ok(builder.index)
+    }
+}
+
+#[derive(Default)]
+struct Builder<'ir> {
+    index: Index<'ir>,
+    descend: bool,
+    scopes: Vec<BTreeMap<&'ir str, BindingId>>,
+    duplicate: Option<&'ir str>,
+    function: usize,
+    statement: usize,
+    parent: Option<ExprId>,
+}
+
+impl<'ir> Builder<'ir> {
+    fn begin_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn declare(&mut self, name: &'ir str, kind: BindingKind, declaration: Option<StatementId>) {
+        let id = BindingId(self.index.bindings.len());
+        if self.scopes.last_mut().unwrap().insert(name, id).is_some() {
+            self.duplicate = Some(name);
+        }
+        self.index.bindings.push(Binding {
+            name,
+            kind,
+            declaration,
+            function: FunctionId(self.function),
+            captured: false,
+            import_index: None,
+        });
+    }
+
+    fn parameters(&mut self, params: &'ir [String]) {
+        for p in params {
+            self.declare(p, BindingKind::Parameter, None);
+        }
+    }
+
+    // Let bindings are visible (possibly in TDZ) throughout their block.
+    fn predeclare(&mut self, body: &'ir [Statement]) {
+        for s in body {
+            if let Stmt::Let { name, .. } = &s.kind {
+                self.declare(name, BindingKind::Local, None);
+            }
+        }
+    }
+
+    fn reference(&mut self, name: &'ir str, expression: ExprId, access: Access) {
+        let binding = self
+            .scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied());
+        if let Some(id) = binding {
+            let b = &mut self.index.bindings[id.0];
+            b.captured |= b.function != FunctionId(self.function);
+        }
+        self.index.references.push(Reference {
+            name,
+            expression,
+            binding,
+            access,
+        });
+    }
+
+    fn expr(&mut self, e: &'ir Expr, access: Access) -> ExprId {
+        let id = ExprId(self.index.expressions.len());
+        self.index.expressions.push(ExpressionInfo {
+            statement: StatementId(self.statement),
+            parent: self.parent,
+            node: e,
+        });
+        let parent = self.parent.replace(id);
+        match e {
+            Expr::Class {
+                sendable_name: Some(name),
+                ..
+            } => {
+                // A named class expression owns an immutable inner name.
+                // Do not resolve references in the body to a same-named import.
+                self.begin_scope();
+                self.declare(
+                    name,
+                    BindingKind::ClassName,
+                    Some(StatementId(self.statement)),
+                );
+                visit::walk_expr(self, e);
+                self.scopes.pop();
+            }
+            Expr::Name(name) => self.reference(name, id, access),
+            Expr::LazyImportRead { binding } => self.reference(&binding.local, id, Access::Read),
+            Expr::Update { value, .. } => {
+                self.expr(value, Access::ReadWrite);
+            }
+            Expr::Property { object, key } | Expr::DefineDataProperty { object, key, .. } => {
+                let object = self.expr(object, Access::Read);
+                let key = self.expr(key, Access::Read);
+                let (access, defined_value) = if let Expr::DefineDataProperty { value, .. } = e {
+                    (Access::Write, Some(self.expr(value, Access::Read)))
+                } else {
+                    (access, None)
+                };
+                self.index.properties.push(PropertyAccess {
+                    expression: id,
+                    object,
+                    key,
+                    access,
+                    defined_value,
+                });
+            }
+            Expr::Call { callee, args }
+            | Expr::New { callee, args }
+            | Expr::CallWithReceiver { callee, args, .. } => {
+                let callee = self.expr(callee, Access::Read);
+                let (kind, receiver) = match e {
+                    Expr::CallWithReceiver { receiver, .. } => (
+                        CallKind::ExplicitReceiver,
+                        Some(self.expr(receiver, Access::Read)),
+                    ),
+                    Expr::New { .. } => (CallKind::Construct, None),
+                    _ => (CallKind::Call, None),
+                };
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.expr(arg, Access::Read))
+                    .collect();
+                self.index.calls.push(CallSite {
+                    expression: id,
+                    kind,
+                    callee,
+                    receiver,
+                    arguments,
+                    arguments_array: None,
+                });
+            }
+            Expr::Apply {
+                callee, arguments, ..
+            }
+            | Expr::ConstructWithArray { callee, arguments } => {
+                let callee = self.expr(callee, Access::Read);
+                let (kind, receiver) = if let Expr::Apply { receiver, .. } = e {
+                    (
+                        CallKind::ExplicitReceiver,
+                        Some(self.expr(receiver, Access::Read)),
+                    )
+                } else {
+                    (CallKind::Construct, None)
+                };
+                let arguments_array = Some(self.expr(arguments, Access::Read));
+                self.index.calls.push(CallSite {
+                    expression: id,
+                    kind,
+                    callee,
+                    receiver,
+                    arguments: vec![],
+                    arguments_array,
+                });
+            }
+            _ => visit::walk_expr(self, e),
+        }
+        self.parent = parent;
+        id
+    }
+
+    fn block(&mut self, body: &'ir [Statement]) {
+        self.begin_scope();
+        self.visit_body(body);
+        self.scopes.pop();
+    }
+}
+
+impl<'ir> Visitor<'ir> for Builder<'ir> {
+    fn visit_expr(&mut self, e: &'ir Expr) {
+        self.expr(e, Access::Read);
+    }
+
+    fn visit_function(&mut self, params: &'ir [String], body: &'ir [Statement]) {
+        if !self.descend {
+            return;
+        }
+        let outer = self.function;
+        self.function = self.index.functions.len();
+        self.index.functions.push(FunctionInfo {
+            body,
+            parent: Some(FunctionId(outer)),
+            enclosing_expression: self.parent,
+        });
+        self.begin_scope();
+        self.parameters(params);
+        self.visit_body(body);
+        self.scopes.pop();
+        self.function = outer;
+    }
+
+    fn visit_body(&mut self, body: &'ir [Statement]) {
+        self.predeclare(body);
+        for s in body {
+            self.visit_statement(s);
+        }
+    }
+
+    fn visit_statement(&mut self, s: &'ir Statement) {
+        let outer = self.statement;
+        let parent = self.parent.take();
+        self.statement = self.index.statements.len();
+        self.index.statements.push(StatementInfo {
+            function: FunctionId(self.function),
+            owner_method: s.owner_method,
+            offsets: &s.offsets,
+            node: s,
+        });
+        if let Stmt::Let { name, .. } = &s.kind {
+            let binding = self.scopes.last().unwrap()[name.as_str()];
+            self.index.bindings[binding.0].declaration = Some(StatementId(self.statement));
+        }
+        match &s.kind {
+            Stmt::Assign { target, value } => {
+                self.expr(target, Access::Write);
+                self.visit_expr(value);
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.visit_expr(condition);
+                self.block(then_body);
+                self.block(else_body);
+            }
+            Stmt::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
+                self.begin_scope();
+                self.declare(
+                    binding,
+                    BindingKind::Iteration,
+                    Some(StatementId(self.statement)),
+                );
+                self.visit_expr(iterable);
+                self.block(body);
+                self.scopes.pop();
+            }
+            Stmt::While { condition, body } => {
+                self.visit_expr(condition);
+                self.block(body);
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.block(body);
+                if let Some(c) = catch {
+                    self.begin_scope();
+                    self.declare(
+                        &c.binding,
+                        BindingKind::Catch,
+                        Some(StatementId(self.statement)),
+                    );
+                    self.visit_body(&c.body);
+                    self.scopes.pop();
+                }
+                self.block(finally);
+            }
+            Stmt::Switch { value, cases } => {
+                self.visit_expr(value);
+                self.begin_scope();
+                for (_, body) in cases {
+                    self.predeclare(body);
+                }
+                for (_, body) in cases {
+                    for statement in body {
+                        self.visit_statement(statement);
+                    }
+                }
+                self.scopes.pop();
+            }
+            _ => visit::walk_statement(self, s),
+        }
+        self.statement = outer;
+        self.parent = parent;
+    }
+}

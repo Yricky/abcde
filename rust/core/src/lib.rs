@@ -1,4 +1,5 @@
 pub mod abc;
+pub mod analysis;
 pub mod async_recovery;
 pub mod bindings;
 pub mod browse;
@@ -19,6 +20,7 @@ pub mod module;
 pub mod properties;
 mod readable_names;
 mod reader;
+pub mod sendable;
 pub mod simplify;
 pub mod source;
 
@@ -29,6 +31,12 @@ use anyhow::{Context, Result};
 pub struct Decompiled {
     pub source: String,
     pub lowered: lower::Lowered,
+}
+
+impl Decompiled {
+    pub fn simplified_source(&self) -> Result<String> {
+        emit::emit_simplified_function(&self.lowered.function, &self.lowered.imports)
+    }
 }
 
 pub fn decompile(abc: &abc::Abc, method: &abc::Method, isa: &isa::Isa) -> Result<Decompiled> {

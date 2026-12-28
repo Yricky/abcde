@@ -26,11 +26,23 @@ pub fn emit(function: &ir::Function) -> Result<String> {
 }
 
 pub fn emit_with_imports(function: &ir::Function, imports: &[ir::Import]) -> Result<String> {
+    emit_function_style(function, imports, false)
+}
+
+pub fn emit_simplified_function(function: &ir::Function, imports: &[ir::Import]) -> Result<String> {
+    emit_function_style(&crate::simplify::function(function), imports, true)
+}
+
+fn emit_function_style(
+    function: &ir::Function,
+    imports: &[ir::Import],
+    readable: bool,
+) -> Result<String> {
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
-        allow_lazy: false,
-        readable: false,
+        arkts: false,
+        readable,
         names: Default::default(),
     };
     let mut program = emitter.program(function)?;
@@ -90,7 +102,7 @@ fn emit_module_style(
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
-        allow_lazy: format == crate::module::ModuleFormat::ArkTs,
+        arkts: format == crate::module::ModuleFormat::ArkTs,
         readable,
         names: if readable {
             crate::readable_names::module_names(body, imports, metadata)
@@ -129,12 +141,14 @@ fn emit_module_style(
     for (index, request) in metadata.module_requests.iter().enumerate() {
         let lazy = metadata.request_phase(index as u32)? == crate::metadata::RequestPhase::Lazy;
         if lazy {
-            ensure!(emitter.allow_lazy, "unsupported_lazy_module_requests");
+            ensure!(emitter.arkts, "unsupported_lazy_module_requests");
             ensure!(
                 imports_by_request.contains_key(&(index as u32)),
                 "unsupported_lazy_request_without_binding: request {index}"
             );
-        } else {
+        } else if !readable || !imports_by_request.contains_key(&(index as u32)) {
+            // A binding declaration already requests the eager dependency.
+            // Preserve bare side-effect requests and original request order.
             statements.push(
                 a.module_declaration_import_declaration(
                     SPAN,
@@ -147,7 +161,7 @@ fn emit_module_style(
                 .into(),
             );
         }
-        if has_lazy {
+        if has_lazy || readable {
             // Phase is part of request identity. Preserve serialized ordering
             // even when one URL occurs as both eager and lazy requests.
             for import in imports_by_request
@@ -162,7 +176,7 @@ fn emit_module_style(
             }
         }
     }
-    if !has_lazy {
+    if !has_lazy && !readable {
         // Preserve existing eager-only source byte for byte.
         for import in imports {
             statements.push(emitter.import(import)?);
@@ -295,7 +309,7 @@ pub fn validate(source: &str) -> Result<()> {
 
 struct Emitter<'a> {
     ast: AstBuilder<'a>,
-    allow_lazy: bool,
+    arkts: bool,
     readable: bool,
     names: std::collections::BTreeMap<String, String>,
 }
@@ -315,7 +329,7 @@ impl<'a> Emitter<'a> {
     }
     fn import(&self, import: &ir::Import) -> Result<Statement<'a>> {
         if import.phase == crate::metadata::RequestPhase::Lazy {
-            ensure!(self.allow_lazy, "unsupported_lazy_module_requests");
+            ensure!(self.arkts, "unsupported_lazy_module_requests");
             ensure!(
                 import.imported.is_some(),
                 "unsupported_lazy_namespace_import"
@@ -444,7 +458,10 @@ impl<'a> Emitter<'a> {
                     VariableDeclarationKind::Let,
                     self.binding(name)?,
                     NONE,
-                    value.as_ref().map(|v| self.expr(v)).transpose()?,
+                    value
+                        .as_ref()
+                        .map(|v| self.initializer(name, v))
+                        .transpose()?,
                     false,
                 );
                 a.declaration_variable(
@@ -461,12 +478,24 @@ impl<'a> Emitter<'a> {
                     SPAN,
                     AssignmentOperator::Assign,
                     self.target(target)?.into(),
-                    self.expr(value)?,
+                    if let Expr::Name(name) = target {
+                        self.initializer(name, value)?
+                    } else {
+                        self.expr(value)?
+                    },
                 ),
             ),
             Stmt::Expr(value) => a.statement_expression(SPAN, self.expr(value)?),
             Stmt::Return(value) => {
-                a.statement_return(SPAN, value.as_ref().map(|v| self.expr(v)).transpose()?)
+                // Anonymous function expressions in a return have an empty
+                // runtime name. A surrounding assignment could infer a name.
+                a.statement_return(
+                    SPAN,
+                    value
+                        .as_ref()
+                        .map(|v| self.initializer("", v))
+                        .transpose()?,
+                )
             }
             Stmt::Throw(value) => a.statement_throw(SPAN, self.expr(value)?),
             Stmt::If {
@@ -509,6 +538,27 @@ impl<'a> Emitter<'a> {
                     handler,
                     finalizer,
                 )
+            }
+            Stmt::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
+                let decl = a.variable_declarator(
+                    SPAN,
+                    VariableDeclarationKind::Const,
+                    self.binding(binding)?,
+                    NONE,
+                    None,
+                    false,
+                );
+                let left = a.for_statement_left_variable_declaration(
+                    SPAN,
+                    VariableDeclarationKind::Const,
+                    a.vec1(decl),
+                    false,
+                );
+                a.statement_for_of(SPAN, false, left, self.expr(iterable)?, self.block(body)?)
             }
             Stmt::While { condition, body } => {
                 a.statement_while(SPAN, self.expr(condition)?, self.block(body)?)
@@ -578,6 +628,78 @@ impl<'a> Emitter<'a> {
         a.expression_numeric_literal(SPAN, value, None, NumberBase::Decimal)
     }
 
+    fn array(&self, values: &[Expr]) -> Result<Expression<'a>> {
+        let mut elements = self.ast.vec_with_capacity(values.len());
+        for value in values {
+            elements.push(self.expr(value)?.into());
+        }
+        Ok(self.ast.expression_array(SPAN, elements))
+    }
+
+    fn object<'e>(
+        &self,
+        values: impl ExactSizeIterator<Item = (&'e str, &'e Expr)>,
+    ) -> Result<Expression<'a>> {
+        let a = self.ast;
+        let mut properties = a.vec_with_capacity(values.len());
+        for (key, value) in values {
+            // __proto__ must remain a data property, including in readable output.
+            let computed = !self.readable || key == "__proto__";
+            let key = if !computed && is_identifier_name(key) {
+                a.property_key_static_identifier(SPAN, a.str(key))
+            } else {
+                a.expression_string_literal(SPAN, a.str(key), None).into()
+            };
+            properties.push(a.object_property_kind_object_property(
+                SPAN,
+                PropertyKind::Init,
+                key,
+                self.expr(value)?,
+                false,
+                false,
+                computed,
+            ));
+        }
+        Ok(a.expression_object(SPAN, properties))
+    }
+
+    fn define_property(
+        &self,
+        object: &Expr,
+        key: &Expr,
+        value: &Expr,
+        enumerable: bool,
+    ) -> Result<Expression<'a>> {
+        let a = self.ast;
+        let define = self.member(
+            &Expr::name("Object"),
+            &Expr::String("defineProperty".into()),
+        )?;
+        let set_proto = self.member(
+            &Expr::name("Object"),
+            &Expr::String("setPrototypeOf".into()),
+        )?;
+        // Runtime descriptors have no inherited get/set fields.
+        let descriptor = self.object(
+            [
+                ("value", value),
+                ("writable", &Expr::Bool(true)),
+                ("enumerable", &Expr::Bool(enumerable)),
+                ("configurable", &Expr::Bool(true)),
+            ]
+            .into_iter(),
+        )?;
+        let mut args = a.vec_with_capacity(2);
+        args.push(descriptor.into());
+        args.push(a.expression_null_literal(SPAN).into());
+        let clean = a.expression_call(SPAN, set_proto.into(), NONE, args, false);
+        let mut args = a.vec_with_capacity(3);
+        args.push(self.expr(object)?.into());
+        args.push(self.expr(key)?.into());
+        args.push(clean.into());
+        Ok(a.expression_call(SPAN, define.into(), NONE, args, false))
+    }
+
     fn arguments(&self, args: &[Expr]) -> Result<ArenaVec<'a, Argument<'a>>> {
         let mut arguments = self.ast.vec_with_capacity(args.len());
         for arg in args {
@@ -592,12 +714,22 @@ impl<'a> Emitter<'a> {
         is_static: bool,
         function: &ir::ClassFunction,
         constructor: bool,
+        sendable: bool,
     ) -> Result<ClassElement<'a>> {
         let a = self.ast;
         ensure!(
             !constructor || function.flavor == ir::FunctionFlavor::Sync,
             "async constructor is invalid"
         );
+        let directives = if sendable && constructor {
+            a.vec1(a.directive(
+                SPAN,
+                a.string_literal(SPAN, "use sendable", None),
+                "use sendable",
+            ))
+        } else {
+            a.vec()
+        };
         let function = a.alloc_function(
             SPAN,
             FunctionType::FunctionExpression,
@@ -609,9 +741,19 @@ impl<'a> Emitter<'a> {
             NONE,
             self.parameters(&function.params)?,
             NONE,
-            Some(a.function_body(SPAN, a.vec(), self.statements(&function.body)?)),
+            Some(a.function_body(SPAN, directives, self.statements(&function.body)?)),
         );
-        let key = a.expression_string_literal(SPAN, a.str(key), None).into();
+        let plain = sendable || (self.readable && is_identifier_name(key));
+        let key = if plain {
+            // Computed keys may be omitted from Ark's shared method buffer.
+            ensure!(
+                is_identifier_name(key),
+                "unsupported_sendable_class: member key"
+            );
+            a.property_key_static_identifier(SPAN, a.str(key))
+        } else {
+            a.expression_string_literal(SPAN, a.str(key), None).into()
+        };
         Ok(a.class_element_method_definition(
             SPAN,
             MethodDefinitionType::MethodDefinition,
@@ -623,7 +765,7 @@ impl<'a> Emitter<'a> {
             } else {
                 MethodDefinitionKind::Method
             },
-            !constructor,
+            !constructor && !plain,
             is_static,
             false,
             false,
@@ -728,6 +870,114 @@ impl<'a> Emitter<'a> {
         ))
     }
 
+    /// Assignment to an identifier supplies a native inferred name. Match
+    /// it *after* import/export renaming. An explicit named function would
+    /// introduce a new inner binding and could change recursive reads.
+    fn initializer(&self, target: &str, expr: &Expr) -> Result<Expression<'a>> {
+        if self.readable
+            && let Expr::FunctionObject {
+                value,
+                name,
+                length,
+                member_overrides,
+            } = expr
+            && member_overrides.is_empty()
+            && self.local_name(target) == name
+        {
+            let arity = match value.as_ref() {
+                Expr::Closure { params, .. } => Some(params.len()),
+                Expr::Class {
+                    sendable_name: None,
+                    constructor,
+                    ..
+                } => Some(constructor.params.len()),
+                _ => None,
+            };
+            if arity == Some(*length as usize) {
+                return self.expr(value);
+            }
+        }
+        self.expr(expr)
+    }
+
+    fn function_object(
+        &self,
+        value: &Expr,
+        name: &str,
+        length: u32,
+        overrides: &[ir::MethodDescriptor],
+    ) -> Result<Expression<'a>> {
+        let a = self.ast;
+        let descriptor = |value| {
+            Expr::call(
+                Expr::property(Expr::name("Object"), Expr::String("setPrototypeOf".into())),
+                vec![
+                    Expr::Object(vec![
+                        ("value".into(), value),
+                        ("configurable".into(), Expr::Bool(true)),
+                    ]),
+                    Expr::Null,
+                ],
+            )
+        };
+        let descriptors = |name: &str, length: u32| {
+            Expr::Object(vec![
+                ("name".into(), descriptor(Expr::String(name.into()))),
+                ("length".into(), descriptor(Expr::Number(f64::from(length)))),
+            ])
+        };
+        let define = || {
+            Expr::property(
+                Expr::name("Object"),
+                Expr::String("defineProperties".into()),
+            )
+        };
+        let mut args = a.vec_with_capacity(2);
+        args.push(self.expr(value)?.into());
+        let callee = match value {
+            Expr::Closure { .. } | Expr::Method { .. } => {
+                ensure!(overrides.is_empty(), "member descriptors on a non-class");
+                args.push(self.expr(&descriptors(name, length))?.into());
+                self.expr(&define())?
+            }
+            Expr::Class {
+                sendable_name: None,
+                methods,
+                ..
+            } => {
+                let class = Expr::name("__abc_class");
+                let fix = |target, name: &str, length| {
+                    ir::Statement::synthetic(Stmt::Expr(Expr::call(
+                        define(),
+                        vec![target, descriptors(name, length)],
+                    )))
+                };
+                let mut body = vec![fix(class.clone(), name, length)];
+                for item in overrides {
+                    let member = methods
+                        .get(item.member_index)
+                        .context("invalid class descriptor index")?;
+                    let owner = if member.is_static {
+                        class.clone()
+                    } else {
+                        Expr::property(class.clone(), Expr::String("prototype".into()))
+                    };
+                    let method = Expr::property(owner, Expr::String(member.key.clone()));
+                    body.push(fix(method, &item.name, item.length));
+                }
+                body.push(ir::Statement::synthetic(Stmt::Return(Some(class))));
+                self.expr(&Expr::Closure {
+                    flavor: ir::FunctionFlavor::Sync,
+                    params: vec!["__abc_class".into()],
+                    body,
+                    arrow: true,
+                })?
+            }
+            _ => bail!("unsupported native function descriptor target"),
+        };
+        Ok(a.expression_call(SPAN, callee, NONE, args, false))
+    }
+
     fn expr(&self, expr: &Expr) -> Result<Expression<'a>> {
         let a = self.ast;
         Ok(match expr {
@@ -742,7 +992,7 @@ impl<'a> Emitter<'a> {
                 a.expression_identifier(SPAN, a.ident(name))
             }
             Expr::LazyImportRead { binding } => {
-                ensure!(self.allow_lazy, "unsupported_lazy_module_requests");
+                ensure!(self.arkts, "unsupported_lazy_module_requests");
                 ensure!(
                     binding.phase == crate::metadata::RequestPhase::Lazy
                         && binding.imported.is_some(),
@@ -752,6 +1002,7 @@ impl<'a> Emitter<'a> {
                 self.check_name(name)?;
                 a.expression_identifier(SPAN, a.ident(name))
             }
+            Expr::GlobalObject => a.expression_identifier(SPAN, "globalThis"),
             Expr::This => a.expression_this(SPAN),
             Expr::Super => a.expression_super(SPAN),
             Expr::SuperForwardAllArgs => self.super_forward_all_args()?,
@@ -796,12 +1047,60 @@ impl<'a> Emitter<'a> {
                 }
             }
             Expr::Property { object, key } => self.member(object, key)?.into(),
+            Expr::DefineDataProperty {
+                object,
+                key,
+                value,
+                enumerable,
+            } => self.define_property(object, key, value, *enumerable)?,
             Expr::Call { callee, args } => {
                 a.expression_call(SPAN, self.expr(callee)?, NONE, self.arguments(args)?, false)
+            }
+            Expr::CallWithReceiver {
+                callee,
+                receiver,
+                args,
+            } => {
+                let apply = self.member(&Expr::name("Reflect"), &Expr::String("apply".into()))?;
+                let mut arguments = a.vec_with_capacity(3);
+                arguments.push(self.expr(callee)?.into());
+                arguments.push(self.expr(receiver)?.into());
+                arguments.push(self.array(args)?.into());
+                a.expression_call(SPAN, apply.into(), NONE, arguments, false)
+            }
+            Expr::SpreadArray(iterable) => {
+                let spread = a.array_expression_element_spread_element(SPAN, self.expr(iterable)?);
+                a.expression_array(SPAN, a.vec1(spread))
+            }
+            Expr::Apply {
+                callee,
+                receiver,
+                arguments,
+            } => {
+                let apply = self.member(&Expr::name("Reflect"), &Expr::String("apply".into()))?;
+                let mut args = a.vec_with_capacity(3);
+                args.push(self.expr(callee)?.into());
+                args.push(self.expr(receiver)?.into());
+                args.push(self.expr(arguments)?.into());
+                a.expression_call(SPAN, apply.into(), NONE, args, false)
+            }
+            Expr::ConstructWithArray { callee, arguments } => {
+                let construct =
+                    self.member(&Expr::name("Reflect"), &Expr::String("construct".into()))?;
+                let mut args = a.vec_with_capacity(2);
+                args.push(self.expr(callee)?.into());
+                args.push(self.expr(arguments)?.into());
+                a.expression_call(SPAN, construct.into(), NONE, args, false)
             }
             Expr::New { callee, args } => {
                 a.expression_new(SPAN, self.expr(callee)?, NONE, self.arguments(args)?)
             }
+            Expr::FunctionObject {
+                value,
+                name,
+                length,
+                member_overrides,
+            } => self.function_object(value, name, *length, member_overrides)?,
             Expr::Closure {
                 flavor,
                 params,
@@ -876,25 +1175,44 @@ impl<'a> Emitter<'a> {
                 .into()
             }
             Expr::Class {
+                sendable_name,
                 heritage,
                 constructor,
                 methods,
             } => {
+                let sendable = sendable_name.is_some();
+                let id = if let Some(name) = sendable_name {
+                    ensure!(
+                        self.arkts && heritage.is_none(),
+                        "unsupported_sendable_class: ArkTS output required for shared classes"
+                    );
+                    self.check_name(name)?;
+                    Some(a.binding_identifier(SPAN, a.ident(name)))
+                } else {
+                    None
+                };
                 let mut elements = a.vec_with_capacity(methods.len() + 1);
-                elements.push(self.class_method("constructor", false, constructor, true)?);
+                elements.push(self.class_method(
+                    "constructor",
+                    false,
+                    constructor,
+                    true,
+                    sendable,
+                )?);
                 for method in methods {
                     elements.push(self.class_method(
                         &method.key,
                         method.is_static,
                         &method.function,
                         false,
+                        sendable,
                     )?);
                 }
                 a.expression_class(
                     SPAN,
                     ClassType::ClassExpression,
                     a.vec(),
-                    None,
+                    id,
                     NONE,
                     heritage
                         .as_ref()
@@ -907,35 +1225,8 @@ impl<'a> Emitter<'a> {
                     false,
                 )
             }
-            Expr::Array(values) => {
-                let mut elements = a.vec_with_capacity(values.len());
-                for value in values {
-                    elements.push(self.expr(value)?.into());
-                }
-                a.expression_array(SPAN, elements)
-            }
-            Expr::Object(values) => {
-                let mut properties = a.vec_with_capacity(values.len());
-                for (key, value) in values {
-                    // __proto__ must remain a data property, including in readable output.
-                    let computed = !self.readable || key == "__proto__";
-                    let key = if !computed && is_identifier_name(key) {
-                        a.property_key_static_identifier(SPAN, a.str(key))
-                    } else {
-                        a.expression_string_literal(SPAN, a.str(key), None).into()
-                    };
-                    properties.push(a.object_property_kind_object_property(
-                        SPAN,
-                        PropertyKind::Init,
-                        key,
-                        self.expr(value)?,
-                        false,
-                        false,
-                        computed,
-                    ));
-                }
-                a.expression_object(SPAN, properties)
-            }
+            Expr::Array(values) => self.array(values)?,
+            Expr::Object(values) => self.object(values.iter().map(|(k, v)| (k.as_str(), v)))?,
         })
     }
 }
@@ -1006,7 +1297,7 @@ mod tests {
             let allocator = Allocator::default();
             let emitter = Emitter {
                 ast: AstBuilder::new(&allocator),
-                allow_lazy: false,
+                arkts: false,
                 readable: false,
                 names: Default::default(),
             };
@@ -1100,6 +1391,7 @@ mod tests {
         });
         assert!(source.contains("async"), "{source}");
         let expr = Expr::Class {
+            sendable_name: None,
             heritage: None,
             constructor: ir::ClassFunction {
                 flavor: ir::FunctionFlavor::Async,

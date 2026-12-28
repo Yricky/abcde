@@ -147,6 +147,7 @@ pub(crate) fn recover(
                             | "definefunc"
                             | "definemethod"
                             | "defineclasswithbuffer"
+                            | crate::sendable::DEFINE
                     )),
                 "unreachable_module_operation: no entry state"
             );
@@ -157,7 +158,7 @@ pub(crate) fn recover(
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
             if matches!(
                 name,
-                "definefunc" | "definemethod" | "defineclasswithbuffer"
+                "definefunc" | "definemethod" | "defineclasswithbuffer" | crate::sendable::DEFINE
             ) {
                 snapshot_cost = snapshot_cost.saturating_add(incoming.slots.len().max(1));
                 ensure!(
@@ -287,7 +288,9 @@ fn validate_body(body: &[Statement], slots: &BTreeSet<u32>) -> Result<()> {
                     }
                     visit(finally, depth + 1, names, found)?;
                 }
-                Stmt::While { body, .. } => visit(body, depth + 1, names, found)?,
+                Stmt::ForOf { body, .. } | Stmt::While { body, .. } => {
+                    visit(body, depth + 1, names, found)?
+                }
                 Stmt::Switch { cases, .. } => {
                     for (_, body) in cases {
                         visit(body, depth + 1, names, found)?;
@@ -333,6 +336,50 @@ impl ModuleFormat {
             Self::EcmaScript => "oxc_parse_and_semantic",
             Self::ArkTs => "oxc_projection_ark_imports_unchecked",
         }
+    }
+}
+
+/// Recovered initializer and module bindings, independent of an output dialect.
+/// The original function retains its bytecode CFG and terminal return.
+pub struct RecoveredModule {
+    pub record_name: String,
+    pub entry_method: u32,
+    pub metadata: ModuleRecord,
+    pub lowered: Lowered,
+}
+
+impl RecoveredModule {
+    /// The module body excludes the initializer's implicit terminal return.
+    pub fn body(&self) -> &[Statement] {
+        let body = &self.lowered.function.body;
+        match body.split_last() {
+            Some((
+                Statement {
+                    kind: Stmt::Return(None),
+                    ..
+                },
+                rest,
+            )) => rest,
+            _ => body,
+        }
+    }
+
+    pub fn emit(&self, format: ModuleFormat) -> Result<String> {
+        crate::emit::emit_module_with_format(
+            self.body(),
+            &self.lowered.imports,
+            &self.metadata,
+            format,
+        )
+    }
+
+    pub fn simplified_source(&self, format: ModuleFormat) -> Result<String> {
+        crate::emit::emit_simplified_module(
+            self.body(),
+            &self.lowered.imports,
+            &self.metadata,
+            format,
+        )
     }
 }
 
@@ -388,12 +435,32 @@ pub fn decompile_with_format(
     isa: &Isa,
     format: ModuleFormat,
 ) -> Result<DecompiledModule> {
+    let module = recover_inner(abc, record_name, isa, format == ModuleFormat::ArkTs)?;
+    let source = module.emit(format).context("ast_validation_failed")?;
+    Ok(DecompiledModule {
+        format,
+        source,
+        body: module.body().to_vec(),
+        record_name: module.record_name,
+        entry_method: module.entry_method,
+        metadata: module.metadata,
+        lowered: module.lowered,
+    })
+}
+
+/// Recover module IR without constructing an Oxc program or generating source.
+/// Lazy imports are retained. Choose an appropriate dialect when emitting.
+pub fn recover_module(abc: &Abc, record_name: &str, isa: &Isa) -> Result<RecoveredModule> {
+    recover_inner(abc, record_name, isa, true)
+}
+
+fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result<RecoveredModule> {
     check_record(abc, record_name)?;
     let metadata = abc
         .module_record(record_name)?
         .context("missing_module_record")?;
     ensure!(
-        format == ModuleFormat::ArkTs || !metadata.has_lazy_requests(),
+        arkts || !metadata.has_lazy_requests(),
         "unsupported_lazy_module_requests: select ArkTs output for import lazy declarations"
     );
     for entry in &metadata.imports {
@@ -450,7 +517,7 @@ pub fn decompile_with_format(
         slots: metadata.local_exports.iter().map(|e| e.slot).collect(),
         initialized: BTreeSet::new(),
     };
-    let mut lowered = crate::lower::lower_module(abc, entry, &instructions, isa, &state)?;
+    let mut lowered = crate::lower::lower_module(abc, entry, &instructions, isa, &state, arkts)?;
     lowered.diagnostics.extend(dependency_diagnostics);
     // Instantiation resolves every static import, including bindings never read
     // by bytecode. Dropping these would hide missing/ambiguous export errors.
@@ -472,26 +539,18 @@ pub fn decompile_with_format(
             lowered.imports.push(import);
         }
     }
-    let mut body = lowered.function.body.clone();
     ensure!(
         !lowered.state_machine,
         "unsupported_module_completion: initializer state machine"
     );
-    if matches!(body.last().map(|s| &s.kind), Some(Stmt::Return(None))) {
-        body.pop();
-    }
-    validate_body(&body, &state.slots)?;
-    let source = crate::emit::emit_module_with_format(&body, &lowered.imports, &metadata, format)
-        .context("ast_validation_failed")?;
-    Ok(DecompiledModule {
-        format,
-        source,
+    let module = RecoveredModule {
         record_name: record_name.into(),
         entry_method: entry.offset,
         metadata,
-        body,
         lowered,
-    })
+    };
+    validate_body(module.body(), &state.slots)?;
+    Ok(module)
 }
 
 #[cfg(test)]

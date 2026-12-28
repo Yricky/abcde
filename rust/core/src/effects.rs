@@ -37,6 +37,7 @@ pub fn effect(i: &Instruction) -> Effect {
     use Effect::*;
     match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
         "nop"
+        | "ldglobal"
         | "ldundefined"
         | "ldnull"
         | "ldtrue"
@@ -77,12 +78,15 @@ pub fn effect(i: &Instruction) -> Effect {
         | "getmodulenamespace"
         | "stmodulevar" => Pure,
         "defineclasswithbuffer"
+        | crate::sendable::DEFINE
         | "definegettersetterbyvalue"
         | "async.await"
         // Interpreter checks abrupt completion before SET_ACC. Specifier
         // string proof is separate; loading/rejection remains asynchronous.
         | "dynamicimport"
         | "throw"
+        | "getiterator"
+        | "throw.ifnotobject"
         | "throw.undefinedifhole"
         | "throw.undefinedifholewithname"
         | "throw.ifsupernotcorrectcall"
@@ -108,6 +112,9 @@ pub fn effect(i: &Instruction) -> Effect {
         | "definefieldbyname"
         | "callruntime.definefieldbyvalue"
         | "callruntime.definefieldbyindex"
+        | "apply"
+        | "newobjapply"
+        | "starrayspread"
         | "callarg0"
         | "callarg1"
         | "callargs2"
@@ -152,6 +159,7 @@ pub fn effect(i: &Instruction) -> Effect {
         | "callruntime.wideldlazymodulevar"
         | "ldexternalmodulevar"
         | "ldlocalmodulevar" => MayThrow,
+        op if crate::sendable::shared_import(op).is_some() => MayThrow,
         _ => Unproven,
     }
 }

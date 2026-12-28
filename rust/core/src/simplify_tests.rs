@@ -203,10 +203,13 @@ fn exception_scope_retains_register_prestate() {
         },
         ret(n(V0)),
     ]);
-    assert_eq!(simplify(&original), original);
-    compare(
+    let result = compare(
         original,
         "assert.equal(subject(()=>{throw Error('fail')}),1);assert.equal(subject(()=>5),5);",
+    );
+    assert!(
+        result.contains("return 1;") && !result.contains(ACC),
+        "{result}"
     );
 }
 #[test]
@@ -690,4 +693,403 @@ fn deferred_direct_eval_preserves_ancestor_temporaries() {
         ]),
         "assert.equal(subject(),7);",
     );
+}
+
+#[test]
+fn receiver_calls_fold_only_an_adjacent_matching_read() {
+    let invoke = |receiver| Expr::call_with_receiver(n(ACC), receiver, vec![call("arg1", vec![])]);
+    let original = body(vec![
+        assign(ACC, property(n("arg0"), "method")),
+        ret(invoke(n("arg0"))),
+    ]);
+    let result = compare(
+        original.clone(),
+        r#"
+        const log = [], marker = {};
+        const receiver = {get method() {
+            log.push('read');
+            return function(v) { log.push('call'); assert.equal(this, receiver); return v; };
+        }};
+        assert.equal(subject(receiver, () => { log.push('arg'); return 7; }), 7);
+        assert.deepEqual(log, ['read', 'arg', 'call']);
+        assert.throws(() => subject({get method(){throw marker}}, () => assert.fail()), e=>e===marker);
+    "#,
+    );
+    assert!(result.contains("arg0[\"method\"](arg1())"), "{result}");
+    let mut changed = original;
+    scope(&mut changed, &["arg0".into(), "arg1".into()]);
+    assert_eq!(changed.last().unwrap().offsets, vec![0, 1]);
+    let detached = compare(
+        body(vec![
+            assign(ACC, property(n("arg0"), "method")),
+            ret(invoke(n("arg2"))),
+        ]),
+        "const other={}; assert.equal(subject({method(){return this}},()=>1,other),other);",
+    );
+    assert!(detached.contains("Reflect"), "{detached}");
+}
+
+#[test]
+fn receiver_calls_keep_snapshot_for_capture_updates_and_live_callee() {
+    let invoke = || Expr::call_with_receiver(n(ACC), n("arg0"), vec![]);
+    let captured = compare(
+        body(vec![
+            assign(V0, closure(vec![assign("arg0", n("arg1"))])),
+            Stmt::Expr(call("arg2", vec![n(V0)])),
+            assign(ACC, property(n("arg0"), "method")),
+            ret(invoke()),
+        ]),
+        r#"
+        let change; const other={};
+        const obj={get method(){change(); return function(){return this}}};
+        assert.equal(subject(obj, other, f=>change=f), other);
+    "#,
+    );
+    assert!(captured.contains("Reflect"), "{captured}");
+    let updated = compare(
+        body(vec![
+            assign(
+                ACC,
+                Expr::property(
+                    n("arg0"),
+                    Expr::Update {
+                        op: "++".into(),
+                        value: Box::new(n("arg0")),
+                    },
+                ),
+            ),
+            ret(invoke()),
+        ]),
+        r#"
+        const obj={valueOf(){return 1},2:function(){'use strict';return this}};
+        assert.equal(subject(obj), 2);
+    "#,
+    );
+    assert!(updated.contains("Reflect"), "{updated}");
+    let live = compare(
+        body(vec![
+            assign(ACC, property(n("arg0"), "method")),
+            Stmt::Expr(invoke()),
+            ret(n(ACC)),
+        ]),
+        "const f=()=>42; assert.equal(subject({method:f}), f);",
+    );
+    assert!(live.contains("Reflect"), "{live}");
+}
+
+#[test]
+fn nonconstant_exception_snapshots_survive_inlining_and_overwrites() {
+    let result = compare(
+        body(vec![
+            assign(V0, call("arg0", vec![])),
+            Stmt::Try {
+                body: statements(vec![
+                    assign(V0, call("arg1", vec![])),
+                    assign(V0, property(n(V0), "value")),
+                    ret(n(V0)),
+                ]),
+                catch: Some(CatchClause {
+                    binding: "e".into(),
+                    body: statements(vec![ret(Expr::Array(vec![n(V0), n("e")]))]),
+                }),
+                finally: vec![],
+            },
+        ]),
+        r#"
+    const a={}, marker={}, b={get value(){throw marker}};
+    assert.deepEqual(subject(()=>a,()=>{throw marker}),[a,marker]);
+    assert.deepEqual(subject(()=>a,()=>b),[b,marker]);
+    assert.equal(subject(()=>a,()=>({value:42})),42);
+    "#,
+    );
+    assert!(result.contains("__abc_v0 = arg1()"), "{result}");
+}
+
+#[test]
+fn branch_join_agrees_on_constants_and_immutable_parameter_copies() {
+    for value in [num(19.), n("arg1")] {
+        let result = compare(
+            body(vec![
+                Stmt::If {
+                    condition: call("arg0", vec![]),
+                    then_body: statements(vec![assign(V0, value.clone())]),
+                    else_body: statements(vec![assign(V0, value)]),
+                },
+                ret(n(V0)),
+            ]),
+            r#"
+        let calls=0;
+        for (const flag of [true,false]) assert.equal(subject(()=>{calls++;return flag},19),19);
+        assert.equal(calls,2);
+        "#,
+        );
+        assert!(!result.contains(V0), "{result}");
+    }
+    compare(
+        body(vec![
+            Stmt::If {
+                condition: n("arg0"),
+                then_body: statements(vec![assign(V0, num(0.))]),
+                else_body: statements(vec![assign(V0, num(-0.))]),
+            },
+            ret(n(V0)),
+        ]),
+        "assert(Object.is(subject(true),0));assert(Object.is(subject(false),-0));",
+    );
+}
+
+#[test]
+fn loop_and_exception_uses_keep_reassigned_parameter_snapshots() {
+    compare(
+        body(vec![
+            assign(V0, n("arg0")),
+            Stmt::While {
+                condition: n("arg1"),
+                body: statements(vec![
+                    assign("arg0", num(8.)),
+                    assign("arg1", Expr::Bool(false)),
+                    Stmt::Continue,
+                ]),
+            },
+            Stmt::Try {
+                body: statements(vec![Stmt::Throw(n("arg0"))]),
+                catch: Some(CatchClause {
+                    binding: "err".into(),
+                    body: statements(vec![ret(Expr::Array(vec![n(V0), n("err")]))]),
+                }),
+                finally: vec![],
+            },
+        ]),
+        "assert.deepEqual(subject(3,true),[3,8]);assert.deepEqual(subject(3,false),[3,3]);",
+    );
+}
+
+#[test]
+fn nested_catch_keeps_old_value_when_second_operation_fails() {
+    compare(
+        body(vec![
+            assign(ACC, call("arg0", vec![])),
+            Stmt::Try {
+                body: statements(vec![Stmt::Try {
+                    body: statements(vec![assign(ACC, call("arg1", vec![])), ret(n(ACC))]),
+                    catch: Some(CatchClause {
+                        binding: "inner".into(),
+                        body: statements(vec![
+                            assign(ACC, call("arg2", vec![n("inner")])),
+                            ret(n(ACC)),
+                        ]),
+                    }),
+                    finally: vec![],
+                }]),
+                catch: Some(CatchClause {
+                    binding: "outer".into(),
+                    body: statements(vec![ret(Expr::Array(vec![n(ACC), n("outer")]))]),
+                }),
+                finally: vec![],
+            },
+        ]),
+        r#"
+    const e={},other={},v={};
+    assert.deepEqual(subject(()=>v,()=>{throw e},err=>{assert.equal(err,e);throw other}),[v,other]);
+    assert.equal(subject(()=>v,()=>{throw e},err=>err),e);
+    assert.equal(subject(()=>v,()=>other,()=>assert.fail()),other);
+    "#,
+    );
+}
+
+#[test]
+fn shared_arms_fold_into_short_circuit_without_repeating_observable_calls() {
+    for nested_then in [false, true] {
+        for shared_yes in [false, true] {
+            let a = statements(vec![ret(call("arg2", vec![num(1.)]))]);
+            let b = statements(vec![ret(num(2.))]);
+            let nested = statements(vec![
+                assign(ACC, call("arg1", vec![])),
+                Stmt::If {
+                    condition: n(ACC),
+                    then_body: if shared_yes { a.clone() } else { b.clone() },
+                    else_body: if shared_yes { b } else { a.clone() },
+                },
+            ]);
+            let result = compare(
+                body(vec![
+                    assign(ACC, call("arg0", vec![])),
+                    Stmt::If {
+                        condition: n(ACC),
+                        then_body: if nested_then {
+                            nested.clone()
+                        } else {
+                            a.clone()
+                        },
+                        else_body: if nested_then { a } else { nested },
+                    },
+                ]),
+                &format!(
+                    r#"
+for (const x of [false,true]) for(const y of [false,true]) {{
+    const log=[], marker={{}};
+    const test = fn => subject(()=>{{log.push(0);return x}},fn,v=>{{log.push(2);return v}});
+    const observe=x==={nested_then}, first=!observe || y==={shared_yes};
+    assert.equal(test(()=>{{log.push(1);return y}}),first?1:2);
+    assert.deepEqual(log,[0,...(observe?[1]:[]),...(first?[2]:[])]);
+    if(observe) assert.throws(()=>test(()=>{{throw marker}}),e=>e===marker);
+    else assert.equal(test(()=>{{throw marker}}),1);
+}}
+"#
+                ),
+            );
+            assert_eq!(result.matches("arg2(1)").count(), 1, "{result}");
+            assert!(
+                result.contains(if nested_then { "&&" } else { "||" }),
+                "{result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn branch_folding_keeps_signed_zero() {
+    let result = compare(
+        body(vec![Stmt::If {
+            condition: n("arg0"),
+            then_body: statements(vec![ret(num(-0.))]),
+            else_body: statements(vec![Stmt::If {
+                condition: n("arg1"),
+                then_body: statements(vec![ret(num(0.))]),
+                else_body: statements(vec![ret(num(1.))]),
+            }]),
+        }]),
+        "assert.ok(Object.is(subject(true,true),-0));assert.ok(Object.is(subject(false,true),0));assert.equal(subject(false,false),1);",
+    );
+    assert_eq!(result.matches("if (").count(), 2, "{result}");
+}
+
+fn define(object: &str, key: Expr, value: Expr) -> Stmt {
+    Stmt::Expr(Expr::DefineDataProperty {
+        object: Box::new(n(object)),
+        key: Box::new(key),
+        value: Box::new(value),
+        enumerable: true,
+    })
+}
+
+#[test]
+fn contiguous_data_slots_preserve_order_prototype_and_descriptor_flags() {
+    let original = body(vec![
+        assign(
+            V0,
+            Expr::Object(vec![("a".into(), Expr::Null), ("b".into(), num(1.))]),
+        ),
+        assign(ACC, call("arg0", vec![])),
+        define(V0, Expr::String("a".into()), n(ACC)),
+        define(V0, Expr::String("__proto__".into()), n("arg1")),
+        define(V0, Expr::String("c".into()), call("arg2", vec![])),
+        ret(n(V0)),
+    ]);
+    let source = compare(
+        original.clone(),
+        r#"
+const log=[],proto={};
+const obj=subject(()=>{log.push(1); return 10},proto,()=>{log.push(2); return 20});
+assert.deepEqual(log,[1,2]);assert.deepEqual(Object.keys(obj),['a','b','__proto__','c']);
+assert.deepEqual([obj.a,obj.b,obj.c],[10,1,20]);
+assert.equal(Object.getPrototypeOf(obj),Object.prototype);
+assert.deepEqual(Object.getOwnPropertyDescriptor(obj,'__proto__'),{value:proto,writable:true,enumerable:true,configurable:true});
+"#,
+    );
+    assert!(!source.contains("defineProperty"), "{source}");
+    let simple = simplify(&original);
+    assert_eq!(simple.len(), 1);
+    assert_eq!(
+        simple[0].offsets.iter().copied().collect::<BTreeSet<_>>(),
+        (0..6).collect()
+    );
+}
+
+#[test]
+fn throwing_initializer_keeps_partial_array_visible_to_handler() {
+    let protected = |catch_result: Expr| {
+        body(vec![Stmt::Try {
+            body: statements(vec![
+                assign(V0, Expr::Array(vec![])),
+                define(V0, num(0.), n("arg0")),
+                assign(ACC, call("arg1", vec![])),
+                define(V0, num(1.), n(ACC)),
+                ret(n(V0)),
+            ]),
+            catch: Some(CatchClause {
+                binding: "err".into(),
+                body: statements(vec![ret(catch_result)]),
+            }),
+            finally: vec![],
+        }])
+    };
+    let visible = compare(
+        protected(n(V0)),
+        r#"
+const marker={};
+assert.deepEqual(subject(marker,()=>3),[marker,3]);
+assert.deepEqual(subject(marker,()=>{throw 42}),[marker]);
+"#,
+    );
+    assert!(visible.contains("defineProperty"), "{visible}");
+    let private = compare(
+        protected(n("err")),
+        r#"
+const marker={};
+assert.deepEqual(subject(marker,()=>3),[marker,3]);
+assert.equal(subject(marker,()=>{throw 42}),42);
+"#,
+    );
+    assert!(!private.contains("defineProperty"), "{private}");
+}
+
+#[test]
+fn aggregate_guards_keep_holes_self_references_setters_and_dynamic_keys() {
+    let source = compare(
+        body(vec![
+            assign(V0, Expr::Array(vec![])),
+            define(V0, num(1.), n(V0)),
+            define(V0, n("arg0"), n("arg1")),
+            ret(n(V0)),
+        ]),
+        r#"
+let calls=0;const a=subject({[Symbol.toPrimitive](){calls++;return '0'}},'value');
+assert.equal(a[0],'value');assert.equal(a[1],a);assert.equal(calls,1);
+const b=subject('prop',5);assert(!(0 in b));assert.equal(b.prop,5);
+"#,
+    );
+    assert_eq!(source.matches("defineProperty").count(), 2);
+    compare(
+        body(vec![
+            assign(V0, Expr::Object(vec![])),
+            Stmt::Assign {
+                target: property(n(V0), "absent"),
+                value: n("arg0"),
+            },
+            ret(n(V0)),
+        ]),
+        r#"
+let calls=0;
+Object.defineProperty(Object.prototype,'absent',{set(v){calls++;assert.equal(v,1)},configurable:true});
+try{const obj=subject(1);assert.equal(calls,1);assert(!Object.hasOwn(obj,'absent'))}finally{delete Object.prototype.absent}
+"#,
+    );
+    let source = compare(
+        body(vec![
+            assign(
+                V0,
+                Expr::Object(vec![
+                    ("early".into(), Expr::Null),
+                    ("late".into(), call("arg1", vec![])),
+                ]),
+            ),
+            define(V0, Expr::String("early".into()), call("arg0", vec![])),
+            ret(n(V0)),
+        ]),
+        r#"
+const log=[];subject(()=>log.push('early'),()=>log.push('late'));assert.deepEqual(log,['late','early']);
+"#,
+    );
+    assert!(source.contains("defineProperty"), "{source}");
 }

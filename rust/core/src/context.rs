@@ -110,6 +110,9 @@ pub struct ContextIndex {
     pub methods: Vec<MethodFact>,
     pub records: Vec<RecordFact>,
     pub creations: Vec<CreationFact>,
+    pub sendable_classes: Vec<crate::sendable::SendableClass>,
+    #[serde(skip)]
+    shared_budget: usize,
     pub contexts: Vec<ContextFact>,
     pub diagnostics: Vec<Diagnostic>,
     pub truncated: bool,
@@ -227,10 +230,66 @@ impl ContextIndex {
     }
     fn scan(&mut self, abc: &Abc, owner: &Method, instructions: &[Instruction]) {
         for i in instructions {
+            if i.name == crate::sendable::DEFINE {
+                match crate::sendable::decode(abc, owner, i) {
+                    Ok(class) => {
+                        let Some(remaining) =
+                            self.shared_budget.checked_sub(class.structural_cost())
+                        else {
+                            self.truncated = true;
+                            self.structural_truncated = true;
+                            continue;
+                        };
+                        self.shared_budget = remaining;
+                        self.edge(
+                            abc,
+                            owner,
+                            i,
+                            CreationReference {
+                                target: Some(class.constructor),
+                                reference: i.operand(1).ok().and_then(|n| u32::try_from(n).ok()),
+                                role: "constructor",
+                                member: None,
+                                proven: true,
+                            },
+                        );
+                        for (index, member) in class.members.iter().enumerate() {
+                            self.edge(
+                                abc,
+                                owner,
+                                i,
+                                CreationReference {
+                                    target: Some(member.method),
+                                    reference: None,
+                                    role: if member.is_static {
+                                        "static_method"
+                                    } else {
+                                        "instance_method"
+                                    },
+                                    member: Some((
+                                        index * 3 + 1,
+                                        Some(Literal::String(member.key.clone())),
+                                        member.kind,
+                                    )),
+                                    proven: true,
+                                },
+                            );
+                        }
+                        self.sendable_classes.push(class);
+                        continue;
+                    }
+                    // Keep unproven direct/literal references available below.
+                    Err(error) => self.diagnostic(
+                        Some(owner.offset),
+                        None,
+                        format!("invalid_sendable_class at 0x{:x}: {error:#}", i.offset),
+                    ),
+                }
+            }
             let ordinary_class = i.name == "defineclasswithbuffer";
             let class = ordinary_class
                 || i.name.ends_with(".defineclasswithbuffer")
-                || i.name == "callruntime.definesendableclass";
+                || i.name == crate::sendable::DEFINE;
             if let Some(op) = i.operands.iter().find(|o| o.kind == OperandKind::MethodId) {
                 let reference = u32::try_from(op.value).ok();
                 let target = reference.and_then(|r| abc.resolve_id(owner, r).ok());
@@ -285,16 +344,20 @@ impl ContextIndex {
                 None
             };
             let layout_valid = layout_count.is_some()
-                && values[..values.len() - 1].chunks_exact(3).all(|t| {
-                    matches!(
-                        t,
-                        [
-                            Literal::String(_),
-                            Literal::Method { .. },
-                            Literal::MethodAffiliate(_)
-                        ]
-                    )
-                });
+                && values[..values.len() - 1]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|t| {
+                        matches!(
+                            t,
+                            [
+                                Literal::String(_),
+                                Literal::Method { .. },
+                                Literal::MethodAffiliate(_)
+                            ]
+                        )
+                    });
             if ordinary_class && !layout_valid {
                 self.diagnostic(
                     Some(owner.offset),
@@ -357,6 +420,8 @@ impl ContextIndex {
             methods: vec![],
             records: vec![],
             creations: vec![],
+            sendable_classes: vec![],
+            shared_budget: 1_000_000,
             contexts: vec![],
             diagnostics: vec![],
             truncated: false,

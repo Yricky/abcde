@@ -338,6 +338,7 @@ fn relevant(name: &str) -> bool {
             | "definefunc"
             | "definemethod"
             | "defineclasswithbuffer"
+            | crate::sendable::DEFINE
             | "newlexenv"
             | "newlexenvwithname"
             | "poplexenv"
@@ -517,7 +518,7 @@ pub(crate) fn recover_with_capture_layout(
                         && (values.len() - 1).is_multiple_of(2),
                     "invalid_scope_names: expected header and name/slot pairs"
                 );
-                for pair in values[1..].chunks_exact(2) {
+                for pair in values[1..].as_chunks::<2>().0 {
                     let (Literal::String(name), Literal::Integer(slot)) = (&pair[0], &pair[1])
                     else {
                         bail!("invalid_scope_names: expected string/integer pair");
@@ -879,8 +880,12 @@ fn step(
                 Some(vec![])
             });
         }
-        "defineclasswithbuffer" => {
+        "defineclasswithbuffer" | crate::sendable::DEFINE => {
             let base = u32::try_from(i.operands.last().context("class base register")?.value)?;
+            ensure!(
+                !validate || name != crate::sendable::DEFINE || state.register(base) == BASE_HOLE,
+                "unsupported_sendable_class: shared-class heritage requires explicit Hole"
+            );
             ensure!(
                 !validate || matches!(state.register(base), BASE_HOLE | VALUE),
                 "unsupported_class_heritage: base must be a proven public value or explicit Hole sentinel"

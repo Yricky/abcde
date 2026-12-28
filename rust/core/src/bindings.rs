@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 pub struct BindingOrigin {
     pub owner_method: u32,
     pub instruction_offset: u32,
+    pub opcode: String,
     pub module_slot: u32,
     pub original_local_name: Option<String>,
     pub import: Import,
@@ -31,7 +32,7 @@ pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Resu
         method.code.as_ref().context("no code")?,
         instructions,
     )?;
-    recover_with_layout(abc, method, instructions, &layout)
+    recover_with_layout(abc, method, instructions, &layout, false)
 }
 
 pub(crate) fn recover_with_layout(
@@ -39,12 +40,18 @@ pub(crate) fn recover_with_layout(
     method: &Method,
     instructions: &[Instruction],
     layout: &crate::exception::ExceptionLayout,
+    sendable: bool,
 ) -> Result<Recovery> {
     let mut result = Recovery::default();
     let mut module: Option<ModuleRecord> = None;
     let mut buffers = BTreeMap::new();
     for (instruction_index, i) in instructions.iter().enumerate() {
         let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+        let name = match (sendable, crate::sendable::shared_import(name)) {
+            (true, Some(RequestPhase::Eager)) => "ldexternalmodulevar",
+            (true, Some(RequestPhase::Lazy)) => "callruntime.ldlazymodulevar",
+            _ => name,
+        };
         let expression = match name {
             "createobjectwithbuffer" | "createarraywithbuffer" => {
                 let operand = i
@@ -157,6 +164,7 @@ pub(crate) fn recover_with_layout(
                 result.origins.push(BindingOrigin {
                     owner_method: method.offset,
                     instruction_offset: i.offset,
+                    opcode: i.name.clone(),
                     module_slot: slot,
                     original_local_name: original_name,
                     import,
@@ -212,85 +220,25 @@ pub(crate) fn exception_tdz_timing(
                     // Frame-local register writes cannot be seen after unwind.
                     return true;
                 };
-                let Some(start) = instructions.iter().position(|i| i.offset == handler) else {
-                    return false;
-                };
-                // O2 commonly saves the import in a temporary before its guard.
-                // Prove that the handler cannot observe those copies, including
-                // through a later throw, before moving the TDZ throw to the load.
-                // Branching handlers require a separate dataflow proof.
-                for i in instructions[start..].iter().take(4096) {
-                    let effect = crate::effects::effect(i);
-                    if crate::cfg::is_jump(&i.name)
-                        || effect == crate::effects::Effect::Unproven
-                        // A propagated throw discards this frame, so its local
-                        // copies cannot be observed. A second local handler
-                        // needs a separate proof for its exceptional prestate.
-                        || (effect == crate::effects::Effect::MayThrow
-                            && layout.dispatch(i.offset) != crate::exception::Dispatch::Propagate)
-                        || range_observes(i, &modified)
-                    {
-                        return false;
-                    }
-                    let writes_first = matches!(i.name.as_str(), "sta" | "mov");
-                    if i.operands.iter().enumerate().any(|(index, operand)| {
-                        operand.kind == OperandKind::Register
-                            && !(writes_first && index == 0)
-                            && modified.contains(&operand.value)
-                    }) {
-                        return false;
-                    }
-                    if writes_first {
-                        let Ok(register) = i.operand(0) else {
-                            return false;
-                        };
-                        modified.remove(&register);
-                    }
-                    if modified.is_empty()
-                        || matches!(i.name.as_str(), "return" | "returnundefined" | "throw")
-                    {
-                        return true;
-                    }
-                }
-                return false;
+                // A copied Hole or a prior temporary can be observed on
+                // *either* branch and through nested exception dispatch.
+                return modified.len() <= 32
+                    && modified.into_iter().all(|register| {
+                        crate::flow::dead_before_read(
+                            instructions,
+                            layout,
+                            handler,
+                            register,
+                            None,
+                            65536,
+                        )
+                        .unwrap_or(false)
+                    });
             }
             _ => return false,
         }
     }
     false
-}
-
-// Known call/new ranges only read their register operands. The start register
-// alone is not enough: prove that none of the skipped TDZ copies is any actual
-// argument or explicit receiver. Unknown or malformed ranges stay barriers.
-fn range_observes(i: &Instruction, modified: &std::collections::BTreeSet<i64>) -> bool {
-    let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-    if !name.contains("range") {
-        return false;
-    }
-    if !matches!(
-        name,
-        "callrange" | "callthisrange" | "newobjrange" | "supercallthisrange"
-    ) {
-        return true;
-    }
-    let Ok(count) = i.operand(usize::from(!i.name.starts_with("wide."))) else {
-        return true;
-    };
-    let Some(start) = i.operands.last().map(|o| o.value) else {
-        return true;
-    };
-    let Some(end) = count
-        .checked_add(i64::from(name == "callthisrange"))
-        .and_then(|count| start.checked_add(count))
-    else {
-        return true;
-    };
-    count < 0
-        || start < 0
-        || end < start
-        || end > 65536
-        || modified.range(start..end).next().is_some()
 }
 
 /// Ark may load Hole and only throw at the subsequent explicit check. An ES
@@ -343,7 +291,7 @@ fn object(values: &[Literal]) -> Result<Expr> {
         "invalid_object_buffer: expected key/value pairs"
     );
     let mut properties = Vec::with_capacity(values.len() / 2);
-    for pair in values.chunks_exact(2) {
+    for pair in values.as_chunks::<2>().0 {
         // Ark separates numeric elements from named properties; scalar string keys
         // reproduce ordinary own-data-property creation, including __proto__.
         let Literal::String(key) = &pair[0] else {
@@ -382,6 +330,12 @@ mod tdz_range_tests {
                 })
                 .collect(),
         }
+    }
+
+    fn range_observes(i: &Instruction, modified: &std::collections::BTreeSet<i64>) -> bool {
+        modified
+            .iter()
+            .any(|&r| crate::flow::reads_register(i, r, 65536).unwrap_or(true))
     }
 
     #[test]

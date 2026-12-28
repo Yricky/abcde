@@ -1,12 +1,18 @@
 //! Conservative readable-source transforms on a clone of the recovered IR.
 //!
 //! Only declared, uncaptured VM temporaries participate in propagation/DCE.
-//! Control-flow joins reset forward facts; loops keep every temporary live at
-//! their boundaries. Scopes containing try/catch/finally retain their dataflow
-//! until exceptional liveness is implemented. Nested functions are independent.
+//! Straight-line scopes use a reverse scan. Structured scopes use reaching
+//! definitions and separate normal/exceptional liveness. Nested functions
+//! are processed independently. Direct eval and finally remain barriers.
+mod aggregate;
+mod branches;
+mod flow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{Expr, Statement, Stmt};
+use crate::ir::{
+    Expr, Statement, Stmt,
+    visit::{children as children_ref, children_mut as children},
+};
 type Names = BTreeSet<String>;
 
 pub fn simplify(body: &[Statement]) -> Vec<Statement> {
@@ -29,43 +35,6 @@ fn temporary(name: &str) -> bool {
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// Visit only expressions evaluated in this scope, never deferred function bodies.
-fn children(e: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
-    match e {
-        Expr::Await(v)
-        | Expr::DynamicImport(v)
-        | Expr::Unary { value: v, .. }
-        | Expr::Update { value: v, .. } => visit(v),
-        Expr::Binary { left, right, .. } => {
-            visit(left);
-            visit(right);
-        }
-        Expr::Property { object, key } => {
-            visit(object);
-            visit(key);
-        }
-        Expr::Call { callee, args } | Expr::New { callee, args } => {
-            visit(callee);
-            for v in args {
-                visit(v);
-            }
-        }
-        Expr::Class {
-            heritage: Some(v), ..
-        } => visit(v),
-        Expr::Array(values) => {
-            for v in values {
-                visit(v);
-            }
-        }
-        Expr::Object(values) => {
-            for (_, v) in values {
-                visit(v);
-            }
-        }
-        _ => {}
-    }
-}
 fn expressions(s: &mut Stmt, visit: &mut impl FnMut(&mut Expr)) {
     match s {
         Stmt::Let { value: Some(v), .. }
@@ -77,7 +46,10 @@ fn expressions(s: &mut Stmt, visit: &mut impl FnMut(&mut Expr)) {
             visit(value);
         }
         Stmt::If { condition, .. } | Stmt::While { condition, .. } => visit(condition),
-        Stmt::Switch { value, .. } => visit(value),
+        Stmt::ForOf {
+            iterable: value, ..
+        }
+        | Stmt::Switch { value, .. } => visit(value),
         _ => {}
     }
 }
@@ -102,7 +74,7 @@ fn bodies(s: &mut Stmt, visit: &mut impl FnMut(&mut Vec<Statement>)) {
             }
             visit(finally);
         }
-        Stmt::While { body, .. } => visit(body),
+        Stmt::ForOf { body, .. } | Stmt::While { body, .. } => visit(body),
         Stmt::Switch { cases, .. } => {
             for (_, body) in cases {
                 visit(body);
@@ -136,6 +108,10 @@ fn declaration_counts(body: &[Statement], counts: &mut BTreeMap<String, usize>) 
                     declaration_counts(&c.body, counts);
                 }
                 declaration_counts(finally, counts);
+            }
+            Stmt::ForOf { binding, body, .. } => {
+                *counts.entry(binding.clone()).or_default() += 1;
+                declaration_counts(body, counts);
             }
             Stmt::While { body, .. } => declaration_counts(body, counts),
             Stmt::Switch { cases, .. } => {
@@ -177,6 +153,7 @@ fn read(e: &Expr, names: &mut Names) {
             heritage,
             constructor,
             methods,
+            ..
         } => {
             if let Some(v) = heritage {
                 read(v, names);
@@ -186,35 +163,7 @@ fn read(e: &Expr, names: &mut Names) {
                 names.extend(free(&m.function.body, &m.function.params));
             }
         }
-        Expr::Await(v)
-        | Expr::DynamicImport(v)
-        | Expr::Unary { value: v, .. }
-        | Expr::Update { value: v, .. } => read(v, names),
-        Expr::Binary { left, right, .. } => {
-            read(left, names);
-            read(right, names);
-        }
-        Expr::Property { object, key } => {
-            read(object, names);
-            read(key, names);
-        }
-        Expr::Call { callee, args } | Expr::New { callee, args } => {
-            read(callee, names);
-            for v in args {
-                read(v, names);
-            }
-        }
-        Expr::Array(values) => {
-            for v in values {
-                read(v, names);
-            }
-        }
-        Expr::Object(values) => {
-            for (_, v) in values {
-                read(v, names);
-            }
-        }
-        _ => {}
+        _ => children_ref(e, &mut |child| read(child, names)),
     }
 }
 fn read_stmt(s: &Stmt, names: &mut Names) {
@@ -238,7 +187,12 @@ fn read_stmt(s: &Stmt, names: &mut Names) {
             read_body(then_body, names);
             read_body(else_body, names);
         }
-        Stmt::While { condition, body } => {
+        Stmt::ForOf {
+            iterable: condition,
+            body,
+            ..
+        }
+        | Stmt::While { condition, body } => {
             read(condition, names);
             read_body(body, names);
         }
@@ -293,7 +247,7 @@ fn nested(e: &mut Expr, captured: &mut Names) {
 fn prepare(body: &mut Vec<Statement>, captured: &mut Names) -> bool {
     let mut protected = false;
     for s in body {
-        protected |= matches!(s.kind, Stmt::Try { .. });
+        protected |= matches!(&s.kind, Stmt::Try { finally, .. } if !finally.is_empty());
         expressions(&mut s.kind, &mut |e| {
             protected |= direct_eval(e);
             nested(e, captured);
@@ -336,12 +290,26 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
             .filter(|n| !captured.contains(*n) && !counts.contains_key(*n))
             .cloned(),
     );
-    // Two bounded rounds expose chains after copy propagation and adjacent folds.
-    // Individual passes are linear in statement count (apart from small name sets).
-    for _ in 0..2 {
+    // Snapshot facts expire after every structural rewrite.
+    let structured = body.iter().any(|s| {
+        matches!(
+            s.kind,
+            Stmt::Try { .. }
+                | Stmt::If { .. }
+                | Stmt::Switch { .. }
+                | Stmt::While { .. }
+                | Stmt::ForOf { .. }
+        )
+    });
+    for _ in 0..if structured { 3 } else { 2 } {
         save_acc_to_register(body, &eligible);
         forward(body, &eligible, &atoms);
-        backward(body, Names::new(), &eligible, &atoms);
+        if structured {
+            flow::optimize(body, params, &eligible, &atoms);
+        } else {
+            backward(body, &eligible, &atoms);
+        }
+        discard_intrinsic_reads(body, &eligible);
     }
     let mut used = Names::new();
     read_body(body, &mut used);
@@ -366,7 +334,7 @@ fn written(body: &[Statement], names: &mut Names) {
                 written(then_body, names);
                 written(else_body, names);
             }
-            Stmt::While { body, .. } => written(body, names),
+            Stmt::ForOf { body, .. } | Stmt::While { body, .. } => written(body, names),
             Stmt::Switch { cases, .. } => {
                 for (_, b) in cases {
                     written(b, names);
@@ -389,16 +357,27 @@ fn written(body: &[Statement], names: &mut Names) {
 }
 fn retain_declarations(body: &mut Vec<Statement>, eligible: &Names, used: &Names) {
     // Writes retained solely for their effect were converted to expression statements.
-    body.retain(|s| !matches!(&s.kind, Stmt::Let { name, value: None } if eligible.contains(name) && !used.contains(name)));
-    for s in body {
-        bodies(&mut s.kind, &mut |b| retain_declarations(b, eligible, used));
-    }
+    // Dead stores at the start of the method can deposit their PCs on a
+    // synthetic declaration. Transfer them before removing the declaration.
+    let mut pending = Vec::new();
+    body.retain_mut(|s| {
+        if matches!(&s.kind, Stmt::Let { name, value: None } if eligible.contains(name) && !used.contains(name)) {
+            pending.append(&mut s.offsets);
+            false
+        } else {
+            if !pending.is_empty() {
+                s.offsets.splice(..0, pending.drain(..));
+            }
+            true
+        }
+    });
 }
 fn atom(e: &Expr, locals: &Names) -> bool {
     matches!(
         e,
-        Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_)
-    ) || matches!(e, Expr::Name(n) if locals.contains(n))
+        Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::Number(_)
+    ) || matches!(e, Expr::String(s) if s.len() <= 256)
+        || matches!(e, Expr::Name(n) if locals.contains(n))
 }
 fn boolean(e: &Expr, known: &Names) -> bool {
     matches!(e, Expr::Bool(_))
@@ -472,44 +451,6 @@ fn rewrite_value_context(e: &mut Expr, aliases: &BTreeMap<String, Expr>, bools: 
         *e = original;
     }
 }
-fn children_ref(e: &Expr, visit: &mut impl FnMut(&Expr)) {
-    match e {
-        Expr::Await(v)
-        | Expr::DynamicImport(v)
-        | Expr::Unary { value: v, .. }
-        | Expr::Update { value: v, .. } => visit(v),
-        Expr::Binary { left, right, .. } => {
-            visit(left);
-            visit(right);
-        }
-        Expr::Property { object, key } => {
-            visit(object);
-            visit(key);
-        }
-        Expr::Call { callee, args } | Expr::New { callee, args } => {
-            visit(callee);
-            for v in args {
-                visit(v);
-            }
-        }
-        Expr::Class {
-            heritage: Some(v), ..
-        } => visit(v),
-        Expr::Array(values) => {
-            for v in values {
-                visit(v);
-            }
-        }
-        Expr::Object(values) => {
-            for (_, v) in values {
-                visit(v);
-            }
-        }
-        _ => {}
-    }
-}
-// A direct eval in a deferred child can observe every enclosing lexical scope.
-// Preserve ancestor temporaries too, even when the eval string names no IR name.
 pub(crate) fn direct_eval_body(body: &[Statement]) -> bool {
     body.iter().any(|s| match &s.kind {
         Stmt::Let { value: Some(v), .. }
@@ -522,7 +463,12 @@ pub(crate) fn direct_eval_body(body: &[Statement]) -> bool {
             then_body,
             else_body,
         } => direct_eval(condition) || direct_eval_body(then_body) || direct_eval_body(else_body),
-        Stmt::While { condition, body } => direct_eval(condition) || direct_eval_body(body),
+        Stmt::ForOf {
+            iterable: condition,
+            body,
+            ..
+        }
+        | Stmt::While { condition, body } => direct_eval(condition) || direct_eval_body(body),
         Stmt::Switch { value, cases } => {
             direct_eval(value) || cases.iter().any(|(_, b)| direct_eval_body(b))
         }
@@ -572,6 +518,9 @@ fn invalidate(n: &str, aliases: &mut BTreeMap<String, Expr>, bools: &mut Names) 
 fn save_acc_to_register(body: &mut [Statement], eligible: &Names) {
     for index in 1..body.len() {
         let (before, after) = body.split_at_mut(index);
+        if before[index - 1].owner_method != after[0].owner_method {
+            continue;
+        }
         let (
             Stmt::Assign {
                 target: Expr::Name(acc),
@@ -604,6 +553,67 @@ fn save_acc_to_register(body: &mut [Statement], eligible: &Names) {
         bodies(&mut s.kind, &mut |b| save_acc_to_register(b, eligible));
     }
 }
+/// An iteration binding is initialized only inside its loop. Never propagate
+/// it to the iterable expression, a sibling scope, or a post-loop statement.
+fn loop_atoms(binding: &str, body: &[Statement], atoms: &Names) -> Names {
+    let mut scoped = atoms.clone();
+    let mut counts = BTreeMap::new();
+    declaration_counts(body, &mut counts);
+    if !counts.contains_key(binding) {
+        scoped.insert(binding.to_owned());
+    }
+    scoped
+}
+
+/// Drop only unused reads of intrinsic, own data properties immediately
+/// following the creation of a native array or class. A property on an
+/// unknown value can be a getter or a proxy trap and remains observable.
+fn discard_intrinsic_reads(body: &mut Vec<Statement>, eligible: &Names) {
+    let mut out: Vec<Statement> = Vec::with_capacity(body.len());
+    for mut stmt in body.drain(..) {
+        bodies(&mut stmt.kind, &mut |b| {
+            discard_intrinsic_reads(b, eligible)
+        });
+        if let Stmt::Expr(Expr::Property { object, key }) = &stmt.kind
+            && let (Expr::Name(receiver), Expr::String(key)) = (object.as_ref(), key.as_ref())
+            && eligible.contains(receiver)
+            && let Some(previous) = out.last_mut()
+            && previous.owner_method == stmt.owner_method
+            && let Stmt::Assign {
+                target: Expr::Name(target),
+                value,
+            } = &previous.kind
+            && target == receiver
+        {
+            let native = match value {
+                Expr::Array(_) | Expr::SpreadArray(_) => key == "length",
+                Expr::Class {
+                    sendable_name: None,
+                    ..
+                } => key == "prototype",
+                Expr::FunctionObject { value, .. }
+                    if matches!(
+                        value.as_ref(),
+                        Expr::Class {
+                            sendable_name: None,
+                            ..
+                        }
+                    ) =>
+                {
+                    key == "prototype"
+                }
+                _ => false,
+            };
+            if native {
+                previous.offsets.append(&mut stmt.offsets);
+                continue;
+            }
+        }
+        out.push(stmt);
+    }
+    *body = out;
+}
+
 fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
     let mut aliases = BTreeMap::new();
     let mut bools = Names::new();
@@ -651,6 +661,7 @@ fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
                 }
             }
             Stmt::If { .. }
+            | Stmt::ForOf { .. }
             | Stmt::While { .. }
             | Stmt::Switch { .. }
             | Stmt::Try { .. }
@@ -663,11 +674,16 @@ fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
             }
             _ => {}
         }
-        bodies(&mut s.kind, &mut |b| forward(b, eligible, atoms));
+        if let Stmt::ForOf { binding, body, .. } = &mut s.kind {
+            let scoped = loop_atoms(binding, body, atoms);
+            forward(body, eligible, &scoped);
+        } else {
+            bodies(&mut s.kind, &mut |b| forward(b, eligible, atoms));
+        }
     }
 }
 fn discardable(e: &Expr, atoms: &Names) -> bool {
-    if atom(e, atoms) {
+    if atom(e, atoms) || matches!(e, Expr::String(_)) {
         return true;
     }
     match e {
@@ -685,7 +701,12 @@ fn discardable(e: &Expr, atoms: &Names) -> bool {
 fn named_definition(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::Closure { .. } | Expr::Class { .. } | Expr::Method { .. }
+        Expr::Closure { .. }
+            | Expr::Class {
+                sendable_name: None,
+                ..
+            }
+            | Expr::Method { .. }
     )
 }
 
@@ -700,6 +721,7 @@ fn first_use(e: &mut Expr, name: &str, value: &Expr) -> bool {
         Expr::Unary { value: v, op } if op != "delete" && op != "typeof" => {
             first_use(v, name, value)
         }
+        Expr::SpreadArray(v) => first_use(v, name, value),
         Expr::Binary { left, .. } => first_use(left, name, value),
         Expr::Property { object, .. } => first_use(object, name, value),
         Expr::Call { callee, .. }
@@ -720,7 +742,39 @@ fn occurrences(e: &Expr, name: &str) -> usize {
     children_ref(e, &mut |v| count += occurrences(v, name));
     count
 }
-fn fold(previous: &Statement, next: &mut Statement, live_after: &Names, eligible: &Names) -> bool {
+// Only an immediately preceding property read may be folded. An uncaptured
+// local cannot be rebound by the key coercion or getter. An explicit update
+// in the key could still change the receiver before the call.
+fn recover_receiver_call(next: &mut Expr, temp: &str, value: &Expr, atoms: &Names) -> bool {
+    let Expr::CallWithReceiver {
+        callee,
+        receiver,
+        args,
+    } = next
+    else {
+        return false;
+    };
+    let Expr::Property { object, key } = value else {
+        return false;
+    };
+    if !matches!(callee.as_ref(), Expr::Name(n) if n == temp)
+        || !matches!((object.as_ref(), receiver.as_ref()),
+            (Expr::Name(a), Expr::Name(b)) if a == b && atoms.contains(a))
+        || has_update(key)
+    {
+        return false;
+    }
+    *next = Expr::call(value.clone(), std::mem::take(args));
+    true
+}
+
+fn fold(
+    previous: &Statement,
+    next: &mut Statement,
+    live_after: &Names,
+    eligible: &Names,
+    atoms: &Names,
+) -> bool {
     let Stmt::Assign {
         target: Expr::Name(n),
         value,
@@ -730,13 +784,29 @@ fn fold(previous: &Statement, next: &mut Statement, live_after: &Names, eligible
     };
     let overwrites = matches!(&next.kind, Stmt::Assign { target: Expr::Name(t), .. } if t == n);
     let exits = matches!(next.kind, Stmt::Return(_) | Stmt::Throw(_));
-    if !eligible.contains(n)
+    if previous.owner_method != next.owner_method
+        || !eligible.contains(n)
         || (live_after.contains(n) && !overwrites && !exits)
         || named_definition(value)
     {
         return false;
     }
+    // Reading a known local and a constant key cannot throw or run user
+    // code. Move the preceding RHS past those two reads only when the
+    // receiver cannot be the temporary being consumed or an updated name.
+    let stable_receiver = |object: &Expr, key: &Expr| {
+        matches!(object, Expr::Name(t) if t != n && atoms.contains(t))
+            && matches!(key, Expr::Number(_) | Expr::String(_))
+            && !has_update(value)
+    };
     let next_value = match &mut next.kind {
+        Stmt::Expr(Expr::DefineDataProperty {
+            object, key, value, ..
+        }) if stable_receiver(object, key) => value.as_mut(),
+        Stmt::Assign {
+            target: Expr::Property { object, key },
+            value,
+        } if stable_receiver(object, key) => value,
         Stmt::Assign {
             target: Expr::Name(_),
             value,
@@ -746,6 +816,12 @@ fn fold(previous: &Statement, next: &mut Statement, live_after: &Names, eligible
         }
         | Stmt::Return(Some(value))
         | Stmt::Throw(value)
+        | Stmt::If {
+            condition: value, ..
+        }
+        | Stmt::ForOf {
+            iterable: value, ..
+        }
         | Stmt::Expr(value) => value,
         _ => return false,
     };
@@ -755,14 +831,15 @@ fn fold(previous: &Statement, next: &mut Statement, live_after: &Names, eligible
     {
         return false;
     }
-    if first_use(next_value, n, value) {
+    if recover_receiver_call(next_value, n, value, atoms) || first_use(next_value, n, value) {
         next.offsets.splice(0..0, previous.offsets.iter().copied());
         true
     } else {
         false
     }
 }
-fn backward(body: &mut Vec<Statement>, mut live: Names, eligible: &Names, atoms: &Names) -> Names {
+fn backward(body: &mut Vec<Statement>, eligible: &Names, atoms: &Names) {
+    let mut live = Names::new();
     let mut out: Vec<Statement> = Vec::with_capacity(body.len());
     let mut pending_offsets = vec![];
     while let Some(mut s) = body.pop() {
@@ -770,45 +847,13 @@ fn backward(body: &mut Vec<Statement>, mut live: Names, eligible: &Names, atoms:
         for _ in 0..64 {
             if !body
                 .last()
-                .is_some_and(|p| fold(p, &mut s, &live, eligible))
+                .is_some_and(|p| fold(p, &mut s, &live, eligible, atoms))
             {
                 break;
             }
             body.pop();
         }
         match &mut s.kind {
-            Stmt::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                let a = backward(then_body, live.clone(), eligible, atoms);
-                let b = backward(else_body, live, eligible, atoms);
-                live = a.union(&b).cloned().collect();
-                read(condition, &mut live);
-                if then_body.is_empty() && else_body.is_empty() {
-                    if discardable(condition, atoms) {
-                        pending_offsets.extend(s.offsets);
-                        continue;
-                    }
-                    s.kind = Stmt::Expr(condition.clone());
-                } else if then_body.is_empty() && !else_body.is_empty() {
-                    *condition = Expr::unary("!", condition.clone());
-                    std::mem::swap(then_body, else_body);
-                }
-            }
-            Stmt::While { body, condition } => {
-                backward(body, eligible.clone(), eligible, atoms);
-                live.extend(eligible.iter().cloned());
-                read(condition, &mut live);
-            }
-            Stmt::Switch { value, cases } => {
-                for (_, body) in cases {
-                    backward(body, eligible.clone(), eligible, atoms);
-                }
-                live.extend(eligible.iter().cloned());
-                read(value, &mut live);
-            }
             Stmt::Return(_) | Stmt::Throw(_) => {
                 live.clear();
                 read_stmt(&s.kind, &mut live);
@@ -844,8 +889,7 @@ fn backward(body: &mut Vec<Statement>, mut live: Names, eligible: &Names, atoms:
         s.offsets.append(&mut pending_offsets);
     }
     out.reverse();
-    *body = out;
-    live
+    *body = aggregate::combine(out, std::iter::repeat(true), eligible);
 }
 
 #[cfg(test)]

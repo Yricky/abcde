@@ -172,3 +172,18 @@ fn generated_function_name_cannot_shadow_an_external_global_binding() {
         .expect("a generated function name must not capture the external global");
     assert!(format!("{error:#}").contains("cannot be represented without collision"));
 }
+
+#[test]
+fn ldglobal_reads_the_realm_object_not_a_parameter_or_named_global() {
+    let result = decompile(&[109, 100], 0, 4, &[]);
+    assert!(result.source.contains("globalThis"));
+    assert!(result.simplified_source().unwrap().contains("globalThis"));
+    assert!(
+        result
+            .lowered
+            .diagnostics
+            .iter()
+            .any(|s| s.contains("globalThis"))
+    );
+    execute(&result, "assert.equal($FN({}),globalThis);");
+}

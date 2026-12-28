@@ -22,3 +22,181 @@ fn sendable_heritage_hole_reports_missing_shared_semantics_not_value_leak() {
     assert!(message.contains("shared-class"), "{message}");
     assert!(!message.contains("unsupported_internal_value"), "{message}");
 }
+
+use abcde::{
+    context::ContextIndex,
+    module::{self, ModuleFormat},
+    sendable,
+};
+
+#[test]
+fn shared_metadata_survives_unsupported_field_declarations_and_indexes_ownership() {
+    let abc = Abc::parse(include_bytes!("fixtures/sendable/o2.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let index = ContextIndex::build(&abc, &isa).unwrap();
+    let [class] = index.sendable_classes.as_slice() else {
+        panic!("expected exactly one shared definition")
+    };
+    assert_eq!(class.name, "Message");
+    assert_eq!(class.fields[0].name, "value");
+    assert!(!class.fields[0].is_static);
+    assert_eq!(class.fields[0].type_mask, 1);
+    assert_eq!(class.members[0].key, "read");
+    assert!(index.creations.iter().any(|e| e.role == "constructor"
+        && e.ownership_proven
+        && e.target_method == Some(class.constructor)));
+    assert!(index.creations.iter().any(|e| e.role == "instance_method"
+        && e.ownership_proven
+        && e.target_method == Some(class.members[0].method)));
+    assert!(
+        !index
+            .contexts
+            .iter()
+            .any(|c| c.method == class.constructor || c.method == class.members[0].method)
+    );
+    let error = module::recover_module(&abc, "&sendable&1", &isa)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("shared field layout"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn shared_module_recovers_native_directive_static_keys_and_both_import_phases() {
+    for bytes in [
+        include_bytes!("fixtures/sendable/fieldless-o0.abc").as_slice(),
+        include_bytes!("fixtures/sendable/fieldless-o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let isa = Isa::load().unwrap();
+        let m = module::recover_module(&abc, "&shared&1", &isa).unwrap();
+        let c = m.lowered.classes[0].sendable.as_ref().unwrap();
+        assert!(c.fields.is_empty());
+        assert_eq!(c.members.len(), 2);
+        assert!(!c.members[0].is_static);
+        assert!(c.members[1].is_static);
+        let ops: Vec<_> = m
+            .lowered
+            .import_origins
+            .iter()
+            .map(|o| o.opcode.as_str())
+            .collect();
+        assert!(
+            ops.contains(&"callruntime.ldlazysendablemodulevar")
+                && ops.contains(&"callruntime.ldsendableexternalmodulevar"),
+            "{ops:?}"
+        );
+        let full = m.emit(ModuleFormat::ArkTs).unwrap();
+        let simple = m.simplified_source(ModuleFormat::ArkTs).unwrap();
+        assert!(simple.contains("import lazy { Test }"), "{simple}");
+        assert!(simple.contains("import { Other }"), "{simple}");
+        assert_eq!(simple.matches("\"./extra\"").count(), 1, "{simple}");
+        assert!(
+            simple.contains("let MsgCodec = class MsgCodec")
+                && simple.contains("export { MsgCodec };"),
+            "{simple}"
+        );
+        assert!(
+            !simple.contains("__abc_module_0") && !simple.contains("__abc_acc"),
+            "{simple}"
+        );
+        assert!(full.contains("__abc_module_0 as MsgCodec"), "{full}");
+        for source in [full, simple] {
+            assert!(source.contains("class MsgCodec {"), "{source}");
+            assert!(
+                source.contains("constructor() {\n\t\t\"use sendable\";"),
+                "{source}"
+            );
+            assert_eq!(source.matches("\"use sendable\";").count(), 1);
+            assert!(
+                source.contains("encode(arg0, arg1) {") && source.contains("static tag(arg0) {"),
+                "{source}"
+            );
+            assert!(
+                !source.contains("defineProperties") && !source.contains("[\"tag\"](arg0)"),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_lazy_shared_class_still_requires_ark_and_validated_method_metadata() {
+    let mut abc = Abc::parse(include_bytes!("fixtures/sendable/eager.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let m = module::recover_module(&abc, "&eager&1", &isa).unwrap();
+    let error = m.emit(ModuleFormat::EcmaScript).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unsupported_sendable_class"),
+        "{error:#}"
+    );
+    assert!(m.simplified_source(ModuleFormat::EcmaScript).is_err());
+    assert!(module::decompile(&abc, "&eager&1", &isa).is_err());
+    assert!(
+        m.emit(ModuleFormat::ArkTs)
+            .unwrap()
+            .contains("static encode(")
+    );
+    let class = m.lowered.classes[0].sendable.as_ref().unwrap();
+    let owner = abc.method(class.owner_method).unwrap();
+    let mut ins = owner
+        .code
+        .as_ref()
+        .unwrap()
+        .decode(&isa)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == sendable::DEFINE)
+        .unwrap();
+    ins.operands[4].value = 65536;
+    assert!(sendable::decode(&abc, owner, &ins).is_err());
+    let member = abc
+        .methods
+        .iter_mut()
+        .find(|m| m.offset == class.members[0].method)
+        .unwrap();
+    member.name = "other".into();
+    let err = module::recover_module(&abc, "&eager&1", &isa)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("unrepresentable shared method"));
+}
+
+#[test]
+fn shared_bases_must_be_hole_and_name_must_be_safe() {
+    let isa = Isa::load().unwrap();
+    let mut abc = Abc::parse(include_bytes!("fixtures/sendable/eager.abc").to_vec()).unwrap();
+    let owner = abc
+        .methods
+        .iter_mut()
+        .find(|m| m.name == "func_main_0")
+        .unwrap();
+    let code = owner.code.as_mut().unwrap();
+    let mut bytes = code.bytes.read().unwrap();
+    let ldnull = (0..=255u8)
+        .find(|&byte| isa.decode(&[byte]).is_ok_and(|v| v[0].name == "ldnull"))
+        .unwrap();
+    assert_eq!(code.decode(&isa).unwrap()[0].name, "ldhole");
+    bytes[0] = ldnull;
+    code.bytes = bytes.into();
+    let err = module::recover_module(&abc, "&eager&1", &isa)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{err:#}").contains("shared-class heritage"),
+        "{err:#}"
+    );
+    let mut abc = Abc::parse(include_bytes!("fixtures/sendable/eager.abc").to_vec()).unwrap();
+    let ctor = abc
+        .methods
+        .iter_mut()
+        .find(|m| m.name.ends_with("#Codec"))
+        .unwrap();
+    ctor.name = "Reflect".into();
+    let err = module::recover_module(&abc, "&eager&1", &isa)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("shared class name"), "{err:#}");
+}

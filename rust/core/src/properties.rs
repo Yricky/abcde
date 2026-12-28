@@ -22,7 +22,7 @@ enum Kind {
     Class,
     Prototype,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Value {
     #[default]
     Unknown,
@@ -32,7 +32,7 @@ enum Value {
     Bool(bool),
     String(String),
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     registers: BTreeMap<i64, Value>,
     acc: Value,
@@ -59,10 +59,104 @@ impl State {
         }
     }
     fn user_code(&mut self) {
-        for id in &self.captured {
-            self.fresh.remove(id);
+        for id in std::mem::take(&mut self.captured) {
+            self.fresh.remove(&id);
         }
     }
+    // Only ordinary objects and arrays have no hidden home/prototype edges.
+    // Keep such allocations across unrelated calls and forward control flow.
+    fn private_aggregates(&mut self) {
+        let keep: BTreeSet<_> = self
+            .registers
+            .values()
+            .chain([&self.acc])
+            .filter_map(|v| {
+                if let Value::Object(id, Kind::Object | Kind::Array) = v {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.fresh.retain(|id| keep.contains(id));
+    }
+
+    fn expose_operands(&mut self, i: &Instruction, code: &Code) -> Result<()> {
+        // Reading a property, performing coercion or passing an argument may
+        // publish that object. A range also consumes implicit registers.
+        self.private_aggregates();
+        if matches!(i.acc, AccEffect::Read | AccEffect::ReadWrite) {
+            self.escape(&self.acc.clone());
+        }
+        if let Some(range) =
+            crate::flow::register_range(i, i64::from(code.num_args) + i64::from(code.num_vregs))?
+        {
+            let values: Vec<_> = self
+                .registers
+                .range(range)
+                .filter_map(|(_, v)| {
+                    matches!(v, Value::Object(..) | Value::Method(..)).then_some(v)
+                })
+                .cloned()
+                .collect();
+            for v in values {
+                self.escape(&v);
+            }
+        } else {
+            for r in i
+                .operands
+                .iter()
+                .filter(|o| o.kind == OperandKind::Register)
+            {
+                self.escape(&self.reg(r.value));
+            }
+        }
+        self.acc = Value::Unknown;
+        Ok(())
+    }
+
+    fn branch(&self) -> Self {
+        let mut out = Self::default();
+        let private = |v: &Value| matches!(v, Value::Object(id, Kind::Object | Kind::Array) if self.fresh.contains(id) && !self.accessors.contains_key(id));
+        for (&r, v) in &self.registers {
+            if private(v) {
+                out.registers.insert(r, v.clone());
+            }
+        }
+        if private(&self.acc) {
+            out.acc = self.acc.clone();
+        }
+        out.fresh = self.fresh.clone();
+        out.private_aggregates();
+        out
+    }
+
+    fn intersect(&mut self, incoming: Self) {
+        // It is insufficient to intersect the register maps. An alias that
+        // exists on just one path could later escape through an unknown value.
+        self.fresh.retain(|id| incoming.fresh.contains(id));
+        for (r, v) in &incoming.registers {
+            if self.registers.get(r) != Some(v) {
+                self.escape(v);
+            }
+        }
+        if self.acc != incoming.acc {
+            self.escape(&incoming.acc);
+            self.escape(&self.acc.clone());
+            self.acc = Value::Unknown;
+        }
+        let fresh = &mut self.fresh;
+        self.registers.retain(|r, v| {
+            if incoming.registers.get(r) == Some(v) {
+                return true;
+            }
+            if let Value::Object(id, _) = v {
+                fresh.remove(id);
+            }
+            false
+        });
+    }
+
     fn allocation(&mut self, pc: u32, kind: Kind) {
         self.acc = Value::Object(pc * 2, kind);
         self.fresh.insert(pc * 2);
@@ -78,11 +172,9 @@ fn string_operand(abc: &Abc, method: &Method, i: &Instruction) -> Result<String>
     abc.string(abc.resolve_id(method, u32::try_from(id.value)?)?)
 }
 
-/// Freshness is a local escape proof, not an assumption that every getter or
-/// module read is pure. Unrelated user code cannot reach an unescaped allocation.
-/// Normal fallthrough over an exception split retains state; handlers, joins,
-/// loops and explicit jumps start with no proof, so exceptional prestates cannot
-/// accidentally become successful allocation/definition states.
+/// Only proven-private aggregates can cross forward branches. Every incoming
+/// path must agree. Handler entries and backedge targets discard all facts.
+/// This lets us visit blocks in bytecode order without speculating about loops.
 pub fn recover(
     abc: &Abc,
     method: &Method,
@@ -91,7 +183,12 @@ pub fn recover(
 ) -> Result<Recovery> {
     let code = method.code.as_ref().context("method has no code")?;
     let mut result = Recovery::default();
-    let mut state = State::default();
+    if !instructions
+        .iter()
+        .any(|i| is_definition(i.name.strip_prefix("wide.").unwrap_or(&i.name)))
+    {
+        return Ok(result);
+    }
     let mut predecessors = vec![Vec::new(); graph.blocks.len()];
     for (n, block) in graph.blocks.iter().enumerate() {
         for &next in &block.successors {
@@ -106,14 +203,10 @@ pub fn recover(
             _ => None,
         })
         .collect();
+    let mut entries: Vec<Option<State>> = (0..graph.blocks.len()).map(|_| None).collect();
+    let mut budget = 1_000_000usize;
     for (n, block) in graph.blocks.iter().enumerate() {
-        if n == 0
-            || predecessors[n] != [n - 1]
-            || handlers.contains(&block.offset)
-            || crate::cfg::is_jump(&instructions[graph.blocks[n - 1].instructions.end - 1].name)
-        {
-            state = State::default();
-        }
+        let mut state = entries[n].take().unwrap_or_default();
         for i in &instructions[block.instructions.clone()] {
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
             if name == "definegettersetterbyvalue" {
@@ -269,6 +362,14 @@ pub fn recover(
                         state.escape(&state.acc.clone());
                     }
                 }
+                "ldlexvar" => {
+                    // A lexical read cannot expose a private array or object.
+                    // stlexvar already escaped stored values, except for captured
+                    // class/prototype pairs. Drop those too: the unknown load
+                    // may alias one of them and later escape through a store.
+                    state.user_code();
+                    state.acc = Value::Unknown;
+                }
                 "ldobjbyname" => {
                     if let Value::Object(id, Kind::Class) = state.acc
                         && string_operand(abc, method, i)? == "prototype"
@@ -294,6 +395,10 @@ pub fn recover(
                     }
                     state.acc = Value::Unknown;
                 }
+                op if crate::sendable::shared_import(op).is_some() => {
+                    state.user_code();
+                    state.acc = Value::Unknown;
+                }
                 "callruntime.ldlazymodulevar"
                 | "callruntime.wideldlazymodulevar"
                 | "ldexternalmodulevar"
@@ -304,7 +409,26 @@ pub fn recover(
                     state.user_code();
                     state.acc = Value::Unknown;
                 }
+                "callarg0" | "callarg1" | "callargs2" | "callargs3" | "callrange" | "callthis0"
+                | "callthis1" | "callthis2" | "callthis3" | "callthisrange" | "newobjrange"
+                | "add2" | "sub2" | "mul2" | "div2" | "mod2" | "exp" | "shl2" | "shr2"
+                | "ashr2" | "and2" | "or2" | "xor2" | "neg" | "tonumeric" | "inc" | "dec"
+                | "not" | "eq" | "noteq" | "less" | "lesseq" | "greater" | "greatereq" => {
+                    let cost = 1 + state.registers.len() + state.fresh.len();
+                    if cost > budget {
+                        budget = 0;
+                        state.fresh.clear();
+                        state.acc = Value::Unknown;
+                    } else {
+                        budget -= cost;
+                        state.expose_operands(i, code)?;
+                    }
+                }
+                "stricteq" | "strictnoteq" => state.acc = Value::Unknown,
                 "nop"
+                | "jeqz"
+                | "jnez"
+                | "jmp"
                 | "newlexenv"
                 | "newlexenvwithname"
                 | "poplexenv"
@@ -313,6 +437,7 @@ pub fn recover(
                 "ldnull"
                 | "ldai"
                 | "fldai"
+                | "ldglobal"
                 | "ldnan"
                 | "ldinfinity"
                 | "ldhole"
@@ -324,13 +449,42 @@ pub fn recover(
                 | "callruntime.istrue"
                 | "callruntime.isfalse" => state.acc = Value::Unknown,
                 _ => {
-                    // Calls, ordinary stores, captures and unknown protocols may
+                    // Ordinary stores, captures and unknown protocols may
                     // expose aliases or mutate descriptors. Keep only type facts.
                     state.fresh.clear();
                     if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) {
                         state.acc = Value::Unknown;
                     }
                 }
+            }
+        }
+        let last = &instructions[block.instructions.end - 1];
+        for &next in &block.successors {
+            if next <= n
+                || predecessors[next].iter().any(|&p| p >= next)
+                || handlers.contains(&graph.blocks[next].offset)
+            {
+                continue;
+            }
+            if block.successors.len() == 1
+                && !crate::cfg::is_jump(&last.name)
+                && predecessors[next].len() == 1
+            {
+                entries[next] = Some(std::mem::take(&mut state));
+                continue;
+            }
+            let cost = 1 + state.registers.len() + state.fresh.len();
+            if cost > budget {
+                budget = 0;
+                entries[next] = Some(State::default());
+                continue;
+            }
+            budget -= cost;
+            let incoming = state.branch();
+            if let Some(existing) = &mut entries[next] {
+                existing.intersect(incoming);
+            } else {
+                entries[next] = Some(incoming);
             }
         }
     }
@@ -440,26 +594,14 @@ fn definition(
     // the Object.defineProperty return value must never replace the stored value.
     // RuntimeDefineField (runtime_stubs-inl.h) uses CreateDataPropertyOrThrow:
     // no inferred function name, home object, or owner-function-kind check.
-    let descriptor = Expr::Object(vec![
-        ("value".into(), Expr::name("__abc_acc")),
-        ("writable".into(), Expr::Bool(true)),
-        ("enumerable".into(), Expr::Bool(enumerable)),
-        ("configurable".into(), Expr::Bool(true)),
-    ]);
     Ok(vec![Statement::at(
         i.offset,
-        Stmt::Expr(Expr::call(
-            Expr::property(Expr::name("Object"), Expr::String("defineProperty".into())),
-            vec![
-                target,
-                key,
-                // Runtime descriptors have no inherited get/set fields.
-                Expr::call(
-                    Expr::property(Expr::name("Object"), Expr::String("setPrototypeOf".into())),
-                    vec![descriptor, Expr::Null],
-                ),
-            ],
-        )),
+        Stmt::Expr(Expr::DefineDataProperty {
+            object: Box::new(target),
+            key: Box::new(key),
+            value: Box::new(Expr::name("__abc_acc")),
+            enumerable,
+        }),
     )])
 }
 

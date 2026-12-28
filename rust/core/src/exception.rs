@@ -1,5 +1,9 @@
 //! Serialized exception-table validation and runtime-order dispatch.
-use crate::{abc::Code, isa::Instruction};
+use crate::{
+    abc::{Code, TryRegion},
+    cfg::{is_jump, jump_target},
+    isa::Instruction,
+};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -40,8 +44,7 @@ impl ExceptionLayout {
         for t in &code.tries {
             let end = t.start.checked_add(t.length);
             ensure!(
-                t.length > 0
-                    && t.start < size
+                t.start < size
                     && end.is_some_and(|e| e <= size && boundaries.contains(&e))
                     && boundaries.contains(&t.start),
                 "unsupported_exception_region: invalid protected boundary"
@@ -64,6 +67,16 @@ impl ExceptionLayout {
                     && handler_end.is_some_and(|e| e <= size && boundaries.contains(&e)),
                 "unsupported_exception_region: invalid handler boundary"
             );
+            if t.length == 0 {
+                // The empty half-open interval can never participate in
+                // dispatch. Require the compiler's isolated rethrow stub;
+                // arbitrary zero-length metadata remains an input error.
+                ensure!(
+                    isolated_rethrow(code, instructions, t).is_some(),
+                    "unsupported_exception_region: invalid protected boundary (empty region)"
+                );
+                continue;
+            }
             let r = Region {
                 start: t.start,
                 end: end.unwrap(),
@@ -104,4 +117,49 @@ pub struct ExceptionOrigin {
     pub handler: u32,
     pub throw_offsets: Vec<u32>,
     pub proof: String,
+}
+
+/// A jump skips the compiler's isolated catch-all, which only saves, reloads
+/// and rethrows the caught value. Return the throw PC so the caller can
+/// rule out outer dispatch before eliminating the handler.
+pub(crate) fn isolated_rethrow(
+    code: &Code,
+    ins: &[Instruction],
+    region: &TryRegion,
+) -> Option<u32> {
+    let end = region.start.checked_add(region.length)?;
+    let at = ins.binary_search_by_key(&end, |i| i.offset).ok()?;
+    let [skip, save, reload, throw, after, ..] = &ins[at..] else {
+        return None;
+    };
+    let [handler] = region.catches.as_slice() else {
+        return None;
+    };
+    if handler.type_index != 0
+        || skip.name != "jmp"
+        || jump_target(skip).ok() != Some(after.offset)
+        || handler.handler_pc != save.offset
+        || save.name != "sta"
+        || reload.name != "lda"
+        || throw.name != "throw"
+        || save.operand(0).ok() != reload.operand(0).ok()
+        || !save
+            .operand(0)
+            .is_ok_and(|r| (0..i64::from(code.num_vregs)).contains(&r))
+        || (handler.code_size != 0
+            && handler.handler_pc.checked_add(handler.code_size) != Some(after.offset))
+    {
+        return None;
+    }
+    let stub = save.offset..after.offset;
+    (!ins
+        .iter()
+        .filter(|i| is_jump(&i.name))
+        .any(|i| jump_target(i).is_ok_and(|pc| stub.contains(&pc)))
+        && !code
+            .tries
+            .iter()
+            .filter(|other| !std::ptr::eq(*other, region))
+            .any(|other| other.catches.iter().any(|c| stub.contains(&c.handler_pc))))
+    .then_some(throw.offset)
 }

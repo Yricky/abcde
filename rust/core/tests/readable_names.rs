@@ -294,6 +294,7 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
     let body = vec![let_value(
         "C",
         Expr::Class {
+            sendable_name: None,
             heritage: None,
             constructor: ClassFunction {
                 flavor: FunctionFlavor::Sync,
@@ -313,5 +314,82 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
     )];
     assert!(
         render(&body, &imports, &metadata(&[], false)).contains("CameraRule as __abc_import_0")
+    );
+}
+
+#[test]
+fn intrinsic_realm_object_and_named_class_scope_block_import_shadowing() {
+    let imports = [
+        import("__abc_import_0", "globalThis", false),
+        import("__abc_import_1", "Shared", false),
+    ];
+    let body = vec![
+        let_value("realm", Expr::GlobalObject),
+        let_value(
+            "item",
+            Expr::Class {
+                sendable_name: Some("Shared".into()),
+                heritage: None,
+                constructor: ClassFunction {
+                    flavor: FunctionFlavor::Sync,
+                    params: vec![],
+                    body: vec![],
+                },
+                methods: vec![],
+            },
+        ),
+    ];
+    let source =
+        emit::emit_simplified_module(&body, &imports, &metadata(&[], false), ModuleFormat::ArkTs)
+            .unwrap();
+    assert!(
+        source.contains("globalThis as __abc_import_0")
+            && source.contains("Shared as __abc_import_1"),
+        "{source}"
+    );
+    assert!(source.contains("let realm = globalThis;"), "{source}");
+}
+
+#[test]
+fn avoid_duplicate_bare_imports_without_reordering_requests_or_erasing_side_effects() {
+    let mut m = metadata(&[], false);
+    m.module_requests = vec!["./a".into(), "./only-effects".into(), "./b".into()];
+    m.request_phases = Some(vec![RequestPhase::Eager; 3]);
+    let mut a = import("__abc_import_0", "First", false);
+    a.source = "./a".into();
+    let mut b = import("__abc_import_1", "Last", false);
+    b.source = "./b".into();
+    b.module_request_index = 2;
+    // The instruction stream need not use the bindings in request order.
+    let imports = [b, a];
+    let simple = render(&[], &imports, &m);
+    let lines = simple.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        [
+            "import { First } from \"./a\";",
+            "import \"./only-effects\";",
+            "import { Last } from \"./b\";"
+        ]
+    );
+    let full = emit::emit_module(&[], &imports, &m).unwrap();
+    assert!(
+        full.starts_with("import \"./a\";\nimport \"./only-effects\";\nimport \"./b\";"),
+        "{full}"
+    );
+    // An eager request and a lazy request for the same URL stay separate.
+    m.module_requests[2] = "./a".into();
+    m.request_phases.as_mut().unwrap()[2] = RequestPhase::Lazy;
+    let mut mixed = imports;
+    mixed[0].phase = RequestPhase::Lazy;
+    mixed[0].source = "./a".into();
+    let s = render(&[], &mixed, &m);
+    assert_eq!(
+        s.lines().collect::<Vec<_>>(),
+        [
+            "import { First } from \"./a\";",
+            "import \"./only-effects\";",
+            "import lazy { Last } from \"./a\";"
+        ]
     );
 }

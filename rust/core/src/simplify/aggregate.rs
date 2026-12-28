@@ -1,0 +1,105 @@
+//! Merge contiguous initialization of an uncaptured temporary. A normal Set
+//! may call a prototype setter, so only a pre-existing own data slot can
+//! absorb it. DefineOwnProperty can also append a new slot. Never move an
+//! initializer past another effect or over an observable partial allocation.
+use super::{Names, expression_size, has_update, named_definition, occurrences};
+use crate::ir::{Expr, Statement, Stmt};
+
+pub(super) fn receiver(stmt: &Stmt) -> Option<&str> {
+    let object = match stmt {
+        Stmt::Expr(Expr::DefineDataProperty {
+            object,
+            enumerable: true,
+            ..
+        })
+        | Stmt::Assign {
+            target: Expr::Property { object, .. },
+            ..
+        } => object,
+        _ => return None,
+    };
+    match object.as_ref() {
+        Expr::Name(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn scalar(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Null | Expr::Undefined | Expr::Number(_) | Expr::String(_) | Expr::Bool(_)
+    )
+}
+
+fn absorb(previous: &mut Statement, store: &mut Statement, eligible: &Names) -> bool {
+    let Stmt::Assign {
+        target: Expr::Name(target),
+        value: literal,
+    } = &mut previous.kind
+    else {
+        return false;
+    };
+    if previous.owner_method != store.owner_method
+        || receiver(&store.kind) != Some(target)
+        || !eligible.contains(target)
+        || !matches!(literal, Expr::Object(_) | Expr::Array(_))
+    {
+        return false;
+    }
+    let (key, value, define) = match &mut store.kind {
+        Stmt::Expr(Expr::DefineDataProperty { key, value, .. }) => (&**key, value.as_mut(), true),
+        Stmt::Assign {
+            target: Expr::Property { key, .. },
+            value,
+        } => (&**key, value, false),
+        _ => return false,
+    };
+    if named_definition(value)
+        || has_update(value)
+        || occurrences(value, target) != 0
+        || expression_size(literal) + expression_size(value) > 128
+    {
+        return false;
+    }
+    match (literal, key) {
+        (Expr::Array(items), Expr::Number(n)) if define && *n == items.len() as f64 => {
+            // Array holes and the exotic length property need separate proofs.
+            items.push(std::mem::replace(value, Expr::Undefined));
+        }
+        (Expr::Object(items), Expr::String(k)) => {
+            if let Some(i) = items.iter().rposition(|(name, _)| name == k) {
+                // Preserve key insertion order. Replacing the last definition
+                // makes the RHS run earlier than any later literal entries.
+                if !items[i..].iter().all(|(_, v)| scalar(v)) {
+                    return false;
+                }
+                items[i].1 = std::mem::replace(value, Expr::Undefined);
+            } else if define {
+                items.push((k.clone(), std::mem::replace(value, Expr::Undefined)));
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    previous.offsets.append(&mut store.offsets);
+    true
+}
+
+pub(super) fn combine(
+    body: Vec<Statement>,
+    mut allowed: impl Iterator<Item = bool>,
+    eligible: &Names,
+) -> Vec<Statement> {
+    let mut out = Vec::with_capacity(body.len());
+    for mut stmt in body {
+        if allowed.next().unwrap_or(false)
+            && let Some(previous) = out.last_mut()
+            && absorb(previous, &mut stmt, eligible)
+        {
+            continue;
+        }
+        out.push(stmt);
+    }
+    out
+}

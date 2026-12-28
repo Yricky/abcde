@@ -1,4 +1,4 @@
-//! Validated ordinary class buffers. Every serialized member must be accounted for.
+//! Validated class buffers. Every serialized member must be accounted for.
 use crate::{
     abc::{Abc, Method},
     isa::{Instruction, OperandKind},
@@ -6,9 +6,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
-pub(crate) struct Member {
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Member {
     pub key: String,
     pub method: u32,
+    pub kind: LiteralMethodKind,
     pub length: u32,
     pub is_static: bool,
 }
@@ -18,20 +20,28 @@ pub(crate) struct Definition {
     pub members: Vec<Member>,
 }
 
-pub(crate) fn parse(abc: &Abc, owner: &Method, instruction: &Instruction) -> Result<Definition> {
-    let reference = |kind| -> Result<u32> {
-        let operand = instruction
-            .operands
-            .iter()
-            .find(|o| o.kind == kind)
-            .context("class reference operand")?;
-        abc.resolve_id(owner, u32::try_from(operand.value)?)
-    };
-    let values = abc.literals(reference(OperandKind::LiteralId)?)?;
-    let (last, members) = values
+pub(crate) fn reference(
+    abc: &Abc,
+    owner: &Method,
+    instruction: &Instruction,
+    kind: OperandKind,
+) -> Result<u32> {
+    let operand = instruction
+        .operands
+        .iter()
+        .find(|o| o.kind == kind)
+        .context("class reference operand")?;
+    abc.resolve_id(owner, u32::try_from(operand.value)?)
+}
+
+/// The ordinary class buffer and the prefix of a shared class buffer have
+/// exactly the same serialized layout. Keep structural facts even when the
+/// member kind or property name has no source lowering.
+pub(crate) fn decode_members(values: &[Literal]) -> Result<Vec<Member>> {
+    let (Literal::Integer(instance_count), members) = values
         .split_last()
-        .context("invalid_class_buffer: empty literal")?;
-    let Literal::Integer(instance_count) = last else {
+        .context("invalid_class_buffer: empty literal")?
+    else {
         anyhow::bail!("invalid_class_buffer: missing instance member count");
     };
     ensure!(
@@ -44,47 +54,64 @@ pub(crate) fn parse(abc: &Abc, owner: &Method, instruction: &Instruction) -> Res
         count <= members.len() / 3,
         "invalid_class_buffer: instance count exceeds members"
     );
-    let mut result = Vec::new();
+    members
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(index, triple)| {
+            let [
+                Literal::String(key),
+                Literal::Method { offset, kind },
+                Literal::MethodAffiliate(length),
+            ] = triple
+            else {
+                anyhow::bail!("unsupported_class_member: expected string/method/affiliate triple");
+            };
+            Ok(Member {
+                key: key.clone(),
+                method: *offset,
+                kind: *kind,
+                length: u32::from(*length),
+                is_static: index >= count,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn validate_members(members: &[Member]) -> Result<()> {
     let mut keys = std::collections::BTreeSet::new();
-    for (index, triple) in members.chunks_exact(3).enumerate() {
-        let [
-            Literal::String(key),
-            Literal::Method {
-                offset,
-                kind: LiteralMethodKind::Method,
-            },
-            Literal::MethodAffiliate(length),
-        ] = triple
-        else {
-            anyhow::bail!(
-                "unsupported_class_member: expected string/ordinary method/affiliate triple"
-            );
-        };
+    for member in members {
+        ensure!(
+            member.kind == LiteralMethodKind::Method,
+            "unsupported_class_member: expected ordinary method"
+        );
         // The class prototype is a non-configurable own property; an instance
         // constructor entry would replace the runtime's implicit constructor link.
         ensure!(
-            !(index >= count && matches!(key.as_str(), "prototype" | "name" | "length")),
+            !(member.is_static && matches!(member.key.as_str(), "prototype" | "name" | "length")),
             "unsupported_class_key: static prototype/name/length"
         );
         ensure!(
-            !(index < count && key == "constructor"),
+            member.is_static || member.key != "constructor",
             "unsupported_class_key: instance constructor"
         );
         ensure!(
-            keys.insert((index >= count, key.clone())),
+            keys.insert((member.is_static, &member.key)),
             "unsupported_class_key: duplicate member"
         );
-        result.push(Member {
-            key: key.clone(),
-            method: *offset,
-            length: u32::from(*length),
-            is_static: index >= count,
-        });
     }
+    Ok(())
+}
+
+pub(crate) fn parse(abc: &Abc, owner: &Method, instruction: &Instruction) -> Result<Definition> {
+    let values = abc.literals(reference(abc, owner, instruction, OperandKind::LiteralId)?)?;
+    let members = decode_members(&values)?;
+    validate_members(&members)?;
     Ok(Definition {
-        constructor: reference(OperandKind::MethodId)?,
+        constructor: reference(abc, owner, instruction, OperandKind::MethodId)?,
         length: u32::try_from(instruction.operand(3)?)?,
-        members: result,
+        members,
     })
 }
 
@@ -97,6 +124,14 @@ pub(crate) enum Role {
     Constructor,
     DerivedConstructor,
     Method,
+    SendableConstructor,
+    SendableMethod,
+}
+
+impl Role {
+    pub(crate) fn sendable(self) -> bool {
+        matches!(self, Self::SendableConstructor | Self::SendableMethod)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,7 +703,10 @@ pub(crate) fn constructor_instructions(
         "unsupported_exception_region: only derived receiver guard rethrows are recognized"
     );
     let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
-    let handler_pc = layout.regions[0].handler;
+    let Some(region) = layout.regions.first() else {
+        return Ok(instructions.to_vec());
+    };
+    let handler_pc = region.handler;
     let handler_index = instructions
         .iter()
         .position(|i| i.offset == handler_pc)

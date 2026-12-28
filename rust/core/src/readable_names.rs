@@ -13,6 +13,18 @@ struct Names {
     occupied: BTreeSet<String>,
     shadowed: BTreeSet<String>,
     inferred: BTreeSet<String>,
+    class_names: BTreeSet<String>,
+    shared_depth: usize,
+}
+fn anonymous(value: &Expr) -> bool {
+    matches!(
+        value,
+        Expr::Closure { .. }
+            | Expr::Class {
+                sendable_name: None,
+                ..
+            }
+    )
 }
 impl Names {
     fn binding(&mut self, name: &str, nested: bool, value: Option<&Expr>) {
@@ -20,7 +32,7 @@ impl Names {
         if nested {
             self.shadowed.insert(name.into());
         }
-        if value.is_some_and(|v| matches!(v, Expr::Closure { .. } | Expr::Class { .. })) {
+        if value.is_some_and(anonymous) {
             // Renaming a direct anonymous initializer/assignment changes .name.
             self.inferred.insert(name.into());
         }
@@ -36,7 +48,7 @@ impl Names {
                 }
                 Stmt::Assign { target, value } => {
                     if let Expr::Name(n) = target
-                        && matches!(value, Expr::Closure { .. } | Expr::Class { .. })
+                        && anonymous(value)
                     {
                         self.inferred.insert(n.clone());
                     }
@@ -65,6 +77,15 @@ impl Names {
                     }
                     self.body(finally, true);
                 }
+                Stmt::ForOf {
+                    binding,
+                    iterable,
+                    body,
+                } => {
+                    self.binding(binding, true, None);
+                    self.expr(iterable);
+                    self.body(body, true);
+                }
                 Stmt::While { condition, body } => {
                     self.expr(condition);
                     self.body(body, true);
@@ -87,38 +108,30 @@ impl Names {
     }
     fn expr(&mut self, e: &Expr) {
         match e {
+            Expr::GlobalObject => {
+                self.occupied.insert("globalThis".into());
+            }
             Expr::Name(n) => {
+                if self.shared_depth > 0 && n.starts_with("__abc_module_") {
+                    // Keep an outer export read distinct from an inner class name.
+                    self.shadowed.insert(n.clone());
+                }
                 self.occupied.insert(n.clone());
             }
             Expr::LazyImportRead { binding } => {
                 self.occupied.insert(binding.local.clone());
             }
-            Expr::Await(v)
-            | Expr::DynamicImport(v)
-            | Expr::Unary { value: v, .. }
-            | Expr::Update { value: v, .. } => self.expr(v),
-            Expr::Binary { left, right, .. } => {
-                self.expr(left);
-                self.expr(right);
-            }
-            Expr::Property { object, key } => {
-                self.expr(object);
-                self.expr(key);
-            }
-            Expr::Call { callee, args } | Expr::New { callee, args } => {
-                self.expr(callee);
-                for v in args {
-                    self.expr(v);
-                }
-            }
             Expr::Closure { params, body, .. } | Expr::Method { params, body, .. } => {
                 self.function(params, body)
             }
             Expr::Class {
+                sendable_name,
                 heritage,
                 constructor,
                 methods,
             } => {
+                self.class_names.extend(sendable_name.iter().cloned());
+                self.shared_depth += usize::from(sendable_name.is_some());
                 if let Some(v) = heritage {
                     self.expr(v);
                 }
@@ -126,18 +139,9 @@ impl Names {
                 for m in methods {
                     self.function(&m.function.params, &m.function.body);
                 }
+                self.shared_depth -= usize::from(sendable_name.is_some());
             }
-            Expr::Array(values) => {
-                for v in values {
-                    self.expr(v);
-                }
-            }
-            Expr::Object(values) => {
-                for (_, v) in values {
-                    self.expr(v);
-                }
-            }
-            _ => {}
+            _ => crate::ir::visit::children(e, &mut |child| self.expr(child)),
         }
     }
     fn choose(&mut self, map: &mut BTreeMap<String, String>, old: &str, candidate: &str) {
@@ -177,7 +181,9 @@ pub(crate) fn module_names(
             .map(|e| crate::module::slot_name(e.slot)),
     );
     for import in imports {
-        if let Some(candidate) = &import.imported {
+        if let Some(candidate) = &import.imported
+            && !names.class_names.contains(candidate)
+        {
             names.choose(&mut map, &import.local, candidate);
         }
     }

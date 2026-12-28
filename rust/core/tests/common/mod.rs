@@ -118,21 +118,24 @@ pub fn decompile(code: &[u8], num_vregs: u32, num_args: u32, strings: &[&str]) -
 /// The VM timeout also prevents a broken generated loop from hanging the test suite.
 pub fn execute(result: &Decompiled, assertions: &str) {
     let assertions = assertions.replace("$FN", &result.lowered.function.name);
-    let script = format!(
-        "const assert = require('node:assert/strict');\n{}\n{}",
-        result.source, assertions
-    );
-    let wrapper = format!(
-        "require('node:vm').runInNewContext({}, {{require}}, {{timeout: 2000}})",
-        serde_json::to_string(&script).unwrap()
-    );
-    let node = std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into());
-    let output = Command::new(&node).args(["-e", &wrapper]).output()
+    let simplified = result.simplified_source().unwrap();
+    for source in [&result.source, &simplified] {
+        let script = format!(
+            "const assert = require('node:assert/strict');\n{}\n{}",
+            source, assertions
+        );
+        let wrapper = format!(
+            "require('node:vm').runInNewContext({}, {{require}}, {{timeout: 2000}})",
+            serde_json::to_string(&script).unwrap()
+        );
+        let node = std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into());
+        let output = Command::new(&node).args(["-e", &wrapper]).output()
         .unwrap_or_else(|e| panic!("Node is required for execution tests; install node or set ABCDE_NODE ({node:?}): {e}"));
-    assert!(
-        output.status.success(),
-        "Node execution failed:\n{}\nGenerated source:\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        result.source
-    );
+        assert!(
+            output.status.success(),
+            "Node execution failed:\n{}\nGenerated source:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            source
+        );
+    }
 }

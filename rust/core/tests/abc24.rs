@@ -37,7 +37,18 @@ fn real_abc24_container_browsing_decoding_and_module_source_agree() {
             }
         }
         let result = module::decompile(&abc, "&abc24&1", &isa).unwrap();
-        for generated in [result.source.clone(), result.simplified_source().unwrap()] {
+        let simple = result.simplified_source().unwrap();
+        assert!(result.source.contains("defineProperties"));
+        assert!(
+            simple.contains("let plus = function(arg0, arg1)")
+                && simple.contains("let Box = class {"),
+            "{simple}"
+        );
+        assert!(
+            !simple.contains("defineProperties") && !simple.contains(".prototype;"),
+            "{simple}"
+        );
+        for generated in [result.source.clone(), simple] {
             let script = format!(
                 r#"
 const vm=require('node:vm'),assert=require('node:assert/strict');
@@ -47,6 +58,12 @@ async function observe(source) {{
  assert.equal(ns.invoke(receiver,7),12);assert.deepEqual(log,['get','call']);
  assert.throws(()=>ns.invoke({{get method(){{throw marker}}}},1),e=>e===marker);
  const first=ns.factory(19),second=ns.factory(23);assert.equal(first(),19);assert.equal(second(),23);
+ assert.equal(first.name,'');assert.equal(first.length,0);
+ for (const [key,arity] of [['Box',1],['plus',2],['invoke',2],['factory',1]]) {{
+   for (const [property,value] of [['name',key],['length',arity]]) {{
+     assert.deepEqual(Object.getOwnPropertyDescriptor(ns[key],property),{{value,writable:false,enumerable:false,configurable:true}});
+   }}
+ }}
  const box=new ns.Box(31);assert.equal(box.read(),31);assert.equal(Object.getOwnPropertyDescriptor(ns.Box.prototype,'read').enumerable,false);
  return [ns.imported(3),ns.plus(2,3),ns.plus('a','b'),ns.plus(2n,3n),box.value];
 }}

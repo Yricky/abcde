@@ -258,13 +258,6 @@ fn own_stores_reject_unknown_escaped_or_non_default_targets() {
         code.push(100);
         reject(&code, 0, 5, "unproven_own_property_receiver");
     }
-    // Any call may expose/mutate a previous allocation.
-    reject(
-        &[4, 97, 0, 96, 4, 41, 0, 122, 0, 0, 0, 0, 100],
-        1,
-        4,
-        "unproven_own_property_receiver",
-    );
     // Array named stores can target its non-configurable length property.
     reject(
         &[5, 0, 97, 0, 96, 4, 122, 0, 0, 0, 0, 100],
@@ -272,9 +265,9 @@ fn own_stores_reject_unknown_escaped_or_non_default_targets() {
         4,
         "unproven_own_property_receiver",
     );
-    // A jump target is a provenance boundary, even with a single incoming edge.
+    // A loop backedge can carry another instance of the allocation.
     reject(
-        &[4, 97, 0, 77, 2, 96, 4, 122, 0, 0, 0, 0, 100],
+        &[4, 97, 0, 96, 4, 81, 254, 96, 4, 122, 0, 0, 0, 0, 100],
         1,
         4,
         "unproven_own_property_receiver",
@@ -334,5 +327,86 @@ fn descriptor_has_no_inherited_accessor_fields() {
         assert.equal(calls, 0);
         assert.equal(target.field, 81);
     "#,
+    );
+}
+
+#[test]
+fn a_lexical_load_cannot_restore_an_escaped_array() {
+    // Publish the allocation to slot 0, then reload it. A register alias
+    // cannot use a private-array proof after the lexical store.
+    reject(
+        &[9, 1, 5, 0, 97, 0, 61, 0, 60, 0, 121, 0, 0, 0, 0, 100],
+        1,
+        3,
+        "unproven_own_property_receiver",
+    );
+}
+
+#[test]
+fn unrelated_calls_and_forward_jumps_preserve_private_objects() {
+    let call = decompile(
+        &[4, 97, 0, 96, 4, 41, 0, 122, 0, 0, 0, 0, 100],
+        1,
+        4,
+        &["field"],
+    );
+    execute(
+        &call,
+        "let n=0;assert.equal($FN(()=>++n),1);assert.equal(n,1)",
+    );
+    let jump = decompile(
+        &[4, 97, 0, 77, 2, 96, 4, 122, 0, 0, 0, 0, 100],
+        1,
+        4,
+        &["field"],
+    );
+    execute(&jump, "assert.equal($FN(25),25)");
+}
+
+#[test]
+fn implicit_range_arguments_and_call_receivers_escape_even_through_aliases() {
+    for instruction in [
+        vec![45, 0, 1],     // receiver
+        vec![42, 0, 1],     // explicit argument
+        vec![115, 0, 2, 0], // range ending at v1
+        vec![49, 0, 1, 0],  // receiver plus one argument
+        vec![8, 0, 2, 0],   // constructor plus one argument
+        vec![253, 4, 2, 0, 0],
+        vec![253, 5, 1, 0, 0],
+        vec![253, 1, 2, 0, 0],
+        vec![10, 0, 1], // add2 can coerce either argument
+    ] {
+        // Allocate in v2 and copy to v1. Passing v1 invalidates v2 as well.
+        let mut code = vec![5, 0, 97, 2, 68, 33, 96, 6];
+        code.extend(&instruction);
+        code.extend([121, 0, 2, 0, 0, 100]);
+        reject(&code, 3, 4, "unproven_own_property_receiver");
+    }
+}
+
+#[test]
+fn joins_require_all_paths_to_agree_including_every_alias() {
+    // Only one path exposes v0 to a call.
+    reject(
+        &[5, 0, 97, 0, 96, 5, 79, 5, 42, 0, 0, 121, 0, 0, 0, 0, 100],
+        2,
+        4,
+        "unproven_own_property_receiver",
+    );
+    // v1 may or may not alias v0 at the call. It cannot be treated as unrelated.
+    reject(
+        &[
+            5, 0, 97, 0, 96, 5, 79, 4, 68, 1, 42, 0, 1, 121, 0, 0, 0, 0, 100,
+        ],
+        2,
+        4,
+        "unproven_own_property_receiver",
+    );
+    // One path replaces the receiver with an unknown parameter.
+    reject(
+        &[5, 0, 97, 0, 96, 5, 79, 4, 97, 0, 121, 0, 0, 0, 0, 100],
+        2,
+        4,
+        "unproven_own_property_receiver",
     );
 }
