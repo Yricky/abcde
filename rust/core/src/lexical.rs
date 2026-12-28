@@ -255,54 +255,18 @@ impl Capture {
         None
     }
 
-    /// Ark emits a run of hoisted functions and `var` initializers. Within
-    /// this straight-line prefix no instruction can invoke the new function,
-    /// suspend, throw to a handler or change the active environment. Publishing
-    /// a binding with stmodulevar/stlexvar does not run user code either.
-    /// Limit evidence to the creator's innermost frame and known initializer
-    /// values. Exhausting the work budget only drops optional evidence.
-    fn at_creation(
-        state: &State,
-        owner: u32,
-        suffix: &[Instruction],
-        remaining: &mut usize,
-    ) -> Result<Self> {
+    fn at_creation(state: &State, owner: u32, stores: &crate::bindings::HoistedStores) -> Self {
         let mut capture = Self {
             frames: state.frames.clone(),
         };
-        let Some(frame) = capture.frames.last_mut() else {
-            return Ok(capture);
-        };
-        if frame.owner != owner || suffix[0].name != "definefunc" {
-            return Ok(capture);
-        }
-        let mut copies = BTreeSet::new();
-        for i in &suffix[1..] {
-            if *remaining == 0 {
-                break;
-            }
-            *remaining -= 1;
-            let index = |n| -> Result<u32> { Ok(u32::try_from(i.operand(n)?)?) };
-            match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
-                "nop" | "definefunc" | "ldundefined" | "stmodulevar" => {}
-                "sta" => {
-                    copies.insert(index(0)?);
+        if let Some(frame) = capture.frames.last_mut().filter(|f| f.owner == owner) {
+            for (&slot, &pc) in &stores.lexical {
+                if slot < frame.size && frame.slots.get(&slot).copied().unwrap_or(HOLE) == HOLE {
+                    frame.before_call.insert(slot, pc);
                 }
-                "mov" if copies.contains(&index(1)?) => {
-                    copies.insert(index(0)?);
-                }
-                "lda" if copies.contains(&index(0)?) => {}
-                "stlexvar" if index(0)? == 0 => {
-                    let slot = index(1)?;
-                    if slot < frame.size && frame.slots.get(&slot).copied().unwrap_or(HOLE) == HOLE
-                    {
-                        frame.before_call.entry(slot).or_insert(i.offset);
-                    }
-                }
-                _ => break,
             }
         }
-        Ok(capture)
+        capture
     }
 
     pub(crate) fn storage_cost(&self) -> usize {
@@ -536,14 +500,13 @@ pub(crate) fn recover_with_capture_layout(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer"
             ) {
+                let stores = crate::bindings::HoistedStores::scan(
+                    &instructions[pos..block.instructions.end],
+                    &mut hoist_budget,
+                )?;
                 result.captures.insert(
                     i.offset,
-                    Capture::at_creation(
-                        &state,
-                        method.offset,
-                        &instructions[pos..block.instructions.end],
-                        &mut hoist_budget,
-                    )?,
+                    Capture::at_creation(&state, method.offset, &stores),
                 );
             }
             if name == "stlexvar" && state.acc != VALUE {
@@ -1088,7 +1051,7 @@ pub(crate) fn discover(
     let mut entries = vec![None; graph.blocks.len()];
     entries[0] = Some(DiscoveryState {
         lexical: State::entry(capture),
-        initialized: module.initialized.clone(),
+        initialized: module.initialized_on_entry(method.offset),
     });
     let mut queue = VecDeque::from([0]);
     let mut queued = BTreeSet::from([0]);
@@ -1244,17 +1207,17 @@ pub(crate) fn discover(
                 {
                     result.derived_classes.insert(i.offset);
                 }
-                let child_capture = Capture::at_creation(
-                    &state.lexical,
-                    method.offset,
+                let stores = crate::bindings::HoistedStores::scan(
                     &instructions[pos..block.instructions.end],
                     &mut hoist_budget,
                 )?;
-                snapshot_cost +=
-                    child_capture.storage_cost() + state.initialized.len() + module.slots.len();
+                let child_capture = Capture::at_creation(&state.lexical, method.offset, &stores);
+                let child_module = module.child(method.offset, &state.initialized, &stores);
+                snapshot_cost += child_capture.storage_cost()
+                    + state.initialized.len()
+                    + module.slots.len()
+                    + child_module.before_call.len();
                 ensure!(snapshot_cost <= 1_000_000, "context_snapshot_memory_budget");
-                let mut child_module = module.clone();
-                child_module.initialized = state.initialized.clone();
                 result
                     .captures
                     .insert(i.offset, (child_capture, child_module));
@@ -1271,6 +1234,9 @@ pub(crate) fn discover(
         module
             .initialized
             .retain(|s| !unsafe_module_slots.contains(s));
+        module
+            .before_call
+            .retain(|s, _| !unsafe_module_slots.contains(s));
         capture
             .environments()
             .iter()

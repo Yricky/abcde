@@ -9,6 +9,68 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Stores in the straight-line declaration run immediately after definefunc.
+/// No operation in this prefix can call the closure, suspend, throw to a
+/// handler or change the current environment. Publishing a binding does not
+/// execute user code. Keep evidence separate from the state at creation.
+#[derive(Default)]
+pub(crate) struct HoistedStores {
+    pub lexical: BTreeMap<u32, u32>,
+    pub module: BTreeMap<u32, u32>,
+}
+
+impl HoistedStores {
+    /// Pass only the suffix of the creation block. A per-method budget bounds
+    /// repeated prefixes. Exhaustion drops optional proofs, never adds any.
+    pub fn scan(suffix: &[Instruction], remaining: &mut usize) -> Result<Self> {
+        let mut stores = Self::default();
+        if suffix[0].name != "definefunc" {
+            return Ok(stores);
+        }
+        let mut function = true;
+        let mut copies = BTreeMap::new();
+        for i in &suffix[1..] {
+            if *remaining == 0 {
+                break;
+            }
+            *remaining -= 1;
+            let index = |n| -> Result<u32> { Ok(u32::try_from(i.operand(n)?)?) };
+            match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+                "nop" => {}
+                "definefunc" => function = true,
+                "ldundefined" => function = false,
+                "sta" => {
+                    copies.insert(index(0)?, function);
+                }
+                "mov" => {
+                    let Some(&value) = copies.get(&index(1)?) else {
+                        break;
+                    };
+                    copies.insert(index(0)?, value);
+                }
+                "lda" => {
+                    let Some(&value) = copies.get(&index(0)?) else {
+                        break;
+                    };
+                    function = value;
+                }
+                "stlexvar" if index(0)? == 0 => {
+                    stores.lexical.entry(index(1)?).or_insert(i.offset);
+                }
+                "stmodulevar" => {
+                    // A public export needs an actual function declaration.
+                    // Do not infer module readiness from placeholder values.
+                    if function {
+                        stores.module.entry(index(0)?).or_insert(i.offset);
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(stores)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct BindingOrigin {
     pub owner_method: u32,

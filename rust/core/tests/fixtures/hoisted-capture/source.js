@@ -16,3 +16,18 @@ export function factory() {
     var counter = 0;
     return () => read();
 }
+
+export function count(n) {
+    return n ? 1 + count(n - 1) : 0;
+}
+
+export function indirect() {
+    return () => indirect;
+}
+
+export function right(n) {
+    return n ? left(n - 1) : "right";
+}
+export function left(n) {
+    return n ? right(n - 1) : "left";
+}

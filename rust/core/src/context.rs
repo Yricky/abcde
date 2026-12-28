@@ -80,6 +80,9 @@ pub struct ContextFact {
     pub capture: Capture,
     pub creation_length: Option<u32>,
     pub module_initialized: Vec<u32>,
+    /// Export slot -> entry store PC reached before any possible call.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_initialized_before_call: BTreeMap<u32, u32>,
     /// False when unknown writes or incomplete analysis prevent a native live-binding proof.
     pub module_state_proven: bool,
     pub module_entry: u32,
@@ -91,6 +94,8 @@ pub struct ModuleBindingRequirement {
     pub slot: u32,
     pub binding: String,
     pub initialized_at_creation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initialization_before_call_pc: Option<u32>,
 }
 /// An owned contextual IR body, not a complete callable function/module. Its
 /// lexical slots must be shared native bindings, not values passed by copy.
@@ -498,6 +503,7 @@ impl ContextIndex {
                             .map(|e| e.slot)
                             .collect(),
                         initialized: BTreeSet::new(),
+                        before_call: BTreeMap::new(),
                     },
                 );
                 index.contexts.push(ContextFact {
@@ -509,6 +515,7 @@ impl ContextIndex {
                     capture: Capture::default(),
                     creation_length: None,
                     module_initialized: vec![],
+                    module_initialized_before_call: BTreeMap::new(),
                     module_state_proven: true,
                     module_entry: method.offset,
                     depth: 0,
@@ -556,6 +563,7 @@ impl ContextIndex {
             let parent = self.contexts[n].clone();
             let mut module = self.modules[&parent.module_entry].clone();
             module.initialized = parent.module_initialized.iter().copied().collect();
+            module.before_call = parent.module_initialized_before_call.clone();
             let proof = (|| -> Result<_> {
                 let method = abc.method(parent.method).context("invalid method")?;
                 abc.check_default_call_type(method)?;
@@ -710,7 +718,8 @@ impl ContextIndex {
                     );
                     continue;
                 }
-                let cost = capture.storage_cost() + module.initialized.len();
+                let cost =
+                    capture.storage_cost() + module.initialized.len() + module.before_call.len();
                 if parent.depth >= 16
                     || capture_cost.saturating_add(cost) > 4_000_000
                     || self.contexts.len() >= 500_000
@@ -743,6 +752,7 @@ impl ContextIndex {
                     capture: capture.clone(),
                     creation_length: edge.length,
                     module_initialized: module.initialized.iter().copied().collect(),
+                    module_initialized_before_call: module.before_call.clone(),
                     module_state_proven: true,
                     module_entry: module.entry,
                     depth: parent.depth + 1,
@@ -789,6 +799,9 @@ impl ContextIndex {
             context
                 .module_initialized
                 .retain(|slot| !unsafe_modules.contains(&(context.module_entry, *slot)));
+            context
+                .module_initialized_before_call
+                .retain(|slot, _| !unsafe_modules.contains(&(context.module_entry, *slot)));
             if context.capture.environments().iter().any(|&(owner, site)| {
                 unsafe_environments.contains(&(context.module_entry, owner, site))
             }) || context
@@ -849,6 +862,7 @@ impl ContextIndex {
             .context("context method missing")?;
         let mut module = self.modules[&context.module_entry].clone();
         module.initialized = context.module_initialized.iter().copied().collect();
+        module.before_call = context.module_initialized_before_call.clone();
         let decoded = method.code.as_ref().context("no code")?.decode(isa)?;
         let lowered = crate::lower::lower_context_template(
             abc,
@@ -880,6 +894,7 @@ impl ContextIndex {
                 slot,
                 binding: crate::module::slot_name(slot),
                 initialized_at_creation: module.initialized.contains(&slot),
+                initialization_before_call_pc: module.before_call.get(&slot).copied(),
             })
             .collect();
         let runtime_length = context.creation_length.context("missing_creation_length")?;

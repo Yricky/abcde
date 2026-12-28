@@ -16,6 +16,44 @@ pub(crate) struct State {
     pub entry: u32,
     pub slots: BTreeSet<u32>,
     pub initialized: BTreeSet<u32>,
+    pub before_call: BTreeMap<u32, u32>,
+}
+
+impl State {
+    pub fn initialized_on_entry(&self, method: u32) -> BTreeSet<u32> {
+        if method == self.entry {
+            return BTreeSet::new();
+        }
+        self.initialized
+            .iter()
+            .chain(self.before_call.keys())
+            .copied()
+            .collect()
+    }
+
+    pub fn child(
+        &self,
+        method: u32,
+        initialized: &BTreeSet<u32>,
+        stores: &crate::bindings::HoistedStores,
+    ) -> Self {
+        // Only the module entry establishes the first store. Descendants see
+        // the parent's proven entry state through normal forward dataflow.
+        let mut child = Self {
+            entry: self.entry,
+            slots: self.slots.clone(),
+            initialized: initialized.clone(),
+            before_call: BTreeMap::new(),
+        };
+        if method == self.entry {
+            for (&slot, &pc) in &stores.module {
+                if self.slots.contains(&slot) && !initialized.contains(&slot) {
+                    child.before_call.insert(slot, pc);
+                }
+            }
+        }
+        child
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SlotOrigin {
@@ -82,11 +120,7 @@ pub(crate) fn recover(
         .iter()
         .map(|site| (site.origin_pc, site.target))
         .collect();
-    let initial = if root {
-        BTreeSet::new()
-    } else {
-        incoming.initialized.clone()
-    };
+    let initial = incoming.initialized_on_entry(method.offset);
     let mut entries = vec![None; graph.blocks.len()];
     entries[0] = Some(Initialization {
         definite: initial.clone(),
@@ -135,6 +169,7 @@ pub(crate) fn recover(
     let mut result = Recovery::default();
     let mut first_sites = BTreeMap::new();
     let mut snapshot_cost = 0usize;
+    let mut hoist_budget = 1_000_000;
     for (block_index, block) in graph.blocks.iter().enumerate() {
         let Some(mut state) = entries[block_index].clone() else {
             ensure!(
@@ -165,13 +200,17 @@ pub(crate) fn recover(
                     snapshot_cost <= 1_000_000,
                     "module_dataflow_limit: child snapshot budget"
                 );
+                let stores = if root {
+                    crate::bindings::HoistedStores::scan(
+                        &instructions[index..block.instructions.end],
+                        &mut hoist_budget,
+                    )?
+                } else {
+                    Default::default()
+                };
                 result.children.insert(
                     i.offset,
-                    State {
-                        entry: incoming.entry,
-                        slots: incoming.slots.clone(),
-                        initialized: state.definite.clone(),
-                    },
+                    incoming.child(method.offset, &state.definite, &stores),
                 );
             }
             if root && matches!(name, "return" | "returnundefined") {
@@ -516,6 +555,7 @@ fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result
         entry: entry.offset,
         slots: metadata.local_exports.iter().map(|e| e.slot).collect(),
         initialized: BTreeSet::new(),
+        before_call: BTreeMap::new(),
     };
     let mut lowered = crate::lower::lower_module(abc, entry, &instructions, isa, &state, arkts)?;
     lowered.diagnostics.extend(dependency_diagnostics);
@@ -572,6 +612,7 @@ mod tests {
             entry: 1,
             slots: BTreeSet::from([0]),
             initialized: BTreeSet::new(),
+            before_call: BTreeMap::new(),
         }
     }
     #[test]

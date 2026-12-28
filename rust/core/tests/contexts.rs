@@ -1244,3 +1244,31 @@ fn malformed_async_parent_cannot_certify_child_captures() {
         assert!(index.lower_template(&abc, &isa, &context.id).is_err());
     }
 }
+
+#[test]
+fn hoisted_exports_require_public_function_stores_without_early_observers_or_resets() {
+    for barrier in [vec![41, 0], vec![79, 4], vec![0], vec![0, 97, 0, 96, 0]] {
+        let mut code = vec![51, 0, 1, 0, 0];
+        code.extend(barrier);
+        code.extend([124, 0, 101]);
+        let (abc, isa, index) = index(
+            &[root(&code), method("reader", 0, 0, &[125, 0, 100])],
+            &exports(&["value"]),
+        );
+        let child = &index.contexts[1];
+        assert!(child.module_initialized_before_call.is_empty());
+        assert!(index.lower_template(&abc, &isa, &child.id).is_err());
+    }
+    // A sibling writer invalidates even a proven hoisted store in discovery.
+    let (abc, isa, index) = index(
+        &[
+            root(&[51, 0, 1, 0, 0, 124, 0, 51, 0, 2, 0, 0, 101]),
+            method("reader", 0, 0, &[125, 0, 100]),
+            method("writer", 0, 0, &[112, 124, 0, 101]),
+        ],
+        &exports(&["value"]),
+    );
+    let child = &index.contexts[1];
+    assert!(child.module_initialized_before_call.is_empty());
+    assert!(index.lower_template(&abc, &isa, &child.id).is_err());
+}

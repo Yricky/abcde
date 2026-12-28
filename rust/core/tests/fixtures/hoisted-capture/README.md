@@ -1,7 +1,8 @@
-# Hoisted lexical initialization
+# Hoisted lexical and module initialization
 
-The public module covers sibling functions, mutual recursion and the shared
-binding of a hoisted variable reached through another closure.
+The public module covers sibling functions, mutual recursion, the shared
+binding of a hoisted variable, self-referential exports and a nested closure
+reading its enclosing export.
 
 Rebuild the ABC 13 fixtures in this directory using DevEco es2abc.
 

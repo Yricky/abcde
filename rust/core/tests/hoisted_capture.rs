@@ -47,6 +47,36 @@ fn declaration_run_initializes_siblings_before_the_first_possible_call() {
             store
         );
 
+        let count = abc
+            .methods
+            .iter()
+            .find(|m| m.name.ends_with("#count"))
+            .unwrap();
+        let context = index
+            .contexts
+            .iter()
+            .find(|c| c.method == count.offset)
+            .unwrap();
+        let template = index.lower_template(&abc, &isa, &context.id).unwrap();
+        let requirement = &template.required_module[0];
+        assert!(!requirement.initialized_at_creation);
+        let pc = context.module_initialized_before_call[&requirement.slot];
+        assert_eq!(requirement.initialization_before_call_pc, Some(pc));
+        let entry = abc
+            .method(context.module_entry)
+            .unwrap()
+            .code
+            .as_ref()
+            .unwrap();
+        let store = entry
+            .decode(&isa)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.offset == pc)
+            .unwrap();
+        assert_eq!(store.name, "stmodulevar");
+        assert_eq!(store.operand(0).unwrap(), i64::from(requirement.slot));
+
         for source in [
             include_str!("fixtures/hoisted-capture/source.js").to_owned(),
             module.emit(ModuleFormat::EcmaScript).unwrap(),
@@ -58,7 +88,11 @@ const assert = require("node:assert/strict"), vm = require("node:vm");
 (async () => {{
     const mod = new vm.SourceTextModule({});
     await mod.link(() => assert.fail()); await mod.evaluate();
-    const {{via, parity, factory}} = mod.namespace;
+    const {{via, parity, factory, count, left, right, indirect}} = mod.namespace;
+    assert.equal(count(20), 20);
+    assert.equal(indirect()(), indirect);
+    assert.equal(left(6), "left");
+    assert.equal(right(7), "left");
     assert.equal(via(41), 42);
     const even = parity();
     for (let n = 0; n <= 20; ++n) assert.equal(even(n), n % 2 === 0);
