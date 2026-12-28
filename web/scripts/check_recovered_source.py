@@ -6,28 +6,48 @@ No task is submitted to a previously running workspace.
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
+import sys
+import time
 
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "rust/core/tests/fixtures/sendable/fieldless-o2.abc"
 RECORD = "&shared&1"
-URL = "http://127.0.0.1:16566"
 
 
 @contextmanager
 def server(binary):
-    child = subprocess.Popen([binary], stdout=subprocess.PIPE, text=True)
+    child = subprocess.Popen(
+        [str(binary), "--port", "0"],
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+        bufsize=1,
+    )
+    base_url = None
     try:
-        # The binary writes this line only after binding the listener.
-        if not select.select([child.stdout], [], [], 15)[0]:
-            raise TimeoutError("Timed out waiting for the test server")
-        if child.stdout.readline().strip() != f"ABCDecoder: {URL}/":
-            raise RuntimeError("Could not start the test server on 127.0.0.1:16566")
-        yield
+        deadline = time.monotonic() + 15
+        while base_url is None:
+            if child.poll() is not None:
+                raise RuntimeError(f"Test server exited early with status {child.returncode}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for the test server to report its URL")
+            ready, _, _ = select.select([child.stdout], [], [], remaining)
+            if not ready:
+                continue
+            line = child.stdout.readline()
+            if not line:
+                raise RuntimeError("Test server closed stdout before reporting its listening URL")
+            match = re.match(r"^ABCDecoder: (http://127\.0\.0\.1:\d+/)$", line.strip())
+            if match:
+                base_url = match.group(1)[:-1]
+        yield base_url
     finally:
         if child.poll() is None:
             child.send_signal(signal.SIGINT)
@@ -36,7 +56,8 @@ def server(binary):
             except subprocess.TimeoutExpired:
                 child.terminate()
                 child.wait(timeout=5)
-        child.stdout.close()
+        if child.stdout is not None:
+            child.stdout.close()
 
 
 def cli_views(cli, fixture, record, output_format):
@@ -55,103 +76,106 @@ def check(directory):
     assert "import lazy { Test }" in sources["simplified"]
     assert " as __abc_import_" in sources["full"]
 
-    with server(directory / "abcdecoder"), sync_playwright() as runtime:
+    with server(directory / "abcdecoder") as url, sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1220, "height": 760})
-        # Keep clipboard operations confined to this test page.
-        page.add_init_script("""
-            Object.defineProperty(navigator, "clipboard", {
-                value: {writeText: async text => { window.copiedText = text }}
-            })
-        """)
-        errors, operations = [], []
-        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page = browser.new_page(viewport={"width": 1220, "height": 760})
+            # Keep clipboard operations confined to this test page.
+            page.add_init_script("""
+                Object.defineProperty(navigator, "clipboard", {
+                    value: {writeText: async text => { window.copiedText = text }}
+                })
+            """)
+            errors, operations = [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
 
-        def track(request):
-            if request.method == "POST" and request.url == URL + "/api/tasks":
-                operations.append(request.post_data_json["operation"])
+            def track(request):
+                if request.method == "POST" and request.url == url + "/api/tasks":
+                    operations.append(request.post_data_json["operation"])
 
-        page.on("request", track)
-        page.goto(URL)
-        pane = page.locator(".tab-pane:visible")
+            page.on("request", track)
+            page.goto(url)
+            pane = page.locator(".tab-pane:visible")
 
-        def button(name):
-            return page.get_by_role("button", name=name, exact=True)
+            def button(name):
+                return page.get_by_role("button", name=name, exact=True)
 
-        def tab(name):
-            return page.get_by_role("tab", name=name, exact=True)
+            def tab(name):
+                return page.get_by_role("tab", name=name, exact=True)
 
-        def copy():
-            page.evaluate("window.copiedText = null")
-            button("复制代码").click()
-            page.wait_for_function("typeof window.copiedText === 'string'")
-            return page.evaluate("window.copiedText").rstrip("\n")
+            def copy():
+                page.evaluate("window.copiedText = null")
+                button("复制代码").click()
+                page.wait_for_function("typeof window.copiedText === 'string'")
+                return page.evaluate("window.copiedText").rstrip("\n")
 
-        button("打开文件").click()
-        page.get_by_role("textbox", name="文件路径").fill(str(FIXTURE))
-        button("打开路径").click()
-        pane.locator(".tree-row-leaf").filter(has_text="shared").first.click()
-        module = tab(RECORD + ".ts")
-        expect(module).to_have_attribute("aria-selected", "true")
-        mode = pane.get_by_role("combobox", name="源码显示")
-        expect(mode).to_have_value("full")
-        assert copy() == sources["full"]
-        mode.select_option("simplified")
-        expect(pane.locator(".view-lines")).to_contain_text("use sendable")
-        assert copy() == sources["simplified"]
-        assert "module_calls" not in operations
-
-        for call, opcode in [("Test.no()", "callthis0"), ("Other.value(…)", "callthis2")]:
-            tab("导入调用").click()
-            report = pane.get_by_role("region", name="导入调用来源")
-            locate = report.locator("tr").filter(has_text=call).get_by_role("button")
-            pc = int(locate.inner_text().split(" · ")[-1], 16)
-            locate.click()
-            footer = pane.locator(".editor-footer")
-            expect(pane.locator(".view-lines")).to_contain_text(opcode)
-            lines = copy().splitlines()
-            found = [i for i, text in enumerate(lines, 1) if text.startswith(f"{pc:08x}") and opcode in text]
-            assert len(found) == 1, (call, pc, found)
-            line = found[0]
-            expect(footer).to_contain_text(f"行 {line}，列 1")
-            print(f"PASS {call} at 0x{pc:x} on line {line} ({opcode})")
-            module.click()
-            tab("模块源码").click()
-            expect(mode).to_have_value("simplified")
-        assert operations.count("module") == operations.count("module_calls") == 1
-        assert operations.count("method") == 1
-        tab("结构信息").click()
-        pane.locator(".shared-class summary").click()
-        expect(pane.locator(".shared-class")).to_contain_text("tag")
-        # New statement kinds and loop-local captures must reach the editor
-        # through the same module response as ordinary ES source.
-        for fixture, record, expected in [
-            ("iteration-capture", "iteration_capture", "for (const __abc_item_"),
-            ("counted-capture", "counted_capture", "while (true)"),
-            ("iterator-finally", "iterator_finally", "finally {"),
-            ("enumeration", "enumeration", " in arg0)"),
-        ]:
-            path = FIXTURE.parents[1] / fixture / "o0.abc"
-            name = f"&{record}&1"
-            views = cli_views(cli, path, name, "esm")
-            assert expected in views["simplified"] and views["full"] != views["simplified"]
-            before = operations.count("module")
-            button("首页").click()
             button("打开文件").click()
-            page.get_by_role("textbox", name="文件路径").fill(str(path))
+            page.get_by_role("textbox", name="文件路径").fill(str(FIXTURE))
             button("打开路径").click()
-            pane.locator(".tree-row-leaf").filter(has_text=record).first.click()
-            expect(tab(name + ".mjs")).to_have_attribute("aria-selected", "true")
+            pane.locator(".tree-row-leaf").filter(has_text="shared").first.click()
+            module = tab(RECORD + ".ts")
+            expect(module).to_have_attribute("aria-selected", "true")
+            mode = pane.get_by_role("combobox", name="源码显示")
             expect(mode).to_have_value("full")
-            assert copy() == views["full"]
+            assert copy() == sources["full"]
             mode.select_option("simplified")
-            assert copy() == views["simplified"]
-            mode.select_option("full")
-            assert copy() == views["full"]
-            assert operations.count("module") == before + 1
-            print(f"PASS {fixture} source and clipboard match CLI across both switches")
-        assert not errors, errors
-        browser.close()
+            expect(pane.locator(".view-lines")).to_contain_text("use sendable")
+            assert copy() == sources["simplified"]
+            assert "module_calls" not in operations
+
+            for call, opcode in [("Test.no()", "callthis0"), ("Other.value(…)", "callthis2")]:
+                tab("导入调用").click()
+                report = pane.get_by_role("region", name="导入调用来源")
+                locate = report.locator("tr").filter(has_text=call).get_by_role("button")
+                pc = int(locate.inner_text().split(" · ")[-1], 16)
+                locate.click()
+                footer = pane.locator(".editor-footer")
+                expect(pane.locator(".view-lines")).to_contain_text(opcode)
+                lines = copy().splitlines()
+                found = [i for i, text in enumerate(lines, 1) if text.startswith(f"{pc:08x}") and opcode in text]
+                assert len(found) == 1, (call, pc, found)
+                line = found[0]
+                expect(footer).to_contain_text(f"行 {line}，列 1")
+                print(f"PASS {call} at 0x{pc:x} on line {line} ({opcode})")
+                module.click()
+                tab("模块源码").click()
+                expect(mode).to_have_value("simplified")
+            assert operations.count("module") == operations.count("module_calls") == 1
+            assert operations.count("method") == 1
+            tab("结构信息").click()
+            pane.locator(".shared-class summary").click()
+            expect(pane.locator(".shared-class")).to_contain_text("tag")
+            # New statement kinds and loop-local captures must reach the editor
+            # through the same module response as ordinary ES source.
+            for fixture, record, expected in [
+                ("iteration-capture", "iteration_capture", "for (const __abc_item_"),
+                ("counted-capture", "counted_capture", "while (true)"),
+                ("iterator-finally", "iterator_finally", "finally {"),
+                ("enumeration", "enumeration", " in arg0)"),
+            ]:
+                path = FIXTURE.parents[1] / fixture / "o0.abc"
+                name = f"&{record}&1"
+                views = cli_views(cli, path, name, "esm")
+                assert expected in views["simplified"] and views["full"] != views["simplified"]
+                before = operations.count("module")
+                button("首页").click()
+                button("打开文件").click()
+                page.get_by_role("textbox", name="文件路径").fill(str(path))
+                button("打开路径").click()
+                pane.locator(".tree-row-leaf").filter(has_text=record).first.click()
+                expect(tab(name + ".mjs")).to_have_attribute("aria-selected", "true")
+                expect(mode).to_have_value("full")
+                assert copy() == views["full"]
+                mode.select_option("simplified")
+                assert copy() == views["simplified"]
+                mode.select_option("full")
+                assert copy() == views["full"]
+                assert operations.count("module") == before + 1
+                print(f"PASS {fixture} source and clipboard match CLI across both switches")
+            assert not errors, errors
+        finally:
+            if browser.is_connected():
+                browser.close()
     print("PASS embedded HTTP, both source views, cached navigation and shared class structure")
 
 
