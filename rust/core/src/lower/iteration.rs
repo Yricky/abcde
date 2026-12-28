@@ -20,7 +20,7 @@ impl Iterations {
         blocks: &mut Vec<LoweredBlock>,
         owner: u32,
         origins: &mut Vec<crate::exception::ExceptionOrigin>,
-    ) -> Result<Graph> {
+    ) -> Result<Vec<u32>> {
         let mut removed = vec![false; blocks.len()];
         for info in &self.loops {
             let find = |position: usize| {
@@ -169,20 +169,21 @@ impl Iterations {
                     end: End::Done,
                     offset: stop,
                 });
-                let local = crate::cfg::Graph {
-                    blocks: graph.blocks[first..=end].to_vec(),
-                    throw_sites: graph
-                        .throw_sites
-                        .iter()
-                        .filter(|site| (graph.blocks[first].offset..stop).contains(&site.origin_pc))
-                        .map(|s| crate::cfg::ThrowSite {
-                            origin_pc: s.origin_pc,
-                            target: info.protected.dispatch(s.origin_pc),
-                        })
-                        .collect(),
-                };
-                let (statements, evidence) =
-                    super::structure_exceptions(&region, &local, &info.protected, owner)?;
+                let pcs = kept
+                    .iter()
+                    .map(|&id| graph.blocks[id].offset)
+                    .chain([stop])
+                    .collect::<Vec<_>>();
+                let sites = &graph.throw_sites;
+                let first_site = sites.partition_point(|site| site.origin_pc < pcs[0]);
+                let after = sites.partition_point(|site| site.origin_pc < stop);
+                let (statements, evidence) = super::structure_exceptions(
+                    &region,
+                    &pcs,
+                    &sites[first_site..after],
+                    &info.protected,
+                    owner,
+                )?;
                 body.extend(statements);
                 origins.extend(evidence);
             }
@@ -229,31 +230,6 @@ impl Iterations {
                 _ => {}
             }
         }
-        let projected = Graph {
-            blocks: graph
-                .blocks
-                .iter()
-                .zip(&ids)
-                .filter(|(_, id)| id.is_some())
-                .map(|(block, _)| block.clone())
-                .collect(),
-            throw_sites: graph
-                .throw_sites
-                .iter()
-                .map(|site| crate::cfg::ThrowSite {
-                    origin_pc: site.origin_pc,
-                    target: self.outer.dispatch(site.origin_pc),
-                })
-                .collect(),
-        };
-        for r in &self.outer.regions {
-            ensure!(
-                [r.start, r.handler]
-                    .iter()
-                    .all(|pc| pcs.binary_search(pc).is_ok()),
-                "unsupported_exception_region: contracted external entry"
-            );
-        }
-        Ok(projected)
+        Ok(pcs)
     }
 }

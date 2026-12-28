@@ -764,11 +764,10 @@ fn lower_inner(
         });
     }
     let mut state_machine = false;
-    let projected;
-    let (source_graph, source_layout) = if iterations.is_empty() {
-        (&graph, &layout)
+    let (pcs, source_layout) = if iterations.is_empty() {
+        (graph.blocks.iter().map(|b| b.offset).collect(), &layout)
     } else {
-        projected = iterations
+        let pcs = iterations
             .contract(
                 code,
                 &graph,
@@ -777,15 +776,19 @@ fn lower_inner(
                 &mut exception_origins,
             )
             .context("unsupported_iterator_protocol")?;
-        (&projected, &iterations.outer)
+        (pcs, &iterations.outer)
     };
     let mut body = if !source_layout.regions.is_empty() {
-        let (body, origins) =
-            structure_exceptions(&blocks, source_graph, source_layout, method.offset)?;
+        let (body, origins) = structure_exceptions(
+            &blocks,
+            &pcs,
+            &graph.throw_sites,
+            source_layout,
+            method.offset,
+        )?;
         exception_origins.extend(origins);
         body
     } else {
-        let pcs: Vec<_> = source_graph.blocks.iter().map(|b| b.offset).collect();
         match structure(&blocks) {
             Some(body) => body,
             None => {
@@ -1318,9 +1321,12 @@ fn branch_condition(i: &Instruction) -> Result<Expr> {
 
 // Contract only regions whose normal and exceptional entries, dispatch and
 // continuation can all be proved. No exception state-machine fallback exists.
+/// The lowered blocks already own their normal edges. Use only original
+/// PCs and throw sites for the projected dispatch, never stale CFG successors.
 fn structure_exceptions(
     original: &[LoweredBlock],
-    graph: &Graph,
+    pcs: &[u32],
+    throw_sites: &[crate::cfg::ThrowSite],
     layout: &crate::exception::ExceptionLayout,
     owner: u32,
 ) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
@@ -1342,13 +1348,16 @@ fn structure_exceptions(
         .iter()
         .enumerate()
         .any(|(i, b)| successors(b).iter().any(|&s| s <= i));
-    let index: BTreeMap<_, _> = graph
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.offset, i))
-        .collect();
+    ensure!(
+        pcs.len() == n && pcs.windows(2).all(|p| p[0] < p[1]),
+        "unsupported_exception_region: inconsistent block projection"
+    );
+    let index: BTreeMap<_, _> = pcs.iter().enumerate().map(|(i, &pc)| (pc, i)).collect();
     for r in &layout.regions {
+        ensure!(
+            index.contains_key(&r.start) && index.contains_key(&r.handler),
+            "unsupported_exception_region: contracted external entry"
+        );
         let handler = index[&r.handler];
         // An empty catch may share a continuation with normal execution.
         // Keep the exceptional ACC assignment inside catch. The shared
@@ -1362,13 +1371,15 @@ fn structure_exceptions(
     let mut blocks = original.to_vec();
     let mut removed = BTreeSet::new();
     let mut pending = vec![Vec::new(); n];
-    for site in &graph.throw_sites {
-        let block = graph
-            .blocks
-            .iter()
-            .rposition(|b| b.offset <= site.origin_pc)
-            .unwrap();
-        pending[block].push(site.clone());
+    for site in throw_sites {
+        let block = pcs
+            .partition_point(|&pc| pc <= site.origin_pc)
+            .checked_sub(1)
+            .context("unsupported_exception_region: unowned throw site")?;
+        pending[block].push(crate::cfg::ThrowSite {
+            origin_pc: site.origin_pc,
+            target: layout.dispatch(site.origin_pc),
+        });
     }
     fn reachable(
         blocks: &[LoweredBlock],
@@ -1444,7 +1455,7 @@ fn structure_exceptions(
         .regions
         .iter()
         .filter(|r| {
-            graph.throw_sites.iter().any(|s| {
+            pending.iter().flatten().any(|s| {
                 r.start <= s.origin_pc
                     && s.origin_pc < r.end
                     && s.target == Dispatch::Handler(r.handler)
@@ -1490,12 +1501,12 @@ fn structure_exceptions(
                 !removed.contains(&i),
                 "unsupported_exception_region: overlapping region ownership"
             );
-            if graph.blocks[i].offset < r.start || graph.blocks[i].offset >= r.end {
+            if pcs[i] < r.start || pcs[i] >= r.end {
                 // es2abc may end the interval immediately before a pure
                 // backedge. It can remain in the body only when it jumps
                 // directly back into the same protected range.
                 let latch = matches!(blocks[i].end, End::Goto(to)
-                    if to < i && (r.start..r.end).contains(&graph.blocks[to].offset))
+                    if to < i && (r.start..r.end).contains(&pcs[to]))
                     && blocks[i].statements.is_empty()
                     && pending[i].is_empty();
                 if !latch {
