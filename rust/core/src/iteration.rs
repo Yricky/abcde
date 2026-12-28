@@ -1240,3 +1240,249 @@ fn verify_spills(
     );
     Ok(restored)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exception::ExceptionLayout;
+    use crate::isa::{Isa, OperandKind};
+
+    fn load(rel: &str, suffix: &str) -> (Abc, usize) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(rel);
+        let abc = Abc::parse(std::fs::read(path).unwrap()).unwrap();
+        let index = abc
+            .methods
+            .iter()
+            .position(|m| m.name.ends_with(suffix))
+            .unwrap();
+        (abc, index)
+    }
+
+    fn return_lookup(abc: &Abc, method: &Method, ins: &[Instruction]) -> Instruction {
+        ins.iter()
+            .find(|i| {
+                i.name == "ldobjbyname"
+                    && i.operands.iter().any(|o| {
+                        o.kind == OperandKind::StringId
+                            && abc
+                                .string(abc.resolve_id(method, o.value as u32).unwrap())
+                                .is_ok_and(|s| s == "return")
+                    })
+            })
+            .expect("fixture has a return lookup")
+            .clone()
+    }
+
+    fn replace_slot(ins: &[Instruction], offset: u32, template: &Instruction) -> Vec<Instruction> {
+        let mut out = ins.to_vec();
+        let slot = out.iter_mut().find(|i| i.offset == offset).unwrap();
+        let (pc, size) = (slot.offset, slot.size);
+        *slot = template.clone();
+        slot.offset = pc;
+        slot.size = size;
+        out
+    }
+
+    #[test]
+    fn positive_control_recovers_verified_inline_completions_and_hides_offsets() {
+        let isa = Isa::load().unwrap();
+        for (file, method, expected_count) in [
+            ("iterator-exit/o0.abc", "#first", 1),
+            ("iterator-exit/o2.abc", "#first", 1),
+            ("iterator-exit/o2.abc", "#leave", 1),
+            ("iterator-multi/o2.abc", "#choose", 2),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(file);
+            let abc = Abc::parse(std::fs::read(path).unwrap()).unwrap();
+            let m = abc
+                .methods
+                .iter()
+                .find(|m| m.name.ends_with(method))
+                .unwrap();
+            let code = m.code.as_ref().unwrap();
+            let raw = code.decode(&isa).unwrap();
+            let checked = ExceptionLayout::checked(code, &raw).unwrap();
+            let it = Iterations::verify(&abc, m, code, &checked.instructions, &checked.layout)
+                .expect("genuine inline close fixture verifies");
+            let l = &it.loops[0];
+            assert_eq!(l.completions.len(), expected_count, "{file} {method}");
+            for c in &l.completions {
+                for pos in c.start..c.end {
+                    let pc = checked.instructions[pos].offset;
+                    assert!(
+                        it.contains(pc),
+                        "verified completion pc {pc:#x} must be elided"
+                    );
+                }
+            }
+        }
+        // Positive control on break exit kind as well.
+        let (abc, index) = load("iterator-exit/o2.abc", "#leave");
+        let m = &abc.methods[index];
+        let code = m.code.as_ref().unwrap();
+        let ins = code.decode(&isa).unwrap();
+        let checked = ExceptionLayout::checked(code, &ins).unwrap();
+        let it = Iterations::verify(&abc, m, code, &checked.instructions, &checked.layout).unwrap();
+        assert!(
+            it.loops[0]
+                .completions
+                .iter()
+                .any(|c| c.exit == Exit::Break)
+        );
+    }
+
+    #[test]
+    fn user_return_property_catch_is_skipped_and_left_to_protected_lowering() {
+        let (abc, index) = load("iterator-protected/o0.abc", "#within");
+        let m = &abc.methods[index];
+        let code = m.code.as_ref().unwrap();
+        let isa = Isa::load().unwrap();
+        let raw = code.decode(&isa).unwrap();
+        let checked = ExceptionLayout::checked(code, &raw).unwrap();
+        let base_ins = checked.instructions.into_owned();
+        let base = Iterations::verify(&abc, m, code, &base_ins, &checked.layout).unwrap();
+        let l = &base.loops[0];
+        let body_pc = base_ins[l.body].offset;
+        let body_end_pc = base_ins[l.back].offset;
+        let pr = l
+            .protected
+            .regions
+            .iter()
+            .find(|r| r.start > body_pc && r.end < body_end_pc)
+            .expect("user catch protected region inside loop body")
+            .clone();
+        let slot = base_ins
+            .iter()
+            .find(|i| i.offset > pr.start && i.offset < pr.end && i.name == "lda")
+            .map(|i| i.offset)
+            .unwrap();
+        let template = return_lookup(&abc, m, &raw);
+        let ins = replace_slot(&base_ins, slot, &template);
+
+        let it = Iterations::verify(&abc, m, code, &ins, &checked.layout)
+            .expect("user .return access in protected catch must not fail Iterations::verify");
+        assert_eq!(it.loops.len(), base.loops.len());
+        let got = &it.loops[0];
+        assert!(
+            got.completions.is_empty(),
+            "must claim 0 inline completions"
+        );
+        assert!(got.completions.iter().all(|c| c.close_pc != pr.start));
+        for i in &ins {
+            if (pr.start..pr.end).contains(&i.offset) {
+                assert!(
+                    !it.contains(i.offset),
+                    "unaccepted pc {:#x} hidden",
+                    i.offset
+                );
+                assert!(got.offsets.binary_search(&i.offset).is_err());
+            }
+        }
+        // The candidate's own handler is retained as a protected user catch,
+        // not dropped from handler ownership or left in outer dispatch.
+        assert!(
+            got.protected
+                .regions
+                .iter()
+                .any(|r| r.start == pr.start && r.end == pr.end && r.handler == pr.handler)
+        );
+        assert!(
+            !it.outer
+                .regions
+                .iter()
+                .any(|r| { r.start == pr.start && r.end == pr.end && r.handler == pr.handler })
+        );
+    }
+
+    #[test]
+    fn mixed_genuine_inline_close_and_invalid_return_candidate() {
+        let isa = Isa::load().unwrap();
+        for (file, suffix, slot_pc) in [
+            ("iterator-handler-exit/o0.abc", "#after", 0x50u32),
+            ("iterator-handler-exit/o0.abc", "#before", 0xaa),
+            ("iterator-handler-exit/o2.abc", "#before", 0x8b),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(file);
+            let abc = Abc::parse(std::fs::read(path).unwrap()).unwrap();
+            let m = abc
+                .methods
+                .iter()
+                .find(|m| m.name.ends_with(suffix))
+                .unwrap();
+            let code = m.code.as_ref().unwrap();
+            let raw = code.decode(&isa).unwrap();
+            let checked = ExceptionLayout::checked(code, &raw).unwrap();
+            let base_ins = checked.instructions.clone().into_owned();
+            let base = Iterations::verify(&abc, m, code, &base_ins, &checked.layout).unwrap();
+            let base_l = &base.loops[0];
+            assert!(!base_l.completions.is_empty());
+            let pr = base_l
+                .protected
+                .regions
+                .iter()
+                .find(|r| slot_pc >= r.start && slot_pc < r.end)
+                .expect("slot lies in a protected user region")
+                .clone();
+            let body_pc = base_ins[base_l.body].offset;
+            let body_end_pc = base_ins[base_l.back].offset;
+            assert!(pr.start > body_pc && pr.end < body_end_pc);
+
+            let template = return_lookup(&abc, m, &raw);
+            let ins = replace_slot(&base_ins, slot_pc, &template);
+            let key = |i: &Instruction| -> Result<String> {
+                let o = i
+                    .operands
+                    .iter()
+                    .find(|o| o.kind == OperandKind::StringId)
+                    .context("string operand")?;
+                abc.string(abc.resolve_id(m, u32::try_from(o.value)?)?)
+            };
+            // Sanity: the new lookup really sits inside `pr` with key "return".
+            assert_eq!(
+                key(&ins[ins.binary_search_by_key(&slot_pc, |i| i.offset).unwrap()]).unwrap(),
+                "return"
+            );
+
+            let it = Iterations::verify(&abc, m, code, &ins, &checked.layout)
+                .expect("valid inline close plus non-inline .return candidate must verify");
+            let l = &it.loops[0];
+            // Genuine inline close still recovered identically.
+            assert_eq!(
+                l.completions.len(),
+                base_l.completions.len(),
+                "{file} {suffix}"
+            );
+            for (got, base_c) in l.completions.iter().zip(&base_l.completions) {
+                assert_eq!(got.close_pc, base_c.close_pc);
+                assert_eq!(got.start, base_c.start);
+                assert_eq!(got.end, base_c.end);
+                assert_eq!(got.exit, base_c.exit);
+            }
+            // Invalid candidate claimed nothing, and stays unhidden.
+            assert!(l.completions.iter().all(|c| c.close_pc != pr.start));
+            for i in &ins {
+                if (pr.start..pr.end).contains(&i.offset) {
+                    assert!(
+                        !it.contains(i.offset),
+                        "candidate instruction {:#x} hidden",
+                        i.offset
+                    );
+                    assert!(l.offsets.binary_search(&i.offset).is_err());
+                }
+            }
+            // And the user catch stays protected for structured lowering.
+            assert!(
+                l.protected
+                    .regions
+                    .iter()
+                    .any(|r| r.start == pr.start && r.end == pr.end && r.handler == pr.handler)
+            );
+        }
+    }
+}

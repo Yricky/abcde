@@ -34,18 +34,25 @@ impl Renewals {
         }
         for r in &layout.regions {
             if let Some(frame) = Renewal::verify(code, ins, layout, r) {
-                if result
-                    .frames
-                    .values()
-                    .any(|f| f.first < frame.end && frame.first < f.end)
-                {
-                    return Self::default();
-                }
-                result.sites.insert(frame.next, frame.first);
-                result.frames.insert(frame.first, frame);
+                result.record(frame);
             }
         }
         result
+    }
+    /// Commit a verified frame only when its interval does not overlap an
+    /// already accepted frame. A rejected frame touches neither `frames` nor
+    /// `sites`, so every remaining frame keeps its paired site mapping.
+    fn record(&mut self, frame: Renewal) -> bool {
+        if self
+            .frames
+            .values()
+            .any(|f| f.first < frame.end && frame.first < f.end)
+        {
+            return false;
+        }
+        self.sites.insert(frame.next, frame.first);
+        self.frames.insert(frame.first, frame);
+        true
     }
     pub fn canonical(&self, site: u32) -> u32 {
         self.sites.get(&site).copied().unwrap_or(site)
@@ -247,5 +254,154 @@ impl Renewal {
             saves: ins[save].offset..ins[pop].offset,
             restores: ins[next].offset..ins[update].offset,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::{Instruction, Isa};
+
+    fn spliced_counted_loop(
+        fixture: &str,
+        suffix: &str,
+        copies: usize,
+    ) -> (Code, Vec<Instruction>, ExceptionLayout) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let abc = crate::abc::Abc::parse(std::fs::read(path).unwrap()).unwrap();
+        let m = abc
+            .methods
+            .iter()
+            .find(|m| m.name.ends_with(suffix))
+            .unwrap();
+        let code = m.code.as_ref().unwrap();
+        let isa = Isa::load().unwrap();
+        let raw = code.decode(&isa).unwrap();
+        let base_layout = ExceptionLayout::new(code, &raw).unwrap();
+        let max_pc = raw.iter().map(|i| i.offset + i.size).max().unwrap();
+        let delta = max_pc + 0x100;
+        let mut ins = Vec::new();
+        let mut regions = Vec::new();
+        for k in 0..copies {
+            let shift = delta * k as u32;
+            for i in &raw {
+                let mut copy = i.clone();
+                copy.offset += shift;
+                ins.push(copy);
+            }
+            for r in &base_layout.regions {
+                regions.push(Region {
+                    start: r.start + shift,
+                    end: r.end + shift,
+                    handler: r.handler + shift,
+                    handler_end: r.handler_end + shift,
+                });
+            }
+        }
+        ins.sort_by_key(|i| i.offset);
+        let header_code = Code {
+            num_vregs: code.num_vregs,
+            num_args: code.num_args,
+            bytes: code.bytes.clone(),
+            tries: vec![],
+        };
+        (header_code, ins, ExceptionLayout { regions })
+    }
+
+    fn clone_frame(f: &Renewal) -> Renewal {
+        Renewal {
+            first: f.first,
+            head: f.head,
+            next: f.next,
+            end: f.end,
+            saves: f.saves.clone(),
+            restores: f.restores.clone(),
+        }
+    }
+
+    #[test]
+    fn renewals_verify_retains_all_disjoint_verified_renewals() {
+        for (fixture, suffix) in [
+            ("counted-capture/o0.abc", "#both"),
+            ("counted-capture/o2.abc", "#indices"),
+        ] {
+            let (code, ins, layout) = spliced_counted_loop(fixture, suffix, 3);
+            let r = Renewals::verify(&code, &ins, &layout);
+            assert_eq!(r.iter().count(), 3, "{fixture} {suffix}");
+            assert_eq!(r.frames.len(), 3);
+            assert_eq!(r.sites.len(), 3);
+            for f in r.iter() {
+                assert_eq!(r.canonical(f.next), f.first);
+                assert!(r.get(f.first).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_candidate_is_excluded_without_touching_maps_or_siblings() {
+        let (code, ins, layout) = spliced_counted_loop("counted-capture/o2.abc", "#both", 3);
+        let verified: Vec<Renewal> = layout
+            .regions
+            .iter()
+            .filter_map(|r| Renewal::verify(&code, &ins, &layout, r))
+            .collect();
+        assert_eq!(verified.len(), 3);
+        let fa = &verified[0];
+        let fb = &verified[1];
+        let fc = &verified[2];
+
+        // Overlapping conflicting candidates with distinct `next` and `first`
+        // markers so any partial insertion into either map is observable.
+        let overlap_a = Renewal {
+            first: fa.first + 1, // nested inside fa's [first, end) interval
+            head: fa.head,
+            next: 0xdead_0001,
+            end: fa.end - 1,
+            saves: fa.saves.clone(),
+            restores: fa.restores.clone(),
+        };
+        let overlap_b = Renewal {
+            first: fb.first, // same frames key as fb: must not overwrite fb
+            head: fb.head,
+            next: 0xdead_0002,
+            end: fb.end - 1,
+            saves: fb.saves.clone(),
+            restores: fb.restores.clone(),
+        };
+
+        let mut r = Renewals::default();
+        assert!(r.record(clone_frame(fa)));
+        assert!(!r.record(overlap_a));
+        assert!(r.record(clone_frame(fb)));
+        assert!(!r.record(overlap_b));
+        assert!(r.record(clone_frame(fc)));
+
+        assert_eq!(r.iter().count(), 3);
+        assert_eq!(
+            r.frames.keys().copied().collect::<Vec<_>>(),
+            vec![fa.first, fb.first, fc.first]
+        );
+        assert_eq!(
+            r.sites.keys().copied().collect::<Vec<_>>(),
+            vec![fa.next, fb.next, fc.next]
+        );
+        for valid in [fa, fb, fc] {
+            let kept = r.get(valid.first).unwrap();
+            assert_eq!(
+                (kept.first, kept.head, kept.next, kept.end),
+                (valid.first, valid.head, valid.next, valid.end)
+            );
+            assert_eq!(kept.saves, valid.saves);
+            assert_eq!(kept.restores, valid.restores);
+            assert_eq!(r.canonical(valid.next), valid.first);
+            assert!(r.private_restore(valid.first, valid.restores.start));
+            assert!(!r.reads_in_body(valid.first, valid.saves.start));
+        }
+        assert!(!r.sites.contains_key(&0xdead_0001));
+        assert!(!r.sites.contains_key(&0xdead_0002));
+        assert_eq!(r.canonical(0xdead_0001), 0xdead_0001);
+        assert!(r.get(fa.first + 1).is_none());
     }
 }
