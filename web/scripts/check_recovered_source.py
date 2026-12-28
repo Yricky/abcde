@@ -39,14 +39,19 @@ def server(binary):
         child.stdout.close()
 
 
-def check(directory):
-    cli = directory / "abcde"
-    sources = {}
-    for mode in ("full", "simplified"):
-        sources[mode] = subprocess.run(
-            [cli, "module", FIXTURE, "--record", RECORD, "--format", "arkts", "--view", mode],
+def cli_views(cli, fixture, record, output_format):
+    return {
+        mode: subprocess.run(
+            [cli, "module", fixture, "--record", record, "--format", output_format, "--view", mode],
             check=True, capture_output=True, text=True,
         ).stdout.rstrip("\n")
+        for mode in ("full", "simplified")
+    }
+
+
+def check(directory):
+    cli = directory / "abcde"
+    sources = cli_views(cli, FIXTURE, RECORD, "arkts")
     assert "import lazy { Test }" in sources["simplified"]
     assert " as __abc_import_" in sources["full"]
 
@@ -118,6 +123,33 @@ def check(directory):
         tab("结构信息").click()
         pane.locator(".shared-class summary").click()
         expect(pane.locator(".shared-class")).to_contain_text("tag")
+        # New statement kinds and loop-local captures must reach the editor
+        # through the same module response as ordinary ES source.
+        for fixture, record, expected in [
+            ("iteration-capture", "iteration_capture", "for (const __abc_item_"),
+            ("counted-capture", "counted_capture", "while (true)"),
+            ("iterator-finally", "iterator_finally", "finally {"),
+            ("enumeration", "enumeration", " in arg0)"),
+        ]:
+            path = FIXTURE.parents[1] / fixture / "o0.abc"
+            name = f"&{record}&1"
+            views = cli_views(cli, path, name, "esm")
+            assert expected in views["simplified"] and views["full"] != views["simplified"]
+            before = operations.count("module")
+            button("首页").click()
+            button("打开文件").click()
+            page.get_by_role("textbox", name="文件路径").fill(str(path))
+            button("打开路径").click()
+            pane.locator(".tree-row-leaf").filter(has_text=record).first.click()
+            expect(tab(name + ".mjs")).to_have_attribute("aria-selected", "true")
+            expect(mode).to_have_value("full")
+            assert copy() == views["full"]
+            mode.select_option("simplified")
+            assert copy() == views["simplified"]
+            mode.select_option("full")
+            assert copy() == views["full"]
+            assert operations.count("module") == before + 1
+            print(f"PASS {fixture} source and clipboard match CLI across both switches")
         assert not errors, errors
         browser.close()
     print("PASS embedded HTTP, both source views, cached navigation and shared class structure")
