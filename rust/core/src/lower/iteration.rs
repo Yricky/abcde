@@ -58,6 +58,26 @@ impl Iterations {
                 ),
             ];
             let test = find(info.test);
+            // Pure, local initializer copies execute once, including on the
+            // empty path. No surrounding handler can observe the acquisition.
+            for i in start + 1..test {
+                if !blocks[i].statements.is_empty() {
+                    ensure!(
+                        graph.blocks[i]
+                            .instructions
+                            .clone()
+                            .any(|p| info.setup.contains(&p)),
+                        "unexpected iterator setup operation"
+                    );
+                    let copies = std::mem::take(&mut blocks[i].statements);
+                    blocks[start].statements.extend(copies);
+                }
+            }
+            let updates = info.latches.iter().map(|&p| find(p)).collect::<Vec<_>>();
+            let back_target = match blocks[end].end {
+                End::Goto(to) if updates.contains(&to) => to,
+                _ => test,
+            };
             // An inline completion may sit between two user arms. Keep
             // the first block (which may have a user prefix) and remap
             // all ordinary edges around the proven private instructions.
@@ -75,8 +95,12 @@ impl Iterations {
             }
             let kept: Vec<_> = (first..end).filter(|i| !skip.contains(i)).collect();
             let compact = |target: usize| -> Result<usize> {
-                if target == end || target == test {
-                    return Ok(kept.len());
+                let target = if target == end { back_target } else { target };
+                if target == test {
+                    return Ok(kept.len() + updates.len());
+                }
+                if let Some(i) = updates.iter().position(|&block| block == target) {
+                    return Ok(kept.len() + i);
                 }
                 kept.binary_search(&target)
                     .ok()
@@ -99,7 +123,7 @@ impl Iterations {
                     }
                 } else {
                     match &block.end {
-                        End::Goto(to) if *to == end || *to == test => End::Done,
+                        End::Goto(to) if compact(*to)? == kept.len() + updates.len() => End::Done,
                         End::Goto(to) => End::Goto(compact(*to)?),
                         End::Branch(c, a, b) => End::Branch(c.clone(), compact(*a)?, compact(*b)?),
                         End::Throw(value) => End::Throw(value.clone()),
@@ -109,6 +133,18 @@ impl Iterations {
                 region.push(LoweredBlock {
                     statements: std::mem::take(&mut block.statements),
                     end,
+                    offset: block.offset,
+                });
+            }
+            for &id in &updates {
+                let block = &mut blocks[id];
+                ensure!(
+                    matches!(block.end, End::Goto(to) if to == test),
+                    "invalid iterator update block"
+                );
+                region.push(LoweredBlock {
+                    statements: std::mem::take(&mut block.statements),
+                    end: End::Done,
                     offset: block.offset,
                 });
             }

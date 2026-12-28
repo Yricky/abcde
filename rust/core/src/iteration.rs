@@ -25,6 +25,8 @@ pub(crate) struct Loop {
     pub(crate) back: usize,
     pub(crate) exit: usize,
     pub(crate) test: usize,
+    pub(crate) setup: std::ops::Range<usize>,
+    pub(crate) latches: Vec<usize>,
     pub(crate) close: usize,
     pub(crate) item: i64,
     pub(crate) condition_pc: u32,
@@ -190,11 +192,55 @@ fn verify_loop(
     // (including dead checks after rethrow). Project only after validating
     // every additional operation and its exact destination.
     let debug = ins.get(at + 2).is_some_and(|i| i.name == "lda");
-    let head_indices = if debug {
-        [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17]
-    } else {
-        std::array::from_fn(|i| i)
-    };
+    // O2 can put loop-carried copies between acquisition and the
+    // per-iteration test. It also schedules some update blocks between
+    // the done branch and the load of step.value, bypassed by a jump.
+    let mut idx = at;
+    let mut setup = at..at;
+    let mut latches = Vec::new();
+    let mut head_indices = [0; HEAD.len()];
+    for (n, &op) in HEAD.iter().enumerate() {
+        if debug && matches!(n, 2 | 10) {
+            idx += 1;
+        }
+        if !debug && n == 6 {
+            let start = idx;
+            while ins.get(idx).is_some_and(|i| i.name == "mov") {
+                idx += 1;
+            }
+            setup = start..idx;
+        }
+        if !debug && n == 13 && ins.get(idx).is_some_and(|i| i.name == "jmp") {
+            let pc = jump_target(&ins[idx])?;
+            let limit = ins
+                .binary_search_by_key(&pc, |i| i.offset)
+                .ok()
+                .context("iterator value boundary")?;
+            ensure!(limit > idx + 1, "invalid update bypass");
+            idx += 1;
+            while idx < limit {
+                let start = idx;
+                while idx < limit && ins[idx].name == "mov" {
+                    idx += 1;
+                }
+                ensure!(
+                    idx > start
+                        && idx < limit
+                        && ins[idx].name == "jmp"
+                        && jump_target(&ins[idx])? == ins[at + head_indices[6]].offset,
+                    "invalid iterator update edge"
+                );
+                latches.push(start);
+                idx += 1;
+            }
+        }
+        ensure!(
+            ins.get(idx).is_some_and(|i| i.name == op),
+            "unverified iterator header"
+        );
+        head_indices[n] = idx - at;
+        idx += 1;
+    }
     let close_indices = if debug {
         [
             0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 17, 18, 19, 21, 23, 24, 27, 28,
@@ -202,15 +248,9 @@ fn verify_loop(
     } else {
         std::array::from_fn(|i| i)
     };
-    let body = at + if debug { 18 } else { HEAD.len() };
-    let header = ins
-        .get(at..body)
-        .context("truncated iterator acquisition")?;
+    let body = idx;
+    let header = &ins[at..body];
     let h = head_indices.map(|i| &header[i]);
-    ensure!(
-        h.iter().map(|i| i.name.as_str()).eq(HEAD),
-        "unverified iterator header"
-    );
     let exit_pc = jump_target(h[12])?;
     let exit = ins
         .binary_search_by_key(&exit_pc, |i| i.offset)
@@ -328,7 +368,9 @@ fn verify_loop(
     } else {
         (f[0], f[14])
     };
-    let normal_back = backedge.name == "jmp" && jump_target(backedge)? == h[6].offset;
+    let mut continue_pcs = BTreeSet::from([h[6].offset]);
+    continue_pcs.extend(latches.iter().map(|&pos| ins[pos].offset));
+    let normal_back = backedge.name == "jmp" && continue_pcs.contains(&jump_target(backedge)?);
     let handler = back + 1;
     let body_end = if normal_back { back } else { handler };
     ensure!(
@@ -402,6 +444,26 @@ fn verify_loop(
         user_start += 2;
         private.extend([saved_iterator, saved_done]);
     }
+    let mut visible_copies = BTreeSet::new();
+    for pos in setup
+        .clone()
+        .chain(at + head_indices[12] + 1..at + head_indices[13])
+    {
+        let i = &ins[pos];
+        if i.name == "mov" {
+            let dest = i.operand(0)?;
+            let src = i.operand(1)?;
+            ensure!(
+                local(dest)
+                    && local(src)
+                    && !private.contains(&dest)
+                    && !private.contains(&src)
+                    && (!setup.contains(&pos) || (dest != step && src != step)),
+                "iterator state escapes through an update copy"
+            );
+            visible_copies.insert(i.offset);
+        }
+    }
     let mut hidden = BTreeSet::new();
     for c in &completions {
         if let Exit::Return(Some(r)) = c.exit {
@@ -425,7 +487,7 @@ fn verify_loop(
             if is_jump(&i.name) {
                 let target = jump_target(i)?;
                 ensure!(
-                    target == h[6].offset
+                    continue_pcs.contains(&target)
                         || (normal_back && target == f[0].offset)
                         || (target > i.offset
                             && target < ins[user_end].offset
@@ -459,7 +521,7 @@ fn verify_loop(
     verify_next_lifetime(
         &ins[user_start..user_end],
         next,
-        h[6].offset,
+        &continue_pcs,
         normal_back.then_some(f[0].offset),
         &exits,
         limit,
@@ -479,12 +541,15 @@ fn verify_loop(
         exit,
         item,
         test: at + head_indices[6],
+        setup,
+        latches,
         close: back + close_indices[5],
         condition_pc: h[12].offset,
         value_pc: h[14].offset,
         store_pc: h[15].offset,
         offsets: header
             .iter()
+            .filter(|i| !visible_copies.contains(&i.offset))
             .chain(&ins[body..user_start])
             .chain(hidden.into_iter().map(|pos| &ins[pos]))
             .chain(&ins[user_end..exit])
@@ -500,7 +565,7 @@ fn verify_loop(
 fn verify_next_lifetime(
     body: &[Instruction],
     next: i64,
-    test: u32,
+    continues: &BTreeSet<u32>,
     back: Option<u32>,
     completions: &BTreeMap<u32, Exit>,
     limit: i64,
@@ -529,7 +594,7 @@ fn verify_next_lifetime(
         }
         if is_jump(&i.name) {
             let target = jump_target(i)?;
-            if target == test || Some(target) == back {
+            if continues.contains(&target) || Some(target) == back {
                 ensure!(state == METHOD, "overwritten iterator next on backedge");
             } else {
                 let to = body
