@@ -502,7 +502,7 @@ node validation/probes/async_real_modules.cjs /tmp/abcde-async-7b1-modules-final
 
 ## 源码 IR 与数据流分析
 
-Rust 解码器和元数据浏览器共用 [ISA 24 快照](core/resources/isa-24.json)。这份快照来自本项目工作区的 ABC 24 指令表，Rust 构建已脱离 Kotlin 资源路径。升级时需要一起核对版本、指令编码、浏览器展示、源码恢复与真实编译器样本。
+Rust 解码器和元数据浏览器共用 [ISA 24 快照](core/resources/isa-24.json)（`24.0.0.0`，通过 `include_str!` 内嵌进二进制）。Kotlin 工程已归档，这份 JSON 是仓库唯一维护的指令表，不依赖 Kotlin 资源目录。升级时使用 `rust/tools/update_isa.py` 从固定 commit（或校验 `--sha256`）的上游 `isa.yaml` 生成，并用 `--check` 做离线格式与结构校验；升级后需核对指令编码、浏览器展示、源码恢复与真实编译器样本。
 
 从仓库根目录可以直接导出模块 IR。命令保留 lazy 导入，无需指定源码方言，也不会调用源码生成器。现有 `module --ir` 继续随完整源码生成附加文件。
 

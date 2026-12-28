@@ -41,7 +41,7 @@ python3 scripts/check_recovered_source.py
 
 客户端测试验证异步创建后取消、轮询连接失败、源失效、取消后的迟到结果。浏览器契约测试需 Python Playwright / Chromium；它拦截测试浏览器中的 API 并使用显式测试响应，覆盖全量模块/包文件虚拟树、同名条目身份、标签切换不重新请求、只读源码/调试、恢复诊断、No Code、资源类型与动态限定条件、搜索取消、文件变化、标签关闭和偏好。报告写入 `/tmp/abcdecoder-contract`，不进入仓库。**该契约测试不证明 Rust 解析正确性、真实 HAP 流程或 macOS 原生文件选择已经验收。**
 
-运行资源均来自本机，包括 Monaco worker、图标与字体，不依赖 CDN。界面图标直接复用 Compose 项目 `abcdecoder/src/jvmMain/resources/ic` 的 SVG（含明暗两套变体，JetBrains 图标为 Apache-2.0），复制在 `public/ic`；没有 Compose 对应资源的少数图标保留内联回退。JetBrains Mono 的 OFL 许可位于 `public/fonts/OFL.txt`。Monaco 主包构建仍有大 chunk 提示；功能与类型检查不受影响。
+运行资源均来自本机，包括 Monaco worker、图标与字体，不依赖 CDN。界面图标沿用原 Compose 工程的 SVG（含明暗两套变体，JetBrains 图标为 Apache-2.0），已静态复制保存在 `public/ic`（Kotlin 工程已归档，构建不依赖其目录）；没有 Compose 对应资源的少数图标保留内联回退。JetBrains Mono 的 OFL 许可位于 `public/fonts/OFL.txt`。Monaco 主包构建仍有大 chunk 提示；功能与类型检查不受影响。
 
 2026-10-19 的生产内嵌服务 CUA 检查已覆盖真实 HAP 目录、完整模块源码、恢复失败诊断/结构入口、方法反汇编和调试 JSON、方法名搜索跳转、字符串扫描取消、资源类型全库过滤、多限定条件和关联 WebP 预览，以及关闭 HAP 返回首页。Monaco 只读，检查期间未记录浏览器 warning/error。记录与截图位于 `/tmp/abcdecoder-real-ui/`。此项检查使用路径输入；不包含系统文件选择框的实际选取，也没有改写原始 HAP 来触发文件变化。
 

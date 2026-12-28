@@ -1,81 +1,75 @@
 # ABCDE
-> OpenHarmony逆向工具包 by Yricky
-> 
-> 项目中的其他文档：
-> - [将abcde(abc文件解析库)引入项目](docs/libabcde.md)
-> - [包体积分析工具示例](examples/abclen)
-> - [字符串查找工具示例](examples/findStr)
 
+OpenHarmony 方舟字节码（ABC / HAP）解析、反汇编与源码恢复工具。
 
+> **项目状态（2026-12-28 起）**：当前仓库**只维护 Rust 技术栈**（`rust/` 核心库与 CLI/本地服务，以及 `web/` Web 前端）。
+> 原 Kotlin Multiplatform / Compose 桌面端与 Kotlin 反编译器已**归档，不再维护**。
 
-ABCDE是一个使用Kotlin编写的OpenHarmony逆向工具包，目前已经实现的功能为解析方舟字节码文件中
-的类信息、方法信息、字面量数组信息以及对方法进行反汇编，解析资源索引文件等功能。
+## 当前架构
 
-该工具核心功能由纯kotlin（jvm）实现，因此可以提供平台无关的jar包供java工程引用并二次开发
+| 目录 / Crate | 说明 |
+|---|---|
+| `rust/core`（`abcde-core`） | ABC 容器与元数据解析、ISA 指令解码、字节码控制流/协议证明与源码恢复、自有 typed source IR、IR 数据流与调用来源分析（`analysis`）。源码经 Oxc AST 直接构造并重新 parse/semantic 校验。 |
+| `rust/cli`（`abcde-cli`，二进制 `abcde`） | 命令行工具：反汇编、模块/方法反编译（支持 `--view full/simplified`）、IR 与分析导出（`method-ir` / `module-ir` / `context-ir`）、批量模块恢复扫描。 |
+| `rust/server-app`（`abcdecoder-server`，二进制 `abcdecoder`） | 本地 HTTP 服务与宿主边界（独立 worker 线程执行任务），编译期内嵌 `web/dist`。 |
+| `web/` | Vue 3 + Monaco 前端，提供模块/方法源码双视图切换、反汇编跳转、导入调用来源与资源/结构浏览。 |
 
-## 构建
-### 环境需求
-- JDK17+
+详细使用、恢复范围与验证边界见：
+- [Rust 核心与 CLI 文档](rust/README.md)
+- [Web 前端与端到端验证文档](web/README.md)
 
-### 构建UberJar
-```shell
-./gradlew :abcdecoder:packageReleaseUberJarForCurrentOS
-```
-> 也可以去[github actions](https://github.com/Yricky/abcde/actions)
-> 中下载最新的构建
+## 快速开始
 
-## 功能演示
-### 主页面
-![main](docs/image/2025-01-02%2000.44.07.webp)
-可以拖入或点击打开文件，支持文件类型有.abc、.hap、.index等
-### hap页面
-![hap](docs/image/2025-01-02%2000.45.38.webp)
-这里可以以树形结构查看hap中的内容，其中的abc和index文件能够点击打开。
-如果解析成功，该hap的部分包信息将在右侧展示。
-### 资源索引查看页面
-![resi](docs/image/2025-01-02%2000.46.57.webp)
-![resi2](docs/image/2025-01-02%2000.47.01.webp)
+Rust server 在编译时通过 `rust-embed` 内嵌 `web/dist`（`web/dist` 被 git 忽略、不随仓库提交），因此**首次构建或干净克隆后必须先构建前端**，再编译 Rust：
 
-这里提供与android studio查看arsc类似的功能，可以查看openHarmony
-资源索引文件中的内容，并支持按类型区分和名称+内容的查找。
-### abc文件查看页面
-![abc](docs/image/2025-01-02%2000.48.52.webp)
-这里可以按照树形结构查看abc字节码文件中的类信息，支持按名称查找。左侧
-信息页签也支持查看字节码版本、校验和等信息。
-### 类信息和字节码查看
-![class](docs/image/2025-01-02%2000.50.08.webp)
-点入某个类后，可以查看类的方法和字段。支持简单的索引，左侧信息页签中可以查看
-这个类的导入导出信息
-![bytecode](docs/image/2025-01-02%2000.50.37.webp)
-点击类中的某个方法即可查看该方法的字节码。
+```sh
+# 1. 前端依赖与构建（packageManager 见 web/package.json）
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
 
-> 这里展示的字节码相比于官方工具，额外提供了如下实用功能：
-> 1. 对于引用了导入模块的指令，展示可读的模块导入
-> 2. 如果是Hap包中的abc文件，会同时尝试解析hao包中的资源索引并在引用处展示为字符串
-> 3. ctrl+单击指令引用的方法可以跳转
+# 2. Rust 静态检查与测试（CI 见 .github/workflows/rust-web.yml）
+cargo fmt --manifest-path rust/Cargo.toml --all --check
+cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
-### 反编译（实验性）
-
-ABCDE支持将部分方舟字节码反编译为js代码。这项功能目前处于实验阶段，有以下局限性：
-- 不支持包含tryCatch的函数
-- 不支持部分字节码，如async相关字节码等
-- 反编译js代码为直译，尚未优化，可读性不够高。
-
-![discompiler_demo](docs/image/2025-03-09%2021.58.31.webp)
-
-
-
-### 命令行
-目前支持使用命令行解析出abc文件中的class列表和资源索引文件中的内容
-以下是命令行示例：
-
-> dump class
-```shell
-java -jar /path/to/abcdecoder.jar --cli --dump-class /path/to/module.abc [--out=out.txt]
+# 3. 构建并启动本地服务（默认监听 http://127.0.0.1:16566）
+cargo build --release --locked --manifest-path rust/Cargo.toml --workspace --bins
+./rust/target/release/abcdecoder
 ```
 
-> dump index
-```shell
-java -jar /path/to/abcdecoder.jar --cli --dump-index /path/to/resources.index [--out=out.json]
+常用 CLI 示例（在仓库根目录执行，使用内置公开 fixture）：
+
+```sh
+# 恢复单个模块为 ArkTS 源码，并切换完整 / 简化视图
+cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli -- \
+  module rust/core/tests/fixtures/sendable/fieldless-o2.abc \
+  --record '&shared&1' --format arkts --view simplified --out /tmp/module.ts
+
+# 导出模块 IR 及数据流 / 调用来源分析 JSON
+cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli -- \
+  module-ir rust/core/tests/fixtures/array-flow/o2.abc \
+  --record '&arrayflow&1' --out /tmp/module.ir.json
 ```
 
+## ISA 指令表
+
+Rust 解码器与 Web 元数据浏览共用内嵌快照 `rust/core/resources/isa-24.json`（版本 `24.0.0.0`，通过 `include_str!` 编译进二进制，不依赖任何外部语言目录）。
+
+ISA schema 的独立生成与校验脚本已迁移到 Rust 侧：`rust/tools/update_isa.py`（依赖 Python 3 与 PyYAML）。升级指令表时请固定上游 `arkcompiler_runtime_core` 的具体 commit 或校验 SHA-256，并用 `--check` 做离线一致性检查，不要直接拉取浮动 `master` 覆写：
+
+```sh
+# 离线校验当前内置快照的 schema 合法性与规范格式（CI 友好）
+python3 -B rust/tools/update_isa.py --check
+
+# 从固定版本的本地 isa.yaml 生成 / 更新
+python3 -B rust/tools/update_isa.py --input /path/to/isa.yaml
+```
+
+## 历史 Kotlin 归档说明
+
+Kotlin 归档信息（仅供查阅历史实现，不参与当前构建）：
+
+- **tag `archive/kotlin-final`**：移除 Kotlin 工程前的最后一个完整提交，包含原 Gradle 构建、Compose 桌面端（`abcdecoder/`）、Kotlin 解析库与反编译器（`modules/`）以及 Kotlin 示例（`examples/`）。
+- **分支 `archive/kotlin-wip`**：归档前本地未提交 Kotlin 改动（旧 v1 反编译清理、v2 async 字符串恢复原型、`isa.json` 24.0.0.0 本地副本等）的留档，不含任何后续维护承诺。
+- `docs/` 下保留的历史设计文档与验证报告反映其各自日期时的架构状态；阅读时以 `rust/README.md` 的现行契约说明为准。
+- 原 Compose 工程使用的界面 SVG 图标与 JetBrains Mono 字体已静态保存在 `web/public/` 下，Web 构建运行不依赖原 Kotlin 目录。

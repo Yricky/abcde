@@ -4,9 +4,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 const props = defineProps<{ name: string; size?: number }>();
 
 /**
- * Names that exist in the original Compose project map to the exact SVG
- * resources under `abcdecoder/src/jvmMain/resources/ic` (copied verbatim to
- * `public/ic`). Compose switches between the `_dark` and light variants.
+ * Names from the archived Compose project map to the exact SVG resources
+ * stored verbatim under `public/ic` (originally copied from the Kotlin
+ * `abcdecoder` resources). Compose switches between `_dark` and light variants.
  */
 const compose: Record<string, string> = {
   folder: "folder",
