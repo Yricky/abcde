@@ -1,4 +1,4 @@
-//! Structure a closed acyclic region without copying shared branch bodies.
+//! Structure closed regions with forward branches and single-entry loops.
 //! The normal postdominator walk produces the most compact output. In graphs
 //! with crossing joins, split at multi-entry tails. A local boolean records
 //! traversal of exactly one incoming edge. Forward order guarantees the tail
@@ -6,6 +6,10 @@
 use super::{End, Expr, LoweredBlock, Statement, Stmt};
 
 pub(super) fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
+    forward(blocks).or_else(|| loops(blocks))
+}
+
+fn forward(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
     super::structure(blocks).or_else(|| shared_tails(blocks))
 }
 
@@ -127,4 +131,166 @@ fn shared_tails(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
         }
     }
     Some(body)
+}
+
+/// Contract innermost single-entry loops with a single normal exit. Within
+/// each iteration a backedge is the virtual end of the body, and an exit is
+/// a native break. A return or throw already has the correct completion.
+/// This runs after region ownership and throw dispatch have been checked.
+fn loops(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
+    fn targets(end: &End) -> impl Iterator<Item = usize> {
+        let edges = match *end {
+            End::Branch(_, a, b) => [Some(a), Some(b)],
+            End::Goto(a) => [Some(a), None],
+            _ => [None, None],
+        };
+        edges.into_iter().flatten()
+    }
+    if blocks.len() > 512 {
+        return None;
+    }
+    let mut blocks = blocks.to_vec();
+    for _ in 0..32 {
+        let n = blocks.len();
+        let Some(head) = blocks
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| targets(&b.end).find(|&to| to <= i))
+        else {
+            return forward(&blocks);
+        };
+        let last = blocks
+            .iter()
+            .rposition(|b| targets(&b.end).any(|to| to == head))?;
+        let size = last + 1 - head;
+        let mut exits = std::collections::BTreeSet::new();
+        for (i, b) in blocks.iter().enumerate() {
+            let inside = (head..=last).contains(&i);
+            if inside && matches!(b.end, End::Done) {
+                exits.insert(n);
+            }
+            for to in targets(&b.end) {
+                if inside {
+                    if to < head || to > last {
+                        exits.insert(to);
+                    } else if to != head && to <= i {
+                        return None;
+                    }
+                } else if head < to && to <= last {
+                    return None;
+                }
+            }
+        }
+        let exit = *exits.first()?;
+        if exits.len() != 1 || exit <= last || exit > n {
+            return None;
+        }
+        let local = |to| {
+            if to == head {
+                size + 1
+            } else if to == exit {
+                size
+            } else {
+                to - head
+            }
+        };
+        let mut inner: Vec<_> = blocks.drain(head..=last).collect();
+        let offset = inner[0].offset;
+        for b in &mut inner {
+            b.end = match std::mem::replace(&mut b.end, End::Done) {
+                End::Goto(to) if to == head => End::Done,
+                End::Goto(to) => End::Goto(local(to)),
+                End::Branch(c, a, d) => End::Branch(c, local(a), local(d)),
+                End::Done => End::Goto(size),
+                other => other,
+            };
+        }
+        inner.push(LoweredBlock {
+            offset,
+            statements: vec![Statement::synthetic(Stmt::Break)],
+            end: End::Done,
+        });
+        let body = forward(&inner)?;
+        let adjust = |to: usize| if to > last { to - (size - 1) } else { to };
+        for b in &mut blocks {
+            match &mut b.end {
+                End::Goto(to) => *to = adjust(*to),
+                End::Branch(_, a, d) => {
+                    *a = adjust(*a);
+                    *d = adjust(*d);
+                }
+                _ => {}
+            }
+        }
+        blocks.insert(
+            head,
+            LoweredBlock {
+                offset,
+                statements: vec![Statement::at(
+                    offset,
+                    Stmt::While {
+                        condition: Expr::Bool(true),
+                        body,
+                    },
+                )],
+                end: if exit == n {
+                    End::Done
+                } else {
+                    End::Goto(adjust(exit))
+                },
+            },
+        );
+    }
+    forward(&blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn check(ends: Vec<End>) -> Option<Vec<Statement>> {
+        let blocks = ends
+            .into_iter()
+            .enumerate()
+            .map(|(i, end)| LoweredBlock {
+                offset: i as u32,
+                statements: vec![],
+                end,
+            })
+            .collect::<Vec<_>>();
+        structure(&blocks)
+    }
+
+    #[test]
+    fn loops_require_one_entry_and_one_normal_exit() {
+        let branch = |a, b| End::Branch(Expr::name("flag"), a, b);
+        assert!(check(vec![End::Goto(0)]).is_none());
+        assert!(
+            check(vec![
+                branch(1, 2),
+                branch(2, 3),
+                End::Goto(1),
+                End::Return(None)
+            ])
+            .is_none()
+        );
+        assert!(
+            check(vec![
+                branch(1, 3),
+                branch(2, 4),
+                End::Goto(0),
+                End::Return(None),
+                End::Return(None)
+            ])
+            .is_none()
+        );
+        assert!(
+            check(vec![
+                branch(1, 3),
+                branch(2, 0),
+                End::Goto(0),
+                End::Return(None)
+            ])
+            .is_some()
+        );
+    }
 }

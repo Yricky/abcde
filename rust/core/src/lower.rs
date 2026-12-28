@@ -1281,12 +1281,10 @@ fn structure_exceptions(
             _ => vec![],
         }
     }
-    for (i, b) in original.iter().enumerate() {
-        ensure!(
-            successors(b).iter().all(|&s| s > i),
-            "unsupported_exception_region: cyclic/backward normal control flow"
-        );
-    }
+    let cyclic = original
+        .iter()
+        .enumerate()
+        .any(|(i, b)| successors(b).iter().any(|&s| s <= i));
     let index: BTreeMap<_, _> = graph
         .blocks
         .iter()
@@ -1371,8 +1369,17 @@ fn structure_exceptions(
             };
             compact.push(block);
         }
-        region::structure(&compact)
-            .context("unsupported_exception_region: region cannot be structured")
+        region::structure(&compact).with_context(|| {
+            if compact
+                .iter()
+                .enumerate()
+                .any(|(i, b)| successors(b).iter().any(|&s| s <= i))
+            {
+                "unsupported_exception_region: cyclic/backward normal control flow"
+            } else {
+                "unsupported_exception_region: region cannot be structured"
+            }
+        })
     }
     // Sorting is solely a structural contraction order. Runtime dispatch above
     // remains the original first-match table order, including reversed nesting.
@@ -1427,8 +1434,17 @@ fn structure_exceptions(
                 "unsupported_exception_region: overlapping region ownership"
             );
             if graph.blocks[i].offset < r.start || graph.blocks[i].offset >= r.end {
-                exits.insert(i);
-                continue;
+                // es2abc may end the interval immediately before a pure
+                // backedge. It can remain in the body only when it jumps
+                // directly back into the same protected range.
+                let latch = matches!(blocks[i].end, End::Goto(to)
+                    if to < i && (r.start..r.end).contains(&graph.blocks[to].offset))
+                    && blocks[i].statements.is_empty()
+                    && pending[i].is_empty();
+                if !latch {
+                    exits.insert(i);
+                    continue;
+                }
             }
             if inside.insert(i) {
                 todo.extend(successors(&blocks[i]));
@@ -1441,22 +1457,45 @@ fn structure_exceptions(
         // A pure success epilogue can live past the serialized protected end.
         // Join it with the catch path, but never move a potentially throwing
         // operation under a different handler (checked via pending below).
-        let handler_reach = reachable(&blocks, handler, n, &removed)?;
+        // A path that reaches the protected entry again has started a new
+        // iteration. Its later nodes cannot justify this iteration's join.
+        let boundary = if cyclic { entry } else { n };
+        let handler_reach = reachable(&blocks, handler, boundary, &removed)?;
         let mut common = handler_reach;
         let mut normal_common: Option<BTreeSet<usize>> = None;
         for &exit in &exits {
-            let exit_reach = reachable(&blocks, exit, n, &removed)?;
+            let exit_reach = reachable(&blocks, exit, boundary, &removed)?;
             common = common.intersection(&exit_reach).copied().collect();
             normal_common = Some(normal_common.map_or_else(
                 || exit_reach.clone(),
                 |previous| previous.intersection(&exit_reach).copied().collect(),
             ));
         }
+        // A continuation inside a loop may reach a lower PC on the next
+        // iteration. Pick the first common block before reentering the try,
+        // never a smaller PC reached only after the next iteration starts.
+        let join = |candidates: &BTreeSet<usize>| {
+            if !cyclic {
+                return candidates.first().copied();
+            }
+            let mut queue = std::collections::VecDeque::from_iter(exits.iter().copied());
+            let mut visited = BTreeSet::new();
+            while let Some(pc) = queue.pop_front() {
+                if inside.contains(&pc) || !visited.insert(pc) {
+                    continue;
+                }
+                if candidates.contains(&pc) {
+                    return Some(pc);
+                }
+                queue.extend(successors(&blocks[pc]));
+            }
+            None
+        };
         let stop = if exits.is_empty() {
             n
-        } else if let Some(&join) = common.first() {
+        } else if let Some(join) = join(&common) {
             join
-        } else if let Some(&join) = normal_common.as_ref().and_then(|set| set.first()) {
+        } else if let Some(join) = normal_common.as_ref().and_then(join) {
             // A catch may return/throw instead of reaching the normal join.
             // Keep the same ownership, closed-region and dispatch checks below.
             join
@@ -1540,8 +1579,13 @@ fn structure_exceptions(
             }
         }
         pending[entry] = remaining;
+        let shape = if cyclic {
+            "closed-regions-with-verified-loops"
+        } else {
+            "closed-forward-regions"
+        };
         origins.push(ExceptionOrigin { owner_method: owner, start:r.start, end:r.end, handler:r.handler,
-            throw_offsets: throws, proof: "serialized-first-match; instruction-prestate; single-entry; closed-forward-regions; proved-continuation".into() });
+            throw_offsets: throws, proof: format!("serialized-first-match; instruction-prestate; single-entry; {shape}; proved-continuation") });
     }
     let nodes = reachable(&blocks, 0, n, &removed)?;
     ensure!(
