@@ -9,7 +9,7 @@ fn fixture() -> tempfile::NamedTempFile {
     bytes[12..16].copy_from_slice(&[13, 0, 1, 0]);
     bytes[28..32].copy_from_slice(&2u32.to_le_bytes());
     bytes[32..36].copy_from_slice(&60u32.to_le_bytes());
-    for (i, name) in [b'x', b'y'].into_iter().enumerate() {
+    for (i, name) in b"xy".iter().copied().enumerate() {
         let offset = bytes.len() as u32;
         bytes[60 + i * 4..64 + i * 4].copy_from_slice(&offset.to_le_bytes());
         bytes.extend([7, b'L', name, b';', 0]);
@@ -500,4 +500,142 @@ fn string_search_keeps_later_hits_and_reports_bounded_partial_diagnostics() {
     file.as_file().set_len(0).unwrap();
     assert_eq!(run(&workspace, request)["error"]["code"], "source_changed");
     workspace.shutdown();
+}
+
+#[test]
+fn only_method_source_view_computes_both_variants() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!("../../../core/tests/fixtures/abc24/o0.abc"))
+        .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let methods = success(
+        &workspace,
+        json!({"operation":"methods","session":opened["id"]}),
+    );
+    let invoke = methods["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"].as_str().unwrap().contains("invoke"))
+        .unwrap();
+    for view in ["source", "asm", "debug"] {
+        let result = success(
+            &workspace,
+            json!({"operation":"method","session":opened["id"],"method":invoke["id"],"view":view}),
+        );
+        assert!(result["simplification_diagnostic"].is_null());
+        if view == "source" {
+            assert!(
+                result["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Reflect[\"apply\"]"),
+                "{result}"
+            );
+            let simplified = result["simplified_source"].as_str().unwrap();
+            assert!(simplified.contains(".method("), "{simplified}");
+            abcde::emit::validate(simplified).unwrap();
+        } else {
+            assert!(result["simplified_source"].is_null());
+        }
+    }
+    workspace.shutdown();
+}
+
+#[test]
+fn module_keeps_shared_layout_without_source_and_selects_ark_for_eager_shared_classes() {
+    for (bytes, record, source_available) in [
+        (
+            include_bytes!("../../../core/tests/fixtures/sendable/eager.abc").as_slice(),
+            "&eager&1",
+            true,
+        ),
+        (
+            include_bytes!("../../../core/tests/fixtures/sendable/o2.abc").as_slice(),
+            "&sendable&1",
+            false,
+        ),
+    ] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(bytes).unwrap();
+        let workspace = Workspace::start().unwrap();
+        let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+        let module = success(
+            &workspace,
+            json!({"operation":"module","session":opened["id"],"record":record}),
+        );
+        let class = &module["sendable_classes"][0];
+        assert_eq!(module["sendable_diagnostics"], json!([]));
+        assert!(
+            module["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|method| method["offset"] == class["constructor"])
+        );
+        if source_available {
+            assert_eq!(module["source_format"], "arkts");
+            assert_eq!(module["source_extension"], "ts");
+            for key in ["source", "simplified_source"] {
+                assert!(module[key].as_str().unwrap().contains("\"use sendable\";"));
+            }
+        } else {
+            assert_eq!(class["name"], "Message");
+            assert_eq!(class["fields"][0]["type_mask"], 1);
+            assert!(module["source"].is_null() && module["simplified_source"].is_null());
+            assert!(
+                module["diagnostic"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unsupported_sendable_class")
+            );
+        }
+    }
+}
+
+#[test]
+fn import_calls_are_separate_from_source_and_point_to_real_instruction_rows() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!(
+        "../../../core/tests/fixtures/sendable/fieldless-o2.abc"
+    ))
+    .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let report = success(
+        &workspace,
+        json!({"operation":"module_calls","session":opened["id"],"record":"&shared&1"}),
+    );
+    assert_eq!(report["total"], 2);
+    assert_eq!(report["cyclic"], 0);
+    assert_eq!(report["truncated"], 0);
+    assert_eq!(report["unmapped"], 0);
+    assert_eq!(report["limited"], false);
+    for item in report["items"].as_array().unwrap() {
+        let import = &report["imports"][item["import_index"].as_u64().unwrap() as usize];
+        let lazy = import["imported"] == "Test";
+        assert_eq!(item["argument_count"], if lazy { 0 } else { 2 });
+        assert_eq!(import["phase"], if lazy { "Lazy" } else { "Eager" });
+        assert_eq!(
+            item["path"],
+            if lazy {
+                json!(["no"])
+            } else {
+                json!(["value"])
+            }
+        );
+        let method = success(
+            &workspace,
+            json!({"operation":"method","view":"asm","session":opened["id"],"method":item["method"].to_string()}),
+        );
+        let rows = method["metadata"]["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["instruction"]["offset"] == item["pc"]
+            && r["instruction"]["name"] == item["opcode"]));
+    }
+    let missing = run(
+        &workspace,
+        json!({"operation":"module_calls","session":opened["id"],"record":"absent"}),
+    );
+    assert_eq!(missing["error"]["code"], "not_found");
 }

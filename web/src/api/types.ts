@@ -32,7 +32,27 @@ export type MethodBrief = {
   kind: string;
   no_code: boolean;
 };
+export type SendableClass = {
+  name: string;
+  owner_method: number;
+  instruction_offset: number;
+  constructor: number;
+  length: number;
+  base_register: number;
+  literal_offset: number;
+  field_literal_offset: number;
+  fields: { name: string; type_mask: number; is_static: boolean }[];
+  members: {
+    key: string;
+    method: number;
+    kind: string;
+    length: number;
+    is_static: boolean;
+  }[];
+};
 export type ModuleDetail = ModuleBrief & {
+  sendable_classes?: SendableClass[];
+  sendable_diagnostics?: string[];
   source: string | null;
   simplified_source: string | null;
   simplification_diagnostic: string | null;
@@ -55,7 +75,33 @@ export type ModuleDetail = ModuleBrief & {
   fields: unknown[];
   methods: MethodBrief[];
 };
+export type ImportCalls = Collection<{
+  method: number;
+  pc: number;
+  opcode: string;
+  kind: "Call" | "ExplicitReceiver" | "Construct";
+  argument_count: number | null;
+  import_index: number;
+  path: (string | null)[];
+  alternatives: number;
+  cycle: boolean;
+  truncated: boolean;
+}> & {
+  imports: {
+    local: string;
+    imported: string | null;
+    source: string;
+    phase: "Lazy" | "Eager";
+    module_request_index: number;
+  }[];
+  limited: boolean;
+  cyclic: number;
+  truncated: number;
+  unmapped: number;
+};
 export type MethodDetail = {
+  simplified_source: string | null;
+  simplification_diagnostic: string | null;
   method: MethodBrief;
   text: string;
   language: "javascript" | "plaintext" | "json";
@@ -130,6 +176,7 @@ export type Operations = {
   abc: { args: Scope; result: AbcDetail };
   modules: { args: Scope & Query; result: Collection<ModuleBrief> };
   module: { args: Scope & { record: string }; result: ModuleDetail };
+  module_calls: { args: Scope & { record: string }; result: ImportCalls };
   methods: {
     args: Scope & Query & { record?: string };
     result: Collection<MethodBrief>;

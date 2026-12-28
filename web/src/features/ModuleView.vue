@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, watch } from "vue";
+import ImportCallsView from "./ImportCallsView.vue";
 import CodeEditor from "../editor/CodeEditor.vue";
+import SourceModeSelect from "../components/SourceModeSelect.vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
 import type { ModuleSection, ModuleTabData } from "../app/tabData";
@@ -9,7 +11,7 @@ const props = defineProps<{
   theme: "dark" | "light";
   fontSize: number;
 }>();
-const emit = defineEmits<{ method: [id: string, name: string] }>();
+const emit = defineEmits<{ method: [id: string, name: string, pc?: number] }>();
 const tab = props.data;
 const task = tab.detail;
 const { data: module, state, error } = task;
@@ -25,6 +27,11 @@ function load(force = false) {
   if (force || task.state.value === "idle") void task.execute(scope());
 }
 load();
+watch(module, (value) => {
+  if (value?.source_extension) {
+    tab.tab.label = `${value.name}.${value.source_extension}`;
+  }
+}, { immediate: true });
 const sourceMode = computed(() =>
   tab.sourceMode === "simplified" && module.value?.simplified_source != null
     ? "simplified"
@@ -35,6 +42,14 @@ const displayedSource = computed(() =>
     ? module.value?.simplified_source
     : module.value?.source,
 );
+const byOffset = computed(
+  () => new Map((module.value?.methods ?? []).map((method) => [method.offset, method])),
+);
+function openMethod(offset: number, pc?: number) {
+  const method = byOffset.value.get(offset);
+  if (method) emit("method", method.id, method.name, pc);
+}
+const hex = (value: number) => `0x${value.toString(16)}`;
 const methods = computed(() => {
   const query = tab.methodFilter.trim().toLowerCase();
   const items = module.value?.methods ?? [];
@@ -57,6 +72,7 @@ const methods = computed(() => {
         v-for="item in [
           { id: 'source', name: '模块源码', icon: 'code' },
           { id: 'structure', name: '结构信息', icon: 'tree' },
+          { id: 'calls', name: '导入调用', icon: 'link' },
         ]"
         :key="item.id"
         role="tab"
@@ -79,23 +95,12 @@ const methods = computed(() => {
       @retry="load(true)"
     />
     <template v-if="module">
-      <label v-if="tab.section === 'source'" class="module-source-mode">
-        源码显示
-        <select v-model="tab.sourceMode" aria-label="源码显示">
-          <option value="full">完整源码</option>
-          <option
-            value="simplified"
-            :disabled="module.simplified_source == null"
-          >简化源码</option>
-        </select>
-      </label>
-      <details
-        v-if="tab.section === 'source' && module.simplification_diagnostic"
-        class="source-diagnostic"
-      >
-        <summary>简化诊断</summary>
-        <pre class="json-block">{{ module.simplification_diagnostic }}</pre>
-      </details>
+      <SourceModeSelect
+        v-if="tab.section === 'source'"
+        v-model="tab.sourceMode"
+        :available="module.simplified_source != null"
+        :diagnostic="module.simplification_diagnostic"
+      />
       <details
         v-if="
           tab.section === 'source' &&
@@ -131,6 +136,12 @@ const methods = computed(() => {
           </button>
         </div>
       </div>
+      <ImportCallsView
+        v-else-if="tab.section === 'calls'"
+        :tab="tab"
+        :methods="byOffset"
+        @method="openMethod"
+      />
       <div v-else class="scroll-content structure-view">
         <header class="content-heading">
           <span class="large-module-glyph"
@@ -163,6 +174,68 @@ const methods = computed(() => {
           <pre class="json-block">{{
             JSON.stringify(module.fields, null, 2)
           }}</pre>
+        </section>
+        <section
+          v-if="module.sendable_classes?.length || module.sendable_diagnostics?.length"
+          class="data-section"
+        >
+          <div class="section-heading">
+            <h2>Sendable 类</h2>
+            <span class="count">{{ module.sendable_classes?.length ?? 0 }}</span>
+          </div>
+          <details
+            v-for="shared in module.sendable_classes"
+            :key="`${shared.owner_method}/${shared.instruction_offset}`"
+            class="shared-class"
+          >
+            <summary>
+              <strong class="mono">{{ shared.name || "匿名类" }}</strong>
+              <span class="label-muted">
+                {{ shared.fields.length }} 个字段 · {{ shared.members.length }} 个方法
+              </span>
+            </summary>
+            <p class="muted">
+              定义位置
+              <button class="table-link mono" @click="openMethod(shared.owner_method, shared.instruction_offset)">
+                {{ hex(shared.owner_method) }}
+              </button>
+              · PC {{ hex(shared.instruction_offset) }} · 字段表 {{ hex(shared.field_literal_offset) }}
+            </p>
+            <table class="data-table">
+              <thead>
+                <tr><th>成员</th><th>种类</th><th>方法偏移 / 类型掩码</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>
+                    <button class="table-link mono" @click="openMethod(shared.constructor)">
+                      constructor
+                    </button>
+                  </td>
+                  <td>构造器</td>
+                  <td class="mono">{{ hex(shared.constructor) }}</td>
+                </tr>
+                <tr v-for="(field, index) in shared.fields" :key="`field-${index}`">
+                  <td class="mono">{{ field.name }}</td>
+                  <td>{{ field.is_static ? "静态字段" : "实例字段" }}</td>
+                  <td class="mono">{{ hex(field.type_mask) }}</td>
+                </tr>
+                <tr v-for="(member, index) in shared.members" :key="`member-${index}`">
+                  <td>
+                    <button class="table-link mono" @click="openMethod(member.method)">
+                      {{ member.key }}
+                    </button>
+                  </td>
+                  <td>{{ member.is_static ? "静态方法" : "实例方法" }} · {{ member.kind }}</td>
+                  <td class="mono">{{ hex(member.method) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
+          <details v-if="module.sendable_diagnostics?.length">
+            <summary>部分方法的共享类结构无法读取</summary>
+            <pre class="json-block">{{ module.sendable_diagnostics.join("\n") }}</pre>
+          </details>
         </section>
         <section class="data-section">
           <div class="section-heading">
@@ -213,3 +286,20 @@ const methods = computed(() => {
     >
   </section>
 </template>
+
+<style scoped>
+.shared-class summary {
+  cursor: pointer;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+.shared-class summary strong {
+  margin-right: 12px;
+}
+.shared-class p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+</style>

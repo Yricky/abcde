@@ -46,13 +46,27 @@ def main():
                         simplified_source=None if item['id'] in ['record/Record1','record/Record2'] else simplified_source,
                         simplification_diagnostic='simplification failed: contract diagnostic' if item['id']=='record/Record2' else None,
                         diagnostic='unsupported_capture: contract failure' if item['id']=='record/Record1' else 'intrinsic assumptions: contract diagnostic',
-                        source_format='esm',source_extension='mjs',source_validation='oxc',
-                        imports=['@ohos.test'], exports=[], fields=[], methods=[method, dict(method,id='200',name='external',no_code=True)])
+                        source_format='arkts' if item['id']=='record/Record3' else 'esm',
+                        source_extension='ts' if item['id']=='record/Record3' else 'mjs',source_validation='oxc',
+                        sendable_classes=[dict(name='Packet',owner_method=100,instruction_offset=3,constructor=100,length=0,
+                            base_register=0,literal_offset=512,field_literal_offset=537,
+                            fields=[dict(name='ready',type_mask=4,is_static=False)],
+                            members=[dict(key='decode',method=100,kind='Method',length=1,is_static=True)])],
+                        sendable_diagnostics=[],
+                        imports=['@ohos.test'], exports=[], fields=[], methods=[method, dict(method,id='200',offset=200,name='external',no_code=True)])
+        if op == 'module_calls':
+            return dict(total=2,limited=False,cyclic=1,truncated=0,unmapped=0,
+                imports=[dict(imported='Reader',local='__abc_import_0',source='./dep',phase='Lazy',module_request_index=0)],
+                items=[
+                    dict(method=100,pc=15,opcode='callthis1',kind='ExplicitReceiver',argument_count=1,import_index=0,path=['read'],alternatives=1,cycle=False,truncated=False),
+                    dict(method=100,pc=33,opcode='callthis0',kind='ExplicitReceiver',argument_count=0,import_index=0,path=['nested',None],alternatives=2,cycle=True,truncated=False)
+                ])
         if op == 'methods':
-            return listing([method, dict(method,id='200',name='external',no_code=True)])
+            return listing([method, dict(method,id='200',offset=200,name='external',no_code=True)])
         if op == 'method':
             item = dict(method,id=request['method'],no_code=request['method']=='200')
-            return dict(method=item, text='' if item['no_code'] else 'ldai 42' if request['view']=='asm' else '{"debug":true}' if request['view']=='debug' else 'function render() { return 42; }', language='json' if request['view']=='debug' else 'plaintext' if request['view']=='asm' else 'javascript', diagnostic=None, metadata={})
+            simple = 'function render() { return 42; }' if request['view']=='source' and not item['no_code'] else None
+            return dict(method=item, simplified_source=simple, simplification_diagnostic=None, text='' if item['no_code'] else 'ldai 42\ncallthis1\ncallthis0' if request['view']=='asm' else '{"debug":true}' if request['view']=='debug' else 'function render() { let __abc_acc = 42; return __abc_acc; }', language='json' if request['view']=='debug' else 'plaintext' if request['view']=='asm' else 'javascript', diagnostic=None, metadata={'rows':[{'instruction':{'offset':pc}} for pc in [0,15,33]]})
         if op == 'abc':
             return dict(version=[13,0,1,0],file_size=4000,checksum=123,class_count=101,method_count=202,header={'magic':'PANDA'})
         if op == 'checksum':
@@ -94,6 +108,8 @@ def main():
             route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'source_changed','message':'source updated'}});return
         if body['operation']=='open' and body['path']=='/bad.abc':
             route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'unsupported_version','message':'unsupported version 99'}});return
+        if body['operation']=='module_calls' and body['record']=='record/Record1':
+            route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'unsupported','message':'unsupported_capture: contract failure'}});return
         if body['operation']=='search' and body['query']=='slow':
             route.fulfill(json={'id':task_id,'status':'running','progress':{'scanned':10,'total':202}});return
         route.fulfill(json={'id':task_id,'status':'complete','result':result(body)})
@@ -161,10 +177,51 @@ def main():
             assert len(requests)==before,(before,len(requests),requests[before:])
             view.get_by_text('恢复诊断',exact=True).click();expect(pane.locator('.source-diagnostic')).to_contain_text('intrinsic assumptions')
             expect(view.locator('.document-tab.active')).to_have_css('height','28px')
-            tab('结构信息').click();pane.locator('.table-link').filter(has_text='render').click()
+            tab('结构信息').click()
+            shared=pane.locator('.shared-class')
+            shared.locator('summary').click()
+            expect(shared).to_contain_text('Packet')
+            expect(shared).to_contain_text('静态方法')
+            expect(shared).to_contain_text('实例字段')
+            expect(shared).to_contain_text('0x4')
+            shared.get_by_role('button',name='decode',exact=True).click()
             expect(pane.locator('.view-lines')).to_contain_text('ldai 42')
+            tab('方法源码').click()
+            expect(mode).to_have_value('full')
+            expect(pane.locator('.view-lines')).to_contain_text('__abc_acc')
+            before=len(requests)
+            mode.select_option('simplified')
+            expect(pane.locator('.view-lines')).to_contain_text('return 42')
+            button('复制代码').click()
+            expect(pane.locator('.copy-feedback')).to_have_text('已复制')
+            assert view.evaluate('navigator.clipboard.readText()')=='function render() { return 42; }'
+            tab('反汇编').click()
+            expect(mode).to_have_count(0)
+            tab('方法源码').click()
+            expect(mode).to_have_value('simplified')
+            expect(pane.locator('.view-lines')).not_to_contain_text('__abc_acc')
+            assert len(requests)==before
             tab('调试信息').click();expect(pane.locator('.view-lines')).to_contain_text('debug')
-            tab('Record0.mjs').click();pane.locator('.table-link').filter(has_text='external').click();expect(view.get_by_text('此方法没有 Code',exact=True)).to_be_visible()
+            assert not any(r['operation']=='module_calls' for r in requests)
+            tab('Record0.mjs').click();tab('导入调用').click()
+            calls=pane.get_by_role('region',name='导入调用来源')
+            expect(calls).to_contain_text('Reader.read(…)')
+            expect(calls.get_by_text('Reader.read(…)',exact=True)).to_have_attribute('title','1 个实参')
+            expect(calls).to_contain_text('Reader.nested[…]()')
+            expect(calls).to_contain_text('循环引用 1')
+            query=calls.get_by_role('textbox',name='筛选导入调用')
+            query.fill('Reader.read')
+            expect(calls.locator('tbody tr')).to_have_count(1)
+            calls.get_by_role('button',name='render · 0xf').click()
+            expect(pane.locator('.editor-footer')).to_contain_text('行 2，列 1')
+            tab('Record0.mjs').click();expect(query).to_have_value('Reader.read')
+            tab('模块源码').click();expect(mode).to_have_value('simplified')
+            tab('导入调用').click();expect(query).to_have_value('Reader.read')
+            query.fill('0x21')
+            calls.get_by_role('button',name='render · 0x21').click()
+            expect(pane.locator('.editor-footer')).to_contain_text('行 3，列 1')
+            assert len([r for r in requests if r['operation']=='module_calls'])==1
+            tab('Record0.mjs').click();tab('结构信息').click();pane.locator('.table-link').filter(has_text='external').click();expect(view.get_by_text('此方法没有 Code',exact=True)).to_be_visible()
             tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record1')
             expect(view.get_by_text(re.compile(r'12 / 101 个模块'))).to_be_visible()
             pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record1$')).click()
@@ -175,6 +232,11 @@ def main():
             # enclosing select; inspect the native option state directly.
             expect(mode.locator('option[value=simplified]')).to_have_js_property('disabled',True)
             button('查看结构与方法').click();expect(pane.locator('.table-link').filter(has_text='render')).to_be_visible()
+            expect(pane.locator('.shared-class summary')).to_contain_text('Packet')
+            tab('导入调用').click()
+            expect(pane.get_by_role('alert')).to_contain_text('unsupported_capture')
+            tab('结构信息').click()
+            expect(pane.locator('.shared-class summary')).to_contain_text('Packet')
             tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record2')
             pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record2$')).click()
             expect(mode).to_have_value('full')
@@ -183,6 +245,10 @@ def main():
             expect(pane.locator('.status-label')).to_have_text('恢复完成')
             view.get_by_text('简化诊断',exact=True).click()
             expect(pane.locator('.source-diagnostic').filter(has_text='简化诊断')).to_contain_text('simplification failed')
+            tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record3')
+            pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record3$')).click()
+            expect(tab('Record3.ts')).to_have_attribute('aria-selected','true')
+            expect(pane.locator('.editor-footer')).to_contain_text('ArkTS')
             tab('Record0.mjs').click();tab('模块源码').click()
             expect(mode).to_have_value('simplified')
             expect(pane.locator('.view-lines')).not_to_contain_text('__temporary')
@@ -229,7 +295,7 @@ def main():
             button('设置').click();button('浅色').click();view.get_by_role('slider',name='代码字号').fill('16');button('完成').click();view.reload();expect(button('打开文件')).to_be_visible();expect(view.locator('html')).to_have_attribute('data-theme','light');button('设置').click();expect(view.get_by_role('slider',name='代码字号')).to_have_value('16')
             assert not errors,errors
             assert len(closed)>=3,closed
-            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
+            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','sendable structure and method navigation','on-demand import calls, filter, cache, disassembly offset navigation and errors','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
             (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
             print(json.dumps(report,ensure_ascii=False,indent=2))
         except Exception:

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "module_calls.rs"]
+mod module_calls;
 #[path = "resource_matrix.rs"]
 mod resource_matrix;
 use crate::host::entry::EntrySession;
@@ -23,6 +25,7 @@ pub(super) const OPERATIONS: &[&str] = &[
     "abc",
     "modules",
     "module",
+    "module_calls",
     "methods",
     "method",
     "search",
@@ -513,6 +516,7 @@ impl State {
                     json!({"id":class.name,"name":name,"directory":directory,"method_count":counts.get(class.name.as_str()).copied().unwrap_or(0)})
                 })))
             }
+            "module_calls" => module_calls::collect(abc, isa, text(request, "record")?, ctx),
             "module" => {
                 let record = text(request, "record")?;
                 let class = abc
@@ -524,11 +528,66 @@ impl State {
                     Ok(metadata) => (metadata, None),
                     Err(error) => (None, Some(error)),
                 };
+                // Shared layouts are structural facts. A failed module or an
+                // unsupported peer method must not hide the other definitions.
+                let mut methods = Vec::new();
+                let mut sendable_classes = Vec::new();
+                let mut sendable_diagnostics = Vec::new();
+                let mut remaining = Some(100_000_usize);
+                for method in abc.methods.iter().filter(|m| m.class_name == record) {
+                    methods.push(brief(method));
+                    ctx.check()?;
+                    let Some(code) = &method.code else { continue };
+                    if remaining.is_none() {
+                        continue;
+                    }
+                    let instructions = match code.decode(isa) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if sendable_diagnostics.len() < 32 {
+                                sendable_diagnostics
+                                    .push(format!("method 0x{:x}: {e:#}", method.offset));
+                            }
+                            continue;
+                        }
+                    };
+                    for ins in instructions
+                        .iter()
+                        .filter(|i| i.name == abcde::sendable::DEFINE)
+                    {
+                        ctx.check()?;
+                        match abcde::sendable::decode(abc, method, ins) {
+                            Ok(class) => {
+                                let Some(left) = remaining
+                                    .and_then(|budget| budget.checked_sub(class.structural_cost()))
+                                else {
+                                    sendable_diagnostics.push(
+                                        "sendable_structure_limit: shared class list truncated"
+                                            .into(),
+                                    );
+                                    remaining = None;
+                                    break;
+                                };
+                                remaining = Some(left);
+                                sendable_classes.push(class);
+                            }
+                            Err(e) if sendable_diagnostics.len() < 32 => {
+                                sendable_diagnostics.push(format!(
+                                    "method 0x{:x}, pc 0x{:x}: {e:#}",
+                                    method.offset, ins.offset
+                                ))
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 ctx.check()?;
                 let recovered = if let Some(error) = metadata_error {
                     Err(error)
                 } else {
-                    let format = if metadata.as_ref().is_some_and(|m| m.has_lazy_requests()) {
+                    let format = if !sendable_classes.is_empty()
+                        || metadata.as_ref().is_some_and(|m| m.has_lazy_requests())
+                    {
                         abcde::module::ModuleFormat::ArkTs
                     } else {
                         abcde::module::ModuleFormat::EcmaScript
@@ -583,17 +642,7 @@ impl State {
                 for field in &class.fields {
                     fields.push(json!({"name":abc.string(field.name_offset)?,"value":field.value}));
                 }
-                let methods: Vec<_> = abc
-                    .methods
-                    .iter()
-                    .filter(|m| m.class_name == record)
-                    .map(brief)
-                    .collect();
-                let method_count = abc
-                    .methods
-                    .iter()
-                    .filter(|m| m.class_name == record)
-                    .count();
+                let method_count = methods.len();
                 let (name, directory) = names(record);
                 let imports = metadata
                     .as_ref()
@@ -618,7 +667,7 @@ impl State {
                 let import_bindings = metadata.as_ref().map(|m| &m.imports);
                 let phase_table_offset = metadata.as_ref().and_then(|m| m.phase_table_offset);
                 Ok(
-                    json!({"id":record,"name":name,"directory":directory,"source":source,"simplified_source":simplified_source,"simplification_diagnostic":simplification_diagnostic,"source_format":source_format,"source_extension":source_extension,"source_validation":source_validation,"diagnostic":diagnostic,"imports":imports,"import_bindings":import_bindings,"request_phases":request_phases,"phase_table_offset":phase_table_offset,"exports":exports,"fields":fields,"methods":methods,"method_count":method_count}),
+                    json!({"id":record,"name":name,"directory":directory,"source":source,"simplified_source":simplified_source,"simplification_diagnostic":simplification_diagnostic,"source_format":source_format,"source_extension":source_extension,"source_validation":source_validation,"diagnostic":diagnostic,"imports":imports,"import_bindings":import_bindings,"request_phases":request_phases,"phase_table_offset":phase_table_offset,"exports":exports,"sendable_classes":sendable_classes,"sendable_diagnostics":sendable_diagnostics,"fields":fields,"methods":methods,"method_count":method_count}),
                 )
             }
             "methods" => {
@@ -652,6 +701,8 @@ impl State {
                 let mut text = String::new();
                 let mut language = "plaintext";
                 let mut diagnostic = None;
+                let mut simplified_source = None;
+                let mut simplification_diagnostic = None;
                 let mut metadata = json!(method);
                 if method.code.is_some() {
                     match view {
@@ -684,6 +735,12 @@ impl State {
                             language = "javascript";
                             match abcde::decompile(abc, method, isa) {
                                 Ok(value) => {
+                                    match value.simplified_source() {
+                                        Ok(source) => simplified_source = Some(source),
+                                        Err(error) => {
+                                            simplification_diagnostic = Some(format!("{error:#}"))
+                                        }
+                                    }
                                     text = value.source;
                                     if !value.lowered.diagnostics.is_empty() {
                                         diagnostic = Some(value.lowered.diagnostics.join("\n"));
@@ -698,7 +755,7 @@ impl State {
                     }
                 }
                 Ok(
-                    json!({"method":brief(method),"text":text,"language":language,"diagnostic":diagnostic,"metadata":metadata}),
+                    json!({"method":brief(method),"text":text,"language":language,"diagnostic":diagnostic,"metadata":metadata,"simplified_source":simplified_source,"simplification_diagnostic":simplification_diagnostic}),
                 )
             }
             "search" => {

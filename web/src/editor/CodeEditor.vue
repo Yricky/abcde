@@ -7,6 +7,7 @@ const props = withDefaults(
   defineProps<{
     source: string;
     language?: string;
+    location?: { line: number };
     filename: string;
     modelKey: string;
     theme: "dark" | "light";
@@ -23,6 +24,12 @@ let model: monaco.editor.ITextModel | undefined;
 let copyTimer: ReturnType<typeof setTimeout> | undefined;
 const disposables: monaco.IDisposable[] = [];
 
+function revealLocation() {
+  const lineNumber = props.location?.line;
+  if (!instance || !model || !lineNumber || lineNumber > model.getLineCount()) return;
+  instance.setPosition({ lineNumber, column: 1 });
+  instance.revealLineInCenter(lineNumber, monaco.editor.ScrollType.Immediate);
+}
 onMounted(() => {
   const uri = monaco.Uri.parse(
     `inmemory://abcdecoder/${encodeURIComponent(props.modelKey)}/${encodeURIComponent(props.filename)}`,
@@ -57,7 +64,9 @@ onMounted(() => {
       position.value = `行 ${event.position.lineNumber}，列 ${event.position.column}`;
     }),
   );
+  revealLocation();
 });
+watch(() => props.location, revealLocation, { flush: "post" });
 watch(
   () => props.theme,
   (theme) => monaco.editor.setTheme(`abc-${theme}`),
@@ -148,7 +157,7 @@ async function copy() {
             ? "JSON"
             : language === "plaintext"
               ? "Text"
-              : "JavaScript"
+              : filename.endsWith(".ts") ? "ArkTS" : "JavaScript"
       }}</span>
     </div>
   </section>

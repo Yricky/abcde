@@ -144,8 +144,12 @@ function openEntry(kind: "abc" | "resources", entry: number, name: string) {
     workspace.openTab(kind, "", currentHap.value?.id, entry, name),
   );
 }
-function openFrom(tab: Tab, kind: TabKind, id = "", name?: string) {
-  ensureTabData(workspace.openTab(kind, id, tab.workspace, tab.entry, name));
+function openFrom(tab: Tab, kind: TabKind, id = "", name?: string, pc?: number) {
+  const data = ensureTabData(workspace.openTab(kind, id, tab.workspace, tab.entry, name));
+  if (data?.kind === "method" && pc != null) {
+    data.section = "asm";
+    data.location = { pc };
+  }
   workspaceMenu.value = false;
 }
 function openEntryFrom(
@@ -428,7 +432,7 @@ onBeforeUnmount(() => {
           :data="tabData.get(tab.id) as ModuleTabData"
           :theme="theme"
           :font-size="fontSize"
-          @method="(id, name) => openFrom(tab, 'method', id, name)"
+          @method="(id, name, pc) => openFrom(tab, 'method', id, name, pc)"
         />
         <MethodView
           v-else-if="tab.kind === 'method'"

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, watch } from "vue";
 import CodeEditor from "../editor/CodeEditor.vue";
+import SourceModeSelect from "../components/SourceModeSelect.vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
 import type { MethodSection, MethodTabData } from "../app/tabData";
@@ -13,6 +14,19 @@ const tab = props.data;
 const methodId = tab.tab.object ?? "";
 const current = computed(() => tab.details[tab.section]);
 const data = computed(() => current.value.data.value);
+const location = computed(() => {
+  if (tab.section !== "asm" || !tab.location) return undefined;
+  const metadata = data.value?.metadata as
+    | { rows?: { instruction?: { offset?: number } }[] }
+    | undefined;
+  const line = metadata?.rows?.findIndex(
+    (row) => row.instruction?.offset === tab.location?.pc,
+  );
+  return line == null || line < 0 ? undefined : { line: line + 1 };
+});
+const simplified = computed(() =>
+  tab.section === "source" && tab.sourceMode === "simplified" && data.value?.simplified_source != null,
+);
 const state = computed(() => current.value.state.value);
 const error = computed(() => current.value.error.value);
 function load(force = false) {
@@ -76,10 +90,17 @@ watch(() => tab.section, () => load(), { immediate: true });
         ><div v-if="data.diagnostic" class="notice-inline" role="alert">
           {{ data.diagnostic }}
         </div>
+        <SourceModeSelect
+          v-if="tab.section === 'source' && data.text"
+          v-model="tab.sourceMode"
+          :available="data.simplified_source != null"
+          :diagnostic="data.simplification_diagnostic"
+        />
         <CodeEditor
           v-if="data.text"
-          :key="`${methodId}:${tab.section}`"
-          :source="data.text"
+          :key="`${methodId}:${tab.section}:${simplified}`"
+          :source="simplified ? data.simplified_source ?? data.text : data.text"
+          :location="location"
           :language="data.language === 'json' ? 'json-preview' : data.language"
           :filename="`${data.method.name}.${tab.section === 'asm' ? 'asm' : tab.section === 'debug' ? 'json' : 'js'}`"
           :model-key="
@@ -89,6 +110,7 @@ watch(() => tab.section, () => load(), { immediate: true });
               'method',
               methodId,
               tab.section,
+              simplified,
             ])
           "
           :theme="theme"

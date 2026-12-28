@@ -92,8 +92,10 @@ export function useWorkspace() {
     const id = JSON.stringify([file.id, entry ?? null, kind, object]);
     let tab = tabs.value.find((item) => item.id === id);
     if (!tab) {
-      tab = { id, workspace: file.id, entry, kind, object, label };
-      tabs.value.push(tab);
+      tabs.value.push({ id, workspace: file.id, entry, kind, object, label });
+      // Return the same reactive object used by the document strip. Module
+      // metadata can change the provisional .mjs suffix to .ts after loading.
+      tab = tabs.value[tabs.value.length - 1];
     }
     activeId.value = id;
     return tab;

@@ -4,8 +4,8 @@ import { createTask, type TaskHandle } from "../api/useTask";
 import type { Tab } from "./workspace";
 
 export type AbcSection = "modules" | "info" | "search";
-export type ModuleSection = "source" | "structure";
-export type ModuleSourceMode = "full" | "simplified";
+export type ModuleSection = "source" | "structure" | "calls";
+export type SourceMode = "full" | "simplified";
 export type MethodSection = "asm" | "source" | "debug";
 export type PackageMode = "overview" | "signature" | "manifest";
 
@@ -31,15 +31,19 @@ export type AbcTabData = TabDataBase & {
 export type ModuleTabData = TabDataBase & {
   kind: "module";
   section: ModuleSection;
-  sourceMode: ModuleSourceMode;
+  sourceMode: SourceMode;
   detail: TaskHandle<"module">;
   methodFilter: string;
+  calls: TaskHandle<"module_calls">;
+  callFilter: string;
 };
 
 export type MethodTabData = TabDataBase & {
   kind: "method";
   section: MethodSection;
+  sourceMode: SourceMode;
   details: Record<MethodSection, TaskHandle<"method">>;
+  location?: { pc: number };
 };
 
 export type ResourcesTabData = TabDataBase & {
@@ -95,6 +99,7 @@ export function createAbcTabData(tab: Tab): AbcTabData {
 
 export function createModuleTabData(tab: Tab): ModuleTabData {
   const detail = createTask("module");
+  const calls = createTask("module_calls");
   return shallowReactive({
     kind: "module",
     tab,
@@ -102,8 +107,10 @@ export function createModuleTabData(tab: Tab): ModuleTabData {
     sourceMode: "full",
     detail,
     methodFilter: "",
+    calls,
+    callFilter: "",
     dispose() {
-      detail.dispose();
+      disposeTasks([detail, calls]);
     },
   });
 }
@@ -118,6 +125,7 @@ export function createMethodTabData(tab: Tab): MethodTabData {
     kind: "method",
     tab,
     section: "asm",
+    sourceMode: "full",
     details,
     dispose() {
       disposeTasks(Object.values(details));
