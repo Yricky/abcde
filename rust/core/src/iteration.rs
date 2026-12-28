@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(crate) struct Iterations {
     pub(crate) loops: Vec<Loop>,
+    pub(crate) outer: ExceptionLayout,
     protocol: BTreeSet<u32>,
 }
 
@@ -24,10 +25,15 @@ pub(crate) struct Loop {
     pub(crate) body: usize,
     pub(crate) back: usize,
     pub(crate) exit: usize,
+    pub(crate) end: usize,
     pub(crate) test: usize,
     pub(crate) setup: std::ops::Range<usize>,
     pub(crate) latches: Vec<usize>,
-    pub(crate) close: usize,
+    close: usize,
+    pub(crate) handler: usize,
+    pub(crate) last_throw: usize,
+    first_throw: usize,
+    pub(crate) close_handler: u32,
     pub(crate) item: i64,
     pub(crate) condition_pc: u32,
     pub(crate) value_pc: u32,
@@ -35,6 +41,65 @@ pub(crate) struct Loop {
     pub(crate) offsets: Vec<u32>,
     pub(crate) completions: Vec<Completion>,
     pub(crate) protected: ExceptionLayout,
+}
+
+impl Loop {
+    fn owns(&self, r: &crate::exception::Region, ins: &[Instruction]) -> bool {
+        (r.start == ins[self.body].offset && r.handler == ins[self.handler].offset)
+            || (r.start == ins[self.close].offset && r.handler == self.close_handler)
+            || self.completions.iter().any(|c| r.start == c.close_pc)
+            || self
+                .protected
+                .regions
+                .iter()
+                .any(|p| p.start == r.start && p.end == r.end && p.handler == r.handler)
+    }
+
+    fn check_dispatch(
+        &self,
+        code: &Code,
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+        outer: &ExceptionLayout,
+    ) -> Result<()> {
+        let expected = outer.dispatch(ins[self.head].offset);
+        for i in &ins[self.head..self.body] {
+            ensure!(
+                layout.dispatch(i.offset) == expected,
+                "unsupported_exception_region: inconsistent iterator acquisition dispatch"
+            );
+        }
+        ensure!(
+            layout.dispatch(ins[self.last_throw].offset) == expected
+                && layout.dispatch(ins[self.first_throw].offset) == expected,
+            "unsupported_exception_region: iterator rethrow dispatch"
+        );
+        if let Dispatch::Handler(handler) = expected {
+            // Nothing in an outer catch may observe the compiler's private
+            // iterator, result, or close scratch registers. Retained user
+            // body stores are represented by the original IR.
+            let mut scratch = BTreeSet::new();
+            for i in &ins[self.head..self.exit] {
+                if self.offsets.binary_search(&i.offset).is_ok()
+                    && matches!(i.name.as_str(), "sta" | "mov")
+                {
+                    scratch.insert(i.operand(0)?);
+                }
+            }
+            let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
+            ensure!(
+                scratch.len() <= 128,
+                "unsupported_exception_region: iterator scratch budget"
+            );
+            for reg in scratch {
+                ensure!(
+                    dead_before_read(ins, layout, handler, reg, None, limit)?,
+                    "unsupported_exception_region: outer handler reads iterator state"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Iterations {
@@ -95,64 +160,50 @@ impl Iterations {
             result.loops.push(info);
         }
         if !result.is_empty() {
-            // The source expression is often protected by an independent
-            // catch-all that rethrows its input. An enclosing catch could
-            // observe a different PC or register, so require disjoint regions.
+            // Partition by identity, not merely a common start PC.
+            // Real user handlers remain in serialized order after projecting
+            // each verified protocol into one native iteration statement.
+            let mut remaining = Vec::new();
             for r in &layout.regions {
-                let outer = layout.regions.iter().any(|p| {
-                    if std::ptr::eq(p, r) || r.start >= p.end || p.start >= r.end {
-                        return false;
-                    }
-                    !result.loops.iter().any(|l| {
-                        let belongs = |a: &crate::exception::Region| {
-                            l.protected.regions.iter().any(|b| {
-                                a.start == b.start && a.end == b.end && a.handler == b.handler
-                            })
-                        };
-                        let parent = |a: &crate::exception::Region| {
-                            a.start == ins[l.body].offset
-                                && a.end == ins[l.back].offset
-                                && !belongs(a)
-                        };
-                        (belongs(r) && (parent(p) || belongs(p)))
-                            || (belongs(p) && parent(r))
-                            || l.completions.iter().any(|c| {
-                                let body = ins[l.body].offset;
-                                (r.start == body && p.start == c.close_pc)
-                                    || (p.start == body && r.start == c.close_pc)
-                            })
-                    })
-                });
-                ensure!(
-                    !outer,
-                    "unsupported_exception_region: overlapping iterator region"
-                );
-                if result.loops.iter().any(|l| {
-                    r.start == ins[l.body].offset
-                        || r.start == ins[l.close].offset
-                        || l.completions.iter().any(|c| r.start == c.close_pc)
-                        || l.protected
-                            .regions
-                            .iter()
-                            .any(|p| r.start == p.start && r.end == p.end && r.handler == p.handler)
-                }) {
+                if result.loops.iter().any(|l| l.owns(r, ins)) {
                     continue;
                 }
-                let isolated = code.tries.iter().any(|t| {
+                for info in &result.loops {
+                    let head = ins[info.head].offset;
+                    let exit = ins[info.end].offset;
+                    let disjoint = r.end <= head || r.start >= exit;
+                    ensure!(
+                        disjoint
+                            || (r.start <= head
+                                && r.end
+                                    >= ins[info.last_throw].offset + ins[info.last_throw].size),
+                        "unsupported_exception_region: partially protected iterator"
+                    );
+                    ensure!(
+                        r.handler <= head || r.handler >= exit,
+                        "unsupported_exception_region: handler enters iterator protocol"
+                    );
+                }
+                remaining.push(r.clone());
+            }
+            let isolated = remaining.iter().all(|r| {
+                code.tries.iter().any(|t| {
                     t.start == r.start
                         && t.length == r.end - r.start
                         && t.catches.first().is_some_and(|c| c.handler_pc == r.handler)
                         && crate::exception::isolated_rethrow(code, ins, t)
                             .is_some_and(|pc| layout.dispatch(pc) == Dispatch::Propagate)
-                });
-                let clear = result
-                    .loops
-                    .iter()
-                    .all(|l| r.end <= ins[l.head].offset || r.start >= ins[l.exit].offset);
-                ensure!(
-                    isolated && clear,
-                    "unsupported_exception_region: iterator mixed with other protected regions"
-                );
+                        && result
+                            .loops
+                            .iter()
+                            .all(|l| r.end <= ins[l.head].offset || r.start >= ins[l.exit].offset)
+                })
+            });
+            if !isolated {
+                result.outer.regions = remaining;
+            }
+            for info in &result.loops {
+                info.check_dispatch(code, ins, layout, &result.outer)?;
             }
         }
         Ok(result)
@@ -275,17 +326,41 @@ fn verify_loop(
         .binary_search_by_key(&exit_pc, |i| i.offset)
         .ok()
         .context("invalid loop exit")?;
+    // O2 can put an outer user catch between the final backedge and
+    // the done target. It is outside the loop and must remain reachable
+    // via exceptional dispatch, not be swallowed by contraction.
+    let end = layout
+        .regions
+        .iter()
+        .filter(|r| {
+            r.start <= ins[at].offset
+                && r.handler < exit_pc
+                && r.handler > ins[test].offset
+                && r.end <= r.handler
+        })
+        .filter_map(|r| {
+            let p = ins.binary_search_by_key(&r.handler, |i| i.offset).ok()?;
+            let latch = ins.get(p.checked_sub(1)?)?;
+            (latch.name == "jmp" && jump_target(latch).ok() == Some(ins[test].offset)).then_some(p)
+        })
+        .min()
+        .unwrap_or(exit);
     // Async normalization preserves PCs with nops. O2 may also spill
     // the pending exception into a second local around the close call.
+    let detached_backedge = !debug
+        && ins
+            .get(end.wrapping_sub(1))
+            .is_some_and(|i| i.name == "jmp" && jump_target(i).ok() == Some(ins[test].offset));
+    let end_of_close = end - usize::from(detached_backedge);
     let (back, close_indices) = if debug {
         (
-            exit.checked_sub(30).context("invalid loop length")?,
+            end.checked_sub(30).context("invalid loop length")?,
             [
                 0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 17, 18, 19, 21, 23, 24, 27, 28,
             ],
         )
     } else {
-        let mut pos = exit;
+        let mut pos = end_of_close;
         let mut positions = [0; CLOSE.len()];
         for slot in positions[1..].iter_mut().rev() {
             loop {
@@ -303,7 +378,7 @@ fn verify_loop(
         (back, positions)
     };
     ensure!(back > body, "invalid loop length");
-    let footer = &ins[back..exit];
+    let footer = &ins[back..end];
     let f = close_indices.map(|i| &footer[i]);
     ensure!(
         f[1..]
@@ -417,7 +492,16 @@ fn verify_loop(
         } else {
             first_nop(footer, close_indices[14])
         };
-        (f[0], &footer[error_path])
+        let latch = if detached_backedge {
+            ensure!(
+                f[0].name == "jmp" && jump_target(f[0])? == ins[end - 1].offset,
+                "unverified iterator latch"
+            );
+            &ins[end - 1]
+        } else {
+            f[0]
+        };
+        (latch, &footer[error_path])
     };
     let mut continue_pcs = BTreeSet::from([ins[test].offset]);
     continue_pcs.extend(latches.iter().map(|&pos| ins[pos].offset));
@@ -598,10 +682,10 @@ fn verify_loop(
                     "iterator state escapes loop body"
                 );
             }
-        } else if !(at..exit).contains(&index) && is_jump(&i.name) {
+        } else if !(at..end).contains(&index) && is_jump(&i.name) {
             let target = jump_target(i)?;
             ensure!(
-                target <= h[0].offset || target >= exit_pc,
+                target <= h[0].offset || target >= ins[end].offset,
                 "external branch into iterator protocol"
             );
         }
@@ -633,11 +717,16 @@ fn verify_loop(
         body,
         back: body_end,
         exit,
+        end,
         item,
         test,
         setup,
         latches,
         close: close_start,
+        handler,
+        last_throw: back + close_indices[17],
+        first_throw: back + close_indices[15],
+        close_handler: close_handler.offset,
         condition_pc: h[12].offset,
         value_pc: h[14].offset,
         store_pc: h[15].offset,
@@ -645,7 +734,7 @@ fn verify_loop(
             .iter()
             .filter(|i| !visible_copies.contains(&i.offset))
             .chain(hidden.into_iter().map(|pos| &ins[pos]))
-            .chain(&ins[user_end..exit])
+            .chain(&ins[user_end..end])
             .map(|i| i.offset)
             .collect(),
         completions,

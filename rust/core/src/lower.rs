@@ -764,24 +764,28 @@ fn lower_inner(
         });
     }
     let mut state_machine = false;
-    let mut body = if !layout.regions.is_empty() && iterations.is_empty() {
-        let (body, origins) = structure_exceptions(&blocks, &graph, &layout, method.offset)?;
+    let projected;
+    let (source_graph, source_layout) = if iterations.is_empty() {
+        (&graph, &layout)
+    } else {
+        projected = iterations
+            .contract(
+                code,
+                &graph,
+                &mut blocks,
+                method.offset,
+                &mut exception_origins,
+            )
+            .context("unsupported_iterator_protocol")?;
+        (&projected, &iterations.outer)
+    };
+    let mut body = if !source_layout.regions.is_empty() {
+        let (body, origins) =
+            structure_exceptions(&blocks, source_graph, source_layout, method.offset)?;
         exception_origins.extend(origins);
         body
     } else {
-        let pcs = if iterations.is_empty() {
-            graph.blocks.iter().map(|b| b.offset).collect()
-        } else {
-            iterations
-                .contract(
-                    code,
-                    &graph,
-                    &mut blocks,
-                    method.offset,
-                    &mut exception_origins,
-                )
-                .context("unsupported_iterator_protocol")?
-        };
+        let pcs: Vec<_> = source_graph.blocks.iter().map(|b| b.offset).collect();
         match structure(&blocks) {
             Some(body) => body,
             None => {

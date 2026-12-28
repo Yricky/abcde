@@ -58,3 +58,55 @@ fn inner_catch_continues_but_failure_in_handler_closes_the_iterator() {
     "#,
     );
 }
+
+#[test]
+fn outer_catch_handles_acquisition_step_and_body_failures_after_close() {
+    compare(
+        "capture",
+        r#"
+    const error={},closeError={};
+    for (const where of ['iterator','next','done','value','visit','ok']) {
+        const log=[];
+        let step=0;
+        const at=label=>{log.push(label); if(where===label) throw error};
+        const items={
+            [Symbol.iterator](){
+                at('iterator');
+                return {
+                    next(){at('next'); return {get done(){at('done');return step++>0},get value(){at('value');return 1}}},
+                    return(){at('close');throw closeError}
+                };
+            }
+        };
+        assert.equal(fn(items,()=>at('visit')),where==='ok'?1:error);
+        assert.equal(log.filter(x=>x==='close').length,Number(where==='visit'));
+    }
+    "#,
+    );
+}
+
+#[test]
+fn outer_handlers_cannot_read_hidden_iterator_state_or_bypass_close() {
+    let isa = Isa::load().unwrap();
+    let mut abc = Abc::parse(O2.to_vec()).unwrap();
+    let index = abc
+        .methods
+        .iter()
+        .position(|m| m.name.ends_with("#capture"))
+        .unwrap();
+    let m = &abc.methods[index];
+    let mut code = m.code.as_ref().unwrap().decode(&isa).unwrap();
+    // The outer handler must read the original error, never the iterator.
+    let load = code.iter_mut().find(|i| i.offset == 0x64).unwrap();
+    load.operands[0].value = 1;
+    assert!(abcde::decompile_decoded(&abc, m, &code).is_err());
+    // Earlier table entries take precedence. Moving the enclosing handler
+    // to the front now skips the close handler on a body error.
+    abc.methods[index]
+        .code
+        .as_mut()
+        .unwrap()
+        .tries
+        .rotate_right(1);
+    assert!(abcde::decompile(&abc, &abc.methods[index], &isa).is_err());
+}

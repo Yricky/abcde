@@ -25,3 +25,13 @@ export function nested(items, visit) {
         }
     }
 }
+export function capture(items, visit) {
+    try {
+        for (const item of items) {
+            visit(item);
+        }
+    } catch (e) {
+        return e;
+    }
+    return 1;
+}

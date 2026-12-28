@@ -20,7 +20,7 @@ impl Iterations {
         blocks: &mut Vec<LoweredBlock>,
         owner: u32,
         origins: &mut Vec<crate::exception::ExceptionOrigin>,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Graph> {
         let mut removed = vec![false; blocks.len()];
         for info in &self.loops {
             let find = |position: usize| {
@@ -203,7 +203,7 @@ impl Iterations {
                 },
             ));
             blocks[start].end = End::Goto(exit);
-            removed[start + 1..exit].fill(true);
+            removed[start + 1..find(info.end)].fill(true);
         }
         let mut ids = vec![None; blocks.len()];
         let mut pcs = Vec::new();
@@ -229,6 +229,31 @@ impl Iterations {
                 _ => {}
             }
         }
-        Ok(pcs)
+        let projected = Graph {
+            blocks: graph
+                .blocks
+                .iter()
+                .zip(&ids)
+                .filter(|(_, id)| id.is_some())
+                .map(|(block, _)| block.clone())
+                .collect(),
+            throw_sites: graph
+                .throw_sites
+                .iter()
+                .map(|site| crate::cfg::ThrowSite {
+                    origin_pc: site.origin_pc,
+                    target: self.outer.dispatch(site.origin_pc),
+                })
+                .collect(),
+        };
+        for r in &self.outer.regions {
+            ensure!(
+                [r.start, r.handler]
+                    .iter()
+                    .all(|pc| pcs.binary_search(pc).is_ok()),
+                "unsupported_exception_region: contracted external entry"
+            );
+        }
+        Ok(projected)
     }
 }
