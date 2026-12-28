@@ -608,6 +608,7 @@ impl ContextIndex {
                 // consume Hole. Preserve independent discovery for other
                 // iterator shapes where source contraction is unavailable.
                 let mut scopes = BTreeMap::new();
+                let mut verified = None;
                 if instructions.iter().any(|i| i.name == "getiterator")
                     && instructions.iter().any(|i| {
                         matches!(
@@ -625,9 +626,14 @@ impl ContextIndex {
                 {
                     scopes = iterations.scopes(&instructions, &layout);
                     iterations.hide_completion_sentinels(instructions.to_mut());
+                    verified = Some(iterations);
                 }
-                let completions =
-                    crate::completion::Completions::verify(code, &instructions, &layout);
+                let completions = crate::completion::Completions::verify(
+                    code,
+                    &instructions,
+                    &layout,
+                    verified.as_ref(),
+                );
                 if !completions.is_empty() {
                     completions.normalize(instructions.to_mut());
                 }

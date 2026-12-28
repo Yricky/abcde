@@ -20,9 +20,16 @@ pub(crate) struct Completions {
 }
 
 impl Completions {
-    pub(crate) fn verify(code: &Code, ins: &[Instruction], layout: &ExceptionLayout) -> Self {
+    pub(crate) fn verify(
+        code: &Code,
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+        iterations: Option<&crate::iteration::Iterations>,
+    ) -> Self {
         let mut result = Self::default();
-        if !ins.iter().any(|i| i.name == "ldhole") || ins.iter().any(|i| i.name == "getiterator") {
+        if !ins.iter().any(|i| i.name == "ldhole")
+            || (iterations.is_none() && ins.iter().any(|i| i.name == "getiterator"))
+        {
             return result;
         }
         // Use the same whole-method budget as exception table validation.
@@ -31,6 +38,17 @@ impl Completions {
         }
         for r in &layout.regions {
             if let Some(path) = Path::verify(code, ins, layout, r) {
+                // Both IteratorClose and user finally use a private Hole.
+                // Only the loop verifier can consume a marker overlapping
+                // its protocol. A surrounding finally can start after it.
+                if iterations.is_some_and(|verified| {
+                    verified
+                        .loops
+                        .iter()
+                        .any(|l| path.start < l.end && l.head < path.end)
+                }) {
+                    continue;
+                }
                 if result.stores.contains_key(&r.handler)
                     || result.tests.contains_key(&ins[path.comparison].offset)
                     || path
@@ -63,6 +81,8 @@ impl Completions {
 }
 
 struct Path {
+    start: usize,
+    end: usize,
     normal: Option<usize>,
     comparison: usize,
     sentinel: usize,
@@ -101,14 +121,21 @@ impl Path {
             return None;
         }
         let pending = reg(handler)?;
-        if !local(pending) || ins.get(skip(join))?.acc != AccEffect::Write {
+        // O2 may restore different locals on the exceptional edge
+        // before meeting the normal path at the first cleanup operation.
+        // Retain each copy. Both paths must overwrite ACC before use.
+        let mut first = join;
+        while matches!(op(first)?, "mov" | "nop") {
+            first += 1;
+        }
+        if !local(pending) || ins.get(first)?.acc != AccEffect::Write {
             return None;
         }
         let normal = if begin == handler {
             None // All normal paths already exit through an inlined cleanup.
         } else {
             let jump = handler.checked_sub(1)?;
-            if op(jump)? != "jmp" || target(jump)? != join {
+            if op(jump)? != "jmp" || !(join..=first).contains(&target(jump)?) {
                 return None;
             }
             // O2 uses a parallel-copy edge to carry the result and
@@ -141,7 +168,8 @@ impl Path {
             }
             if !saved
                 || (temp != pending
-                    && !dead_before_read(ins, layout, ins[join].offset, temp, None, limit).ok()?)
+                    && !dead_before_read(ins, layout, ins[target(jump)?].offset, temp, None, limit)
+                        .ok()?)
             {
                 return None;
             }
@@ -165,7 +193,17 @@ impl Path {
             // O0 copies the pending value before comparing.
             (test, test + 2, test + 4, reg(test + 1)?)
         } else {
-            (test.checked_sub(2)?, test.checked_sub(2)?, test, pending)
+            // Async carrier refreshes become PC-preserving nops.
+            let mut before = test;
+            while before > join && op(before - 1)? == "nop" {
+                before -= 1;
+            }
+            (
+                before.checked_sub(2)?,
+                before.checked_sub(2)?,
+                test,
+                pending,
+            )
         };
         let comparison = read + 1;
         let temp = reg(sentinel + 1)?;
@@ -251,6 +289,8 @@ impl Path {
             return None;
         }
         Some(Self {
+            start,
+            end: after,
             normal,
             comparison,
             sentinel,

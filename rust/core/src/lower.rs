@@ -322,10 +322,6 @@ fn lower_inner(
     };
     let layout = checked.layout;
     let mut normalized = checked.instructions;
-    let completions = crate::completion::Completions::verify(code, &normalized, &layout);
-    if !completions.is_empty() {
-        completions.normalize(normalized.to_mut());
-    }
     let instructions = normalized.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
     let receiver = receiver::reused_by_local(method, code, instructions, role);
@@ -336,8 +332,13 @@ fn lower_inner(
         role,
         module_state.is_some_and(|s| s.entry == method.offset),
     )?;
-    let iterations =
-        crate::iteration::Iterations::verify(abc, method, code, instructions, &layout)?;
+    let iterations = crate::iteration::Iterations::verify(abc, method, code, &normalized, &layout)?;
+    let completions =
+        crate::completion::Completions::verify(code, &normalized, &layout, Some(&iterations));
+    if !completions.is_empty() {
+        completions.normalize(normalized.to_mut());
+    }
+    let instructions = normalized.as_ref();
     crate::dynamic_import::verify(instructions, &graph)?;
     let mut class_recovery =
         crate::classes::recover(abc, method, code, instructions, &graph, role, capture)?;
