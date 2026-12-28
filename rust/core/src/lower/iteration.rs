@@ -99,9 +99,11 @@ impl Iterations {
             let kept: Vec<_> = (first..end)
                 .filter(|i| !removed[*i] && !skip.contains(i))
                 .collect();
+            let latch = find(info.end - 1);
+            let detached = latch > end && matches!(blocks[latch].end, End::Goto(to) if to == test);
             let compact = |target: usize| -> Result<usize> {
                 let target = if target == end { back_target } else { target };
-                if target == test {
+                if target == test || (detached && target == latch) {
                     return Ok(kept.len() + updates.len());
                 }
                 if let Some(i) = updates.iter().position(|&block| block == target) {

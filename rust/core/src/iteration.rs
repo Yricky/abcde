@@ -79,7 +79,8 @@ impl Loop {
             // body stores are represented by the original IR.
             let mut scratch = BTreeSet::new();
             for i in &ins[self.head..self.end] {
-                if self.offsets.binary_search(&i.offset).is_ok()
+                if (self.offsets.binary_search(&i.offset).is_ok()
+                    || (i.offset < ins[self.test].offset && i.name == "mov"))
                     && matches!(i.name.as_str(), "sta" | "mov")
                 {
                     scratch.insert(i.operand(0)?);
@@ -112,6 +113,13 @@ impl Iterations {
     /// internal comparison for a user operation.
     pub(crate) fn hide_completion_sentinels(&self, instructions: &mut [Instruction]) {
         for info in &self.loops {
+            // The exceptional close may itself be unreachable when a user
+            // catch handles every throw. Its O0 marker is equally private.
+            for i in &mut instructions[info.handler..info.end] {
+                if i.name == "ldhole" {
+                    i.name = "ldundefined".into();
+                }
+            }
             for c in &info.completions {
                 for i in &mut instructions[c.start..c.end] {
                     if i.name == "ldhole" {
@@ -316,6 +324,50 @@ fn snapshots(
     Some(projected)
 }
 
+fn physical_end(
+    ins: &[Instruction],
+    layout: &ExceptionLayout,
+    body: usize,
+    test: usize,
+    debug: bool,
+) -> Option<usize> {
+    let start = ins.get(body)?.offset;
+    layout
+        .regions
+        .iter()
+        .filter(|r| r.start == start)
+        .find_map(|r| {
+            let mut at = ins.binary_search_by_key(&r.handler, |i| i.offset).ok()?;
+            let mut consume = |name: &str| {
+                while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
+                    at += 1;
+                }
+                let op = ins.get(at)?;
+                at += 1;
+                (op.name == name).then_some(op)
+            };
+            consume("sta")?;
+            consume("lda")?;
+            consume("callruntime.istrue")?;
+            let last = jump_target(consume("jnez")?).ok()?;
+            at = ins.binary_search_by_key(&last, |i| i.offset).ok()?;
+            while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
+                at += 1;
+            }
+            if ins.get(at)?.name != "lda" || ins.get(at + 1)?.name != "throw" {
+                return None;
+            }
+            at += 2;
+            let latch = ins.get(at)?;
+            if latch.name == "jmp" && jump_target(latch).ok() == Some(ins[test].offset) {
+                at += 1;
+            } else if debug {
+                return None;
+            }
+            Some(at)
+        })
+}
+
 fn verify_loop(
     abc: &Abc,
     method: &Method,
@@ -433,26 +485,14 @@ fn verify_loop(
         .binary_search_by_key(&exit_pc, |i| i.offset)
         .ok()
         .context("invalid loop exit")?;
-    // O2 can put an outer user catch between the final backedge and
-    // the done target. It is outside the loop and must remain reachable
-    // via exceptional dispatch, not be swallowed by contraction.
-    let end = layout
-        .regions
-        .iter()
-        .filter(|r| {
-            r.start <= ins[at].offset
-                && (r.handler < exit_pc || exit < at)
-                && r.handler > ins[test].offset
-                && r.end <= r.handler
-        })
-        .filter_map(|r| {
-            let p = ins.binary_search_by_key(&r.handler, |i| i.offset).ok()?;
-            let latch = ins.get(p.checked_sub(1)?)?;
-            (latch.name == "jmp" && jump_target(latch).ok() == Some(ins[test].offset)).then_some(p)
-        })
-        .min()
-        .unwrap_or(exit);
-    ensure!(end > body, "missing physical iterator end");
+    // The done branch can skip a sibling arm after the footer, or it
+    // can go directly to an outer test. Locate the two rethrows using
+    // the body handler. The complete protocol is still verified below.
+    let end = physical_end(ins, layout, body, test, debug).unwrap_or(exit);
+    ensure!(
+        end > body && end < ins.len(),
+        "missing physical iterator end"
+    );
     // Collect immediate children only. Grandchildren have already been
     // verified and contracted by their own parent.
     let mut children = Vec::new();
@@ -484,14 +524,27 @@ fn verify_loop(
     } else {
         let mut pos = end_of_close;
         let mut positions = [0; CLOSE.len()];
-        for slot in positions[1..].iter_mut().rev() {
+        for slot in (1..positions.len()).rev() {
             loop {
                 pos = pos.checked_sub(1).context("truncated IteratorClose")?;
+                if slot == 12 && ins[pos].name == "jmp" && ins[positions[13]].name == "jmp" {
+                    // A diamond of proven-dead exception snapshots. Both
+                    // sides must arrive at the very same rethrow.
+                    let skip = &ins[positions[13]];
+                    ensure!(
+                        jump_target(&ins[pos])? > skip.offset
+                            && (skip.offset + skip.size..=ins[positions[14]].offset)
+                                .contains(&jump_target(skip)?),
+                        "invalid close snapshot join"
+                    );
+                    positions[13] = pos;
+                    continue;
+                }
                 if !matches!(ins[pos].name.as_str(), "nop" | "mov") {
                     break;
                 }
             }
-            *slot = pos;
+            positions[slot] = pos;
         }
         let back = pos.checked_sub(1).context("truncated iterator body")?;
         for p in &mut positions[1..] {
@@ -602,14 +655,23 @@ fn verify_loop(
                 && footer[25].operand(0)? == result
                 && footer[26].operand(0)? == result
                 && f[9].operand(1)? == alias
-                && jump_target(f[0])? == footer[29].offset,
+                && jump_target(f[0])? == footer[29].offset
+                && jump_target(&footer[29])? == ins[test].offset,
             "unverified iterator completion record"
         );
         (&footer[29], &footer[22])
     } else {
         close_start = back + close_indices[4] + 1;
         let spill = verify_spills(footer, &close_indices, error, saved_iterator, close, code)?;
-        let error_path = if spill {
+        let split = footer[close_indices[13] + 1..close_indices[14]]
+            .iter()
+            .filter(|i| i.name == "jmp")
+            .count();
+        ensure!(
+            split <= 1 && (split == 0 || !spill),
+            "unverified split close restore"
+        );
+        let error_path = if spill || split != 0 {
             close_indices[13] + 1
         } else {
             first_nop(footer, close_indices[14])
@@ -626,6 +688,9 @@ fn verify_loop(
         (latch, &footer[error_path])
     };
     let mut continue_pcs = BTreeSet::from([ins[test].offset]);
+    if detached_backedge || debug {
+        continue_pcs.insert(ins[end - 1].offset);
+    }
     continue_pcs.extend(latches.iter().map(|&pos| ins[pos].offset));
     let handler = back + 1;
     // Optimized nested loops can jump from inner done straight to
@@ -639,6 +704,10 @@ fn verify_loop(
     });
     let normal_back =
         shared_latch || (backedge.name == "jmp" && continue_pcs.contains(&jump_target(backedge)?));
+    let body_cycle = !debug
+        && !normal_back
+        && f[0].name == "jmp"
+        && (ins[body].offset..f[0].offset).contains(&jump_target(f[0])?);
     let body_end = if normal_back && !shared_latch {
         back
     } else {
@@ -659,7 +728,9 @@ fn verify_loop(
             .any(|l| (body..body_end).contains(&l.head) && l.owns(r, ins))
     };
     ensure!(
-        (normal_back || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
+        (normal_back
+            || body_cycle
+            || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
             && jump_target(f[4])? == footer[first_nop(footer, close_indices[16])].offset
             && jump_target(f[10])? == footer[first_nop(footer, close_indices[16])].offset
             && (footer[first_nop(footer, close_indices[14])].offset..=f[14].offset)
@@ -705,6 +776,7 @@ fn verify_loop(
     .verify(body, body_end, &key, &child_owns)?;
     ensure!(
         normal_back
+            || body_cycle
             || f[0].name == "throw"
             || completions.last().is_some_and(|c| c.end == body_end),
         "unverified iterator body exit"
@@ -729,6 +801,10 @@ fn verify_loop(
         protected.regions.is_empty()
             || (normal_back && latches.is_empty() && completions.is_empty()),
         "unsupported mixed iterator body completions"
+    );
+    ensure!(
+        !body_cycle || (completions.is_empty() && children.is_empty() && latches.is_empty()),
+        "unverified cyclic iterator completion"
     );
     for child in &children {
         ensure!(
@@ -835,7 +911,9 @@ fn verify_loop(
                     "iterator state escapes loop body"
                 );
             }
-            if children.iter().any(|c| (c.head..c.end).contains(&index)) {
+            if children.iter().any(|c| (c.head..c.end).contains(&index))
+                || (body_cycle && index == back)
+            {
                 continue;
             }
             let expected = match protected.dispatch(i.offset) {
@@ -851,13 +929,14 @@ fn verify_loop(
                 ensure!(
                     continue_pcs.contains(&target)
                         || (normal_back && target == f[0].offset)
-                        || (target > i.offset
+                        || ((target > i.offset
+                            || (target >= ins[body].offset && completions.is_empty()))
                             && target < ins[user_end].offset
                             && completions
                                 .iter()
                                 .all(|c| target <= ins[c.start].offset
                                     || target >= ins[c.end].offset)),
-                    "iterator body may only branch forward or continue"
+                    "branch escapes iterator body or enters private completion"
                 );
             }
         } else if !(at..end).contains(&index) && is_jump(&i.name) {
@@ -927,7 +1006,7 @@ fn verify_loop(
     })
 }
 
-/// The body is a forward DAG with two distinguished boundaries. A bitset
+/// The body has two distinguished boundaries. A monotone bitset
 /// join distinguishes the hidden next method from a normal register value.
 /// Exceptional exits use the iterator and done snapshots, never next.
 fn verify_next_lifetime(
@@ -942,7 +1021,13 @@ fn verify_next_lifetime(
     const LOCAL: u8 = 2;
     let mut incoming = vec![0; body.len() + 1];
     incoming[0] = METHOD;
-    for (pos, i) in body.iter().enumerate() {
+    let mut work =
+        crate::flow::WorkList::new(body.len() + 1, 2 * (body.len() + 1), "iterator next");
+    work.push(0);
+    while let Some(pos) = work.pop()? {
+        let Some(i) = body.get(pos) else {
+            continue;
+        };
         let mut state = incoming[pos];
         if state == 0 {
             continue;
@@ -960,6 +1045,12 @@ fn verify_next_lifetime(
         if writes_register(i, next) {
             state = LOCAL;
         }
+        let mut send = |to: usize| {
+            if incoming[to] & state != state {
+                incoming[to] |= state;
+                work.push(to);
+            }
+        };
         if is_jump(&i.name) {
             let target = jump_target(i)?;
             if continues.contains(&target) || Some(target) == back {
@@ -969,12 +1060,11 @@ fn verify_next_lifetime(
                     .binary_search_by_key(&target, |j| j.offset)
                     .ok()
                     .context("iterator branch boundary")?;
-                ensure!(to > pos, "cycle in iterator body");
-                incoming[to] |= state;
+                send(to);
             }
         }
         if i.name != "jmp" && !is_exit(&i.name) {
-            incoming[pos + 1] |= state;
+            send(pos + 1);
         }
     }
     let state = incoming[body.len()];

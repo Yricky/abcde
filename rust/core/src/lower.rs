@@ -1928,7 +1928,9 @@ fn discards_accumulator(block: &LoweredBlock) -> bool {
             _ => return false,
         }
     }
-    matches!(block.end, End::Return(None))
+    // A synthetic done block at the end of a projected loop body
+    // continues at the next test, which overwrites ACC before any read.
+    matches!(block.end, End::Return(None) | End::Done)
 }
 
 fn uses_acc(e: &Expr) -> bool {
