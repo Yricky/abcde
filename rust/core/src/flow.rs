@@ -1,6 +1,8 @@
 //! Flow graph with distinct ordinary and instruction-origin exceptional edges.
 pub(crate) mod copies;
+mod integer;
 pub use crate::cfg::{Graph as FlowGraph, ThrowSite};
+pub(crate) use integer::integer_at;
 
 use crate::{
     cfg::{is_exit, is_jump, jump_target},

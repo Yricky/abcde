@@ -41,6 +41,7 @@ pub(super) fn recover(
     for i in ins.iter().filter(|i| is_jump(&i.name)) {
         entries.insert(jump_target(i)?);
     }
+    let mut proof_budget = 1_000_000usize;
     for (at, spread) in ins
         .iter()
         .enumerate()
@@ -82,8 +83,19 @@ pub(super) fn recover(
         let save = previous(array)
             .filter(|&p| ins[p - 1].name == "createemptyarray")
             .with_context(|| format!("{}: expected fresh empty array", error()))?;
-        ensure!(previous(index).is_some_and(|p|ins[p-1].name=="ldai" && ins[p-1].operand(0).ok()==Some(0)),
-            "{}: expected index zero",error());
+        // A zero can be hoisted over unrelated calls, conditionals and
+        // loops. On the fast path the adjacent store dominates this use.
+        let constant = if let Some(p) = previous(index)
+            && ins[p - 1].name == "ldai"
+        {
+            Some(ins[p - 1].operand(0)?)
+        } else {
+            proof_budget = proof_budget
+                .checked_sub(ins.len())
+                .context("spread index proof budget")?;
+            crate::flow::integer_at(ins, layout, spread.offset, index)?
+        };
+        ensure!(constant == Some(0), "{}: expected index zero", error());
         let mut in_acc = true;
         for op in &ins[save + 1..at] {
             ensure!(
