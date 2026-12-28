@@ -23,6 +23,9 @@ struct Frame {
     site: u32,
     size: u32,
     slots: BTreeMap<u32, u8>,
+    // Slot -> first unconditional store after this closure's creation. Kept
+    // separate from the dataflow state at the creation PC.
+    before_call: BTreeMap<u32, u32>,
     // Private constructor proof: native super's result, with all writes checked.
     receiver_slots: BTreeSet<u32>,
 }
@@ -252,8 +255,63 @@ impl Capture {
         None
     }
 
+    /// Ark emits a run of hoisted functions and `var` initializers. Within
+    /// this straight-line prefix no instruction can invoke the new function,
+    /// suspend, throw to a handler or change the active environment. Publishing
+    /// a binding with stmodulevar/stlexvar does not run user code either.
+    /// Limit evidence to the creator's innermost frame and known initializer
+    /// values. Exhausting the work budget only drops optional evidence.
+    fn at_creation(
+        state: &State,
+        owner: u32,
+        suffix: &[Instruction],
+        remaining: &mut usize,
+    ) -> Result<Self> {
+        let mut capture = Self {
+            frames: state.frames.clone(),
+        };
+        let Some(frame) = capture.frames.last_mut() else {
+            return Ok(capture);
+        };
+        if frame.owner != owner || suffix[0].name != "definefunc" {
+            return Ok(capture);
+        }
+        let mut copies = BTreeSet::new();
+        for i in &suffix[1..] {
+            if *remaining == 0 {
+                break;
+            }
+            *remaining -= 1;
+            let index = |n| -> Result<u32> { Ok(u32::try_from(i.operand(n)?)?) };
+            match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+                "nop" | "definefunc" | "ldundefined" | "stmodulevar" => {}
+                "sta" => {
+                    copies.insert(index(0)?);
+                }
+                "mov" if copies.contains(&index(1)?) => {
+                    copies.insert(index(0)?);
+                }
+                "lda" if copies.contains(&index(0)?) => {}
+                "stlexvar" if index(0)? == 0 => {
+                    let slot = index(1)?;
+                    if slot < frame.size && frame.slots.get(&slot).copied().unwrap_or(HOLE) == HOLE
+                    {
+                        frame.before_call.entry(slot).or_insert(i.offset);
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(capture)
+    }
+
     pub(crate) fn storage_cost(&self) -> usize {
-        self.frames.len() + self.frames.iter().map(|f| f.slots.len()).sum::<usize>()
+        self.frames.len()
+            + self
+                .frames
+                .iter()
+                .map(|f| f.slots.len() + f.before_call.len())
+                .sum::<usize>()
     }
     pub fn facts(&self) -> Vec<CaptureEnvironment> {
         self.frames
@@ -262,6 +320,7 @@ impl Capture {
                 owner_method: f.owner,
                 allocation_pc: f.site,
                 size: f.size,
+                initialized_before_call: f.before_call.clone(),
                 initialized_slots: f
                     .slots
                     .iter()
@@ -452,6 +511,7 @@ pub(crate) fn recover_with_capture_layout(
     let mut bindings = BTreeSet::new();
     let mut hints = BTreeMap::new();
     let mut internal_stores = BTreeSet::new();
+    let mut hoist_budget = 1_000_000;
     for (index, block) in graph.blocks.iter().enumerate() {
         let Some(mut state) = entries[index].clone() else {
             ensure!(
@@ -462,7 +522,8 @@ pub(crate) fn recover_with_capture_layout(
             );
             continue;
         };
-        for i in &instructions[block.instructions.clone()] {
+        for pos in block.instructions.clone() {
+            let i = &instructions[pos];
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
             if name == "defineclasswithbuffer"
                 && state.register(u32::try_from(
@@ -477,9 +538,12 @@ pub(crate) fn recover_with_capture_layout(
             ) {
                 result.captures.insert(
                     i.offset,
-                    Capture {
-                        frames: state.frames.clone(),
-                    },
+                    Capture::at_creation(
+                        &state,
+                        method.offset,
+                        &instructions[pos..block.instructions.end],
+                        &mut hoist_budget,
+                    )?,
                 );
             }
             if name == "stlexvar" && state.acc != VALUE {
@@ -750,6 +814,7 @@ fn step(
                 site: i.offset,
                 size,
                 slots: BTreeMap::new(),
+                before_call: BTreeMap::new(),
                 receiver_slots: BTreeSet::new(),
             });
             state.acc = ENV;
@@ -783,7 +848,15 @@ fn step(
                 );
             }
             if name == "ldlexvar" {
-                let kind = frame.slots.get(&slot).copied().unwrap_or(HOLE);
+                let mut kind = frame.slots.get(&slot).copied().unwrap_or(HOLE);
+                // Never remove a recovered guard or promote the owner's state.
+                if frame_owner != owner
+                    && kind & !(HOLE | VALUE) == 0
+                    && frame.before_call.contains_key(&slot)
+                    && !guarded_loads.contains(&i.offset)
+                {
+                    kind = VALUE;
+                }
                 if frame_owner != owner && kind != VALUE {
                     ensure!(
                         !validate
@@ -963,6 +1036,9 @@ pub struct CaptureEnvironment {
     pub allocation_pc: u32,
     pub size: u32,
     pub initialized_slots: Vec<u32>,
+    /// Slot -> owner store PC proven to execute before the first possible call.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub initialized_before_call: BTreeMap<u32, u32>,
 }
 
 pub(crate) struct Discovery {
@@ -1139,13 +1215,15 @@ pub(crate) fn discover(
         derived_classes: BTreeSet::new(),
     };
     let mut snapshot_cost = 0usize;
+    let mut hoist_budget = 1_000_000;
     let mut unsafe_environments = BTreeSet::new();
     let mut unsafe_module_slots = BTreeSet::new();
     for (index, block) in graph.blocks.iter().enumerate() {
         let Some(mut state) = entries[index].clone() else {
             continue;
         };
-        for i in &instructions[block.instructions.clone()] {
+        for pos in block.instructions.clone() {
+            let i = &instructions[pos];
             *visits += 1;
             ensure!(*visits <= 50_000_000, "context_instruction_budget");
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
@@ -1166,27 +1244,20 @@ pub(crate) fn discover(
                 {
                     result.derived_classes.insert(i.offset);
                 }
-                snapshot_cost += state.lexical.frames.len()
-                    + state
-                        .lexical
-                        .frames
-                        .iter()
-                        .map(|f| f.slots.len())
-                        .sum::<usize>()
-                    + state.initialized.len()
-                    + module.slots.len();
+                let child_capture = Capture::at_creation(
+                    &state.lexical,
+                    method.offset,
+                    &instructions[pos..block.instructions.end],
+                    &mut hoist_budget,
+                )?;
+                snapshot_cost +=
+                    child_capture.storage_cost() + state.initialized.len() + module.slots.len();
                 ensure!(snapshot_cost <= 1_000_000, "context_snapshot_memory_budget");
                 let mut child_module = module.clone();
                 child_module.initialized = state.initialized.clone();
-                result.captures.insert(
-                    i.offset,
-                    (
-                        Capture {
-                            frames: state.lexical.frames.clone(),
-                        },
-                        child_module,
-                    ),
-                );
+                result
+                    .captures
+                    .insert(i.offset, (child_capture, child_module));
             }
             if matches!(name, "newlexenv" | "newlexenvwithname")
                 && discovery_block_in_cycle(graph, index)
@@ -1297,6 +1368,7 @@ mod class_self_tests {
                 site: 0,
                 size: 1,
                 slots: BTreeMap::new(),
+                before_call: BTreeMap::new(),
             }],
         };
         let (certified, origins) = capture.for_class(&method, &instructions, &graph, 5);

@@ -569,3 +569,71 @@ fn closure_metadata_descriptors_ignore_inherited_accessors() {
     "#,
     );
 }
+
+#[test]
+fn hoisted_slot_proof_stops_at_barriers_and_keeps_live_bindings() {
+    // Create read, save it, initialize a hoisted var via a copy, then reassign.
+    let mut code = vec![9, 1, 51, 0, 1, 0, 0, 97, 0];
+    code.extend([
+        0, 97, 1, 69, 2, 1, 96, 2, 61, 0, 98, 7, 0, 0, 0, 61, 0, 96, 0, 100,
+    ]);
+    let result = recover(
+        &[
+            method("parent", 1, 3, 0, &code),
+            method("read", 1, 0, 0, &[60, 0, 100]),
+        ],
+        &[],
+    )
+    .unwrap();
+    execute(&result, "assert.equal($FN()(),7);");
+    // A conditional overwrite in the child merges the creation state with
+    // a public value. Both paths are initialized by the time read runs.
+    let branched = recover(
+        &[
+            method(
+                "parent",
+                1,
+                1,
+                0,
+                &[9, 1, 51, 0, 1, 0, 0, 97, 0, 0, 61, 0, 96, 0, 100],
+            ),
+            method(
+                "read",
+                1,
+                0,
+                1,
+                &[96, 3, 79, 9, 98, 5, 0, 0, 0, 61, 0, 60, 0, 100],
+            ),
+        ],
+        &[],
+    )
+    .unwrap();
+    execute(
+        &branched,
+        "const f=$FN(); assert.equal(f(false),undefined); assert.equal(f(true),5); assert.equal(f(false),5);",
+    );
+    for barrier in [
+        vec![41, 0],       // possible early invocation
+        vec![66, 0, 0, 0], // getter
+        vec![79, 5],       // one path skips the initializer
+        vec![96, 1],       // unknown initializer provenance
+        vec![9, 1],        // a different environment
+    ] {
+        let mut parent = vec![9, 1, 51, 0, 1, 0, 0, 97, 0];
+        parent.extend(barrier);
+        parent.extend([0, 61, 0, 96, 0, 100]);
+        let err = recover(
+            &[
+                method("parent", 1, 2, 0, &parent),
+                method("read", 1, 0, 0, &[60, 0, 100]),
+            ],
+            &["key"],
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").contains("unsupported_capture_initialization"),
+            "{err:#}"
+        );
+    }
+}
