@@ -34,6 +34,7 @@ pub(crate) struct Loop {
     pub(crate) store_pc: u32,
     pub(crate) offsets: Vec<u32>,
     pub(crate) completions: Vec<Completion>,
+    pub(crate) protected: ExceptionLayout,
 }
 
 impl Iterations {
@@ -103,11 +104,23 @@ impl Iterations {
                         return false;
                     }
                     !result.loops.iter().any(|l| {
-                        l.completions.iter().any(|c| {
-                            let body = ins[l.body].offset;
-                            (r.start == body && p.start == c.close_pc)
-                                || (p.start == body && r.start == c.close_pc)
-                        })
+                        let belongs = |a: &crate::exception::Region| {
+                            l.protected.regions.iter().any(|b| {
+                                a.start == b.start && a.end == b.end && a.handler == b.handler
+                            })
+                        };
+                        let parent = |a: &crate::exception::Region| {
+                            a.start == ins[l.body].offset
+                                && a.end == ins[l.back].offset
+                                && !belongs(a)
+                        };
+                        (belongs(r) && (parent(p) || belongs(p)))
+                            || (belongs(p) && parent(r))
+                            || l.completions.iter().any(|c| {
+                                let body = ins[l.body].offset;
+                                (r.start == body && p.start == c.close_pc)
+                                    || (p.start == body && r.start == c.close_pc)
+                            })
                     })
                 });
                 ensure!(
@@ -118,6 +131,10 @@ impl Iterations {
                     r.start == ins[l.body].offset
                         || r.start == ins[l.close].offset
                         || l.completions.iter().any(|c| r.start == c.close_pc)
+                        || l.protected
+                            .regions
+                            .iter()
+                            .any(|p| r.start == p.start && r.end == p.end && r.handler == p.handler)
                 }) {
                     continue;
                 }
@@ -451,6 +468,26 @@ fn verify_loop(
             || completions.last().is_some_and(|c| c.end == body_end),
         "unverified iterator body exit"
     );
+    let protected = ExceptionLayout {
+        regions: layout
+            .regions
+            .iter()
+            .filter(|r| {
+                ins[body].offset <= r.start
+                    && r.end <= ins[body_end].offset
+                    && ins[body].offset <= r.handler
+                    && r.handler <= ins[body_end].offset
+                    && r.handler != f[1].offset
+                    && !completions.iter().any(|c| c.close_pc == r.start)
+            })
+            .cloned()
+            .collect(),
+    };
+    ensure!(
+        protected.regions.is_empty()
+            || (normal_back && latches.is_empty() && completions.is_empty()),
+        "unsupported mixed iterator body completions"
+    );
     let user_end = body_end;
     let mut private = BTreeSet::from([iterator, next, done]);
     if item != step {
@@ -530,9 +567,12 @@ fn verify_loop(
                 hidden.insert(index);
                 continue;
             }
+            let expected = match protected.dispatch(i.offset) {
+                Dispatch::Propagate => Dispatch::Handler(f[1].offset),
+                local => local,
+            };
             ensure!(
-                (!is_exit(&i.name) || i.name == "throw")
-                    && layout.dispatch(i.offset) == Dispatch::Handler(f[1].offset),
+                (!is_exit(&i.name) || i.name == "throw") && layout.dispatch(i.offset) == expected,
                 "abrupt or protected loop body"
             );
             if is_jump(&i.name) {
@@ -549,7 +589,10 @@ fn verify_loop(
                     "iterator body may only branch forward or continue"
                 );
             }
-            for &r in private.iter().filter(|&&r| r != next) {
+            for &r in private
+                .iter()
+                .filter(|&&r| r != next || !protected.regions.is_empty())
+            {
                 ensure!(
                     !writes_register(i, r) && !reads_register(i, r, limit)?,
                     "iterator state escapes loop body"
@@ -606,6 +649,7 @@ fn verify_loop(
             .map(|i| i.offset)
             .collect(),
         completions,
+        protected,
     })
 }
 

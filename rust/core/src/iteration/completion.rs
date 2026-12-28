@@ -274,6 +274,19 @@ impl Protocol<'_> {
             if close.start <= ins[body].offset || close.end >= ins[end].offset {
                 continue;
             }
+            // A user catch can also be nested entirely in the body.
+            // Its instructions must remain visible to normal lowering.
+            let at = ins
+                .binary_search_by_key(&close.start, |i| i.offset)
+                .ok()
+                .context("close boundary")?;
+            if !ins[at..]
+                .iter()
+                .take_while(|i| i.offset < close.end)
+                .any(|i| i.name == "ldobjbyname" && key(i).as_deref().is_ok_and(|k| k == "return"))
+            {
+                continue;
+            }
             ensure!(completions.len() < 32, "inline close budget");
             completions.push(self.verify_one(body, end, close, key)?);
         }

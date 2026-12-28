@@ -773,7 +773,13 @@ fn lower_inner(
             graph.blocks.iter().map(|b| b.offset).collect()
         } else {
             iterations
-                .contract(code, &graph, &mut blocks)
+                .contract(
+                    code,
+                    &graph,
+                    &mut blocks,
+                    method.offset,
+                    &mut exception_origins,
+                )
                 .context("unsupported_iterator_protocol")?
         };
         match structure(&blocks) {

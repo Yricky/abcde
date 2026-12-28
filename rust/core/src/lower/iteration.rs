@@ -18,6 +18,8 @@ impl Iterations {
         code: &Code,
         graph: &Graph,
         blocks: &mut Vec<LoweredBlock>,
+        owner: u32,
+        origins: &mut Vec<crate::exception::ExceptionOrigin>,
     ) -> Result<Vec<u32>> {
         let mut removed = vec![false; blocks.len()];
         for info in &self.loops {
@@ -148,7 +150,42 @@ impl Iterations {
                     offset: block.offset,
                 });
             }
-            body.extend(super::region::structure(&region).context("unstructured iterator body")?);
+            if info.protected.regions.is_empty() {
+                body.extend(
+                    super::region::structure(&region).context("unstructured iterator body")?,
+                );
+            } else {
+                // Project only user handlers. Propagation out of this
+                // subgraph is closed by the enclosing native for-of.
+                let exit_id = region.len();
+                for b in &mut region {
+                    if matches!(b.end, End::Done) {
+                        b.end = End::Goto(exit_id);
+                    }
+                }
+                let stop = graph.blocks[end].offset;
+                region.push(LoweredBlock {
+                    statements: vec![],
+                    end: End::Done,
+                    offset: stop,
+                });
+                let local = crate::cfg::Graph {
+                    blocks: graph.blocks[first..=end].to_vec(),
+                    throw_sites: graph
+                        .throw_sites
+                        .iter()
+                        .filter(|site| (graph.blocks[first].offset..stop).contains(&site.origin_pc))
+                        .map(|s| crate::cfg::ThrowSite {
+                            origin_pc: s.origin_pc,
+                            target: info.protected.dispatch(s.origin_pc),
+                        })
+                        .collect(),
+                };
+                let (statements, evidence) =
+                    super::structure_exceptions(&region, &local, &info.protected, owner)?;
+                body.extend(statements);
+                origins.extend(evidence);
+            }
             let mut statement = Statement::synthetic(Stmt::ForOf {
                 binding,
                 iterable: Expr::name(ACC),
