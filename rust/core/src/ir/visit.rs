@@ -118,6 +118,10 @@ macro_rules! visitor {
                     for arg in args { visit(arg); }
                 }
                 Expr::Class { heritage: Some(base), .. } => visit(base),
+                Expr::ArrayWithSpread { prefix, iterable } => {
+                    for value in prefix { visit(value); }
+                    visit(iterable);
+                }
                 Expr::Array(values) => { for value in values { visit(value); } }
                 Expr::Object(values) => { for (_, value) in values { visit(value); } }
                 Expr::Class { heritage: None, .. } | Expr::Closure { .. } | Expr::Method { .. }

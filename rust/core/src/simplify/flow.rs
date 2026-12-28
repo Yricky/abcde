@@ -54,8 +54,28 @@ fn plan(
             continue;
         }
         plans[s.0].dead = definition.uses.is_empty();
-        if let [use_id] = definition.uses.as_slice() {
+        if let Some(use_id) = definition.uses.first() {
             let user = index.expressions[use_id.0].statement;
+            // Multiple indexed reads may consume one private dense array.
+            // The fold rechecks the exact ordered prefix and rejects any
+            // additional references or a changed evaluation position.
+            if definition.uses.len() > 1
+                && !(matches!(
+                    index.statements[user.0].node.kind,
+                    Stmt::Assign {
+                        target: Expr::Name(_),
+                        value: Expr::ArrayWithSpread { .. }
+                    } | Stmt::Return(Some(Expr::ArrayWithSpread { .. }))
+                ) && definition
+                    .value
+                    .is_some_and(|e| matches!(index.expressions[e.0].node, Expr::Array(_)))
+                    && definition
+                        .uses
+                        .iter()
+                        .all(|e| index.expressions[e.0].statement == user))
+            {
+                continue;
+            }
             // A catch reading the previous value makes this an additional use.
             // Physical adjacency in the same body is checked again on rewrite.
             plans[s.0].fold = flow.control.edges[s.0].normal.as_slice() == [user]

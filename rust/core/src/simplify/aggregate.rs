@@ -5,6 +5,29 @@
 use super::{Names, expression_size, has_update, named_definition, occurrences};
 use crate::ir::{Expr, Statement, Stmt};
 
+/// Reassemble the already-proven dense prefix when its only uses are
+/// consecutive own reads by the very next array spread. Neither a second
+/// iteration nor a duplicated getter can be introduced by this fold.
+pub(super) fn spread_prefix(name: &str, value: &Expr, next: &mut Expr) -> bool {
+    let (Expr::Array(items), Expr::ArrayWithSpread { prefix, iterable }) = (value, next) else {
+        return false;
+    };
+    if items.is_empty()
+        || items.len() != prefix.len()
+        || occurrences(iterable, name) != 0
+        || has_update(value)
+        || expression_size(value) + expression_size(iterable) > 128
+        || !prefix.iter().enumerate().all(|(i, item)| {
+            matches!(item,Expr::Property{object,key}
+            if matches!(&**object,Expr::Name(n) if n==name) && **key==Expr::Number(i as f64))
+        })
+    {
+        return false;
+    }
+    prefix.clone_from(items);
+    true
+}
+
 pub(super) fn candidate(stmt: &Stmt) -> Option<&str> {
     let object = match stmt {
         Stmt::Return(Some(Expr::Name(name))) => return Some(name),

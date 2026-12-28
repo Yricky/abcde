@@ -353,7 +353,7 @@ fn lower_inner(
     lexical.certify_constructor_receiver(method.offset, class_recovery.captured_receiver)?;
     let mut bindings =
         crate::bindings::recover_with_layout(abc, method, instructions, &layout, role.sendable())?;
-    let spreads = spread::recover(abc, method, instructions, &layout, role)?;
+    let spreads = spread::recover(abc, method, instructions, &layout, role, &bindings)?;
     let properties = crate::properties::recover(abc, method, instructions, &graph)?;
     let mut property_definitions = properties.definitions;
     let mut module_bindings = module_state

@@ -609,7 +609,9 @@ fn discard_intrinsic_reads(body: &mut Vec<Statement>, eligible: &Names) {
             && target == receiver
         {
             let native = match value {
-                Expr::Array(_) | Expr::SpreadArray(_) => key == "length",
+                Expr::Array(_) | Expr::SpreadArray(_) | Expr::ArrayWithSpread { .. } => {
+                    key == "length"
+                }
                 Expr::Class {
                     sendable_name: None,
                     ..
@@ -761,6 +763,9 @@ fn first_use(e: &mut Expr, name: &str, value: &Expr, atoms: &Names) -> bool {
     match e {
         Expr::Unary { value: v, op } if op != "delete" && op != "typeof" => first(v),
         Expr::SpreadArray(v) => first(v),
+        Expr::ArrayWithSpread { prefix, iterable } => {
+            sequence(prefix) || (prefix.iter().all(pass) && first(iterable))
+        }
         Expr::Binary { left, right, op } => {
             first(left)
                 || (!matches!(op.as_str(), "&&" | "||" | "??") && pass(left) && first(right))
@@ -883,6 +888,10 @@ fn fold(
         | Stmt::Expr(value) => value,
         _ => return false,
     };
+    if aggregate::spread_prefix(n, value, next_value) {
+        next.offsets.splice(0..0, previous.offsets.iter().copied());
+        return true;
+    }
     if has_update(next_value)
         || occurrences(next_value, n) != 1
         || expression_size(value) + expression_size(next_value) > 64

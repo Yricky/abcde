@@ -87,6 +87,12 @@ pub enum Expr {
         arguments: Box<Expr>,
     },
     SpreadArray(Box<Expr>),
+    /// A dense fixed prefix followed by exactly one iterable expansion.
+    /// Prefix elements are read individually, never iterated a second time.
+    ArrayWithSpread {
+        prefix: Vec<Expr>,
+        iterable: Box<Expr>,
+    },
     New {
         callee: Box<Expr>,
         args: Vec<Expr>,

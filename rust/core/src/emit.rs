@@ -1104,6 +1104,15 @@ impl<'a> Emitter<'a> {
                 arguments.push(self.array(args)?.into());
                 a.expression_call(SPAN, apply.into(), NONE, arguments, false)
             }
+            Expr::ArrayWithSpread { prefix, iterable } => {
+                let mut elements = a.vec_with_capacity(prefix.len() + 1);
+                for value in prefix {
+                    elements.push(self.expr(value)?.into());
+                }
+                elements
+                    .push(a.array_expression_element_spread_element(SPAN, self.expr(iterable)?));
+                a.expression_array(SPAN, elements)
+            }
             Expr::SpreadArray(iterable) => {
                 let spread = a.array_expression_element_spread_element(SPAN, self.expr(iterable)?);
                 a.expression_array(SPAN, a.vec1(spread))
