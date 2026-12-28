@@ -53,7 +53,7 @@ macro_rules! visitor {
                     }
                     v.visit_body(finally);
                 }
-                Stmt::ForOf { iterable: condition, body, .. } | Stmt::While { condition, body } => {
+                Stmt::ForOf { iterable: condition, body, .. } | Stmt::ForIn { object: condition, body, .. } | Stmt::While { condition, body } => {
                     v.visit_expr(condition);
                     v.visit_body(body);
                 }

@@ -81,6 +81,11 @@ impl Names {
                     binding,
                     iterable,
                     body,
+                }
+                | Stmt::ForIn {
+                    binding,
+                    object: iterable,
+                    body,
                 } => {
                     self.binding(binding, true, None);
                     self.expr(iterable);

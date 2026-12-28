@@ -88,7 +88,7 @@ impl Builder {
                     edges.normal.extend(self.body(body, inner)?);
                     edges.normal.extend_from_slice(targets.next);
                 }
-                Stmt::ForOf { body, .. } => {
+                Stmt::ForOf { body, .. } | Stmt::ForIn { body, .. } => {
                     // Acquisition runs once. The implicit step can enter the
                     // body, finish, or throw after a completed body write.
                     if let Some(first) = body.first() {
@@ -96,14 +96,21 @@ impl Builder {
                     }
                     edges.normal.extend_from_slice(targets.next);
                     let step = union(&edges.normal, targets.handler);
-                    let close = union(targets.return_close, targets.handler);
+                    // Property enumeration has no IteratorClose. A return
+                    // still unwinds any enclosing value iterators.
+                    let on_close = if matches!(stmt.kind, Stmt::ForOf { .. }) {
+                        targets.handler
+                    } else {
+                        &[]
+                    };
+                    let close = union(targets.return_close, on_close);
                     self.body(
                         body,
                         Targets {
                             next: &step,
                             continue_to: Some(&step),
                             break_to: Some(targets.next),
-                            break_close: targets.handler,
+                            break_close: on_close,
                             return_close: &close,
                             ..targets
                         },
@@ -184,7 +191,7 @@ impl Builder {
 // can be an uninitialized binding. Extra exceptional edges are conservative.
 fn may_throw(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Throw(_) | Stmt::Assign { .. } | Stmt::ForOf { .. } => true,
+        Stmt::Throw(_) | Stmt::Assign { .. } | Stmt::ForOf { .. } | Stmt::ForIn { .. } => true,
         Stmt::If { condition: e, .. }
         | Stmt::While { condition: e, .. }
         | Stmt::Switch { value: e, .. }

@@ -87,6 +87,8 @@ pub fn effect(i: &Instruction) -> Effect {
         | "dynamicimport"
         | "throw"
         | "getiterator"
+        | "getpropiterator"
+        | "getnextpropname"
         | "throw.ifnotobject"
         | "throw.undefinedifhole"
         | "throw.undefinedifholewithname"
@@ -173,6 +175,9 @@ pub fn discovery_effect(i: &Instruction) -> Effect {
         "tonumeric" | "getiterator" | "defineclasswithbuffer" => Effect::MayThrow,
         // Context discovery has no original home-object or method-role contract.
         "definemethod" => Effect::Unproven,
+        // An unconstrained property enumerator is a VM-private object.
+        // Source lowering separately verifies its only use before contraction.
+        "getpropiterator" | "getnextpropname" => Effect::Unproven,
         _ => effect(i),
     }
 }

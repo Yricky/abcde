@@ -173,7 +173,7 @@ fn apply(
                 }
             }
         }
-        if let Stmt::ForOf { binding, body, .. } = &mut s.kind {
+        if let Stmt::ForOf { binding, body, .. } | Stmt::ForIn { binding, body, .. } = &mut s.kind {
             let scoped = super::loop_atoms(binding, body, atoms);
             apply(body, plans, eligible, &scoped);
         } else {

@@ -328,7 +328,7 @@ fn validate_body(body: &[Statement], slots: &BTreeSet<u32>) -> Result<()> {
                     }
                     visit(finally, depth + 1, names, found)?;
                 }
-                Stmt::ForOf { body, .. } | Stmt::While { body, .. } => {
+                Stmt::ForOf { body, .. } | Stmt::ForIn { body, .. } | Stmt::While { body, .. } => {
                     visit(body, depth + 1, names, found)?
                 }
                 Stmt::Switch { cases, .. } => {

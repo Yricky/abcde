@@ -1,4 +1,5 @@
 //! Conservative VM lowering. Unsupported semantics are errors, never comments or stub calls.
+mod enumeration;
 mod exception;
 mod iteration;
 mod receiver;
@@ -333,6 +334,7 @@ fn lower_inner(
         module_state.is_some_and(|s| s.entry == method.offset),
     )?;
     let iterations = crate::iteration::Iterations::verify(abc, method, code, &normalized, &layout)?;
+    let enumeration = enumeration::Enumeration::verify(code, instructions, &layout)?;
     let completions =
         crate::completion::Completions::verify(code, &normalized, &layout, Some(&iterations));
     if !completions.is_empty() {
@@ -401,7 +403,10 @@ fn lower_inner(
     for block in &graph.blocks {
         let mut statements = Vec::new();
         for ins in &instructions[block.instructions.clone()] {
-            if dead_copies.contains(&ins.offset) || iterations.contains(ins.offset) {
+            if dead_copies.contains(&ins.offset)
+                || iterations.contains(ins.offset)
+                || enumeration.as_ref().is_some_and(|e| e.contains(ins.offset))
+            {
                 continue;
             }
             if let Some(&(owner, exceptional)) = completions.stores.get(&ins.offset) {
@@ -824,7 +829,11 @@ fn lower_inner(
         );
     }
     let mut state_machine = false;
-    let (pcs, source_layout) = if iterations.is_empty() {
+    let enumerating = enumeration.is_some();
+    let (pcs, source_layout) = if let Some(enumeration) = enumeration {
+        let pcs = enumeration.contract(code, &graph, &mut blocks)?;
+        (pcs, &iterations.outer)
+    } else if iterations.is_empty() {
         (graph.blocks.iter().map(|b| b.offset).collect(), &layout)
     } else {
         let pcs = iterations
@@ -850,7 +859,11 @@ fn lower_inner(
         exception_origins.extend(origins);
         body
     } else {
-        match structure(&blocks) {
+        match if enumerating {
+            region::structure(&blocks)
+        } else {
+            structure(&blocks)
+        } {
             Some(body) => body,
             None => {
                 state_machine = true;
@@ -1565,7 +1578,9 @@ fn simplify(stmts: &mut Vec<Statement>) {
                 }
                 simplify(finally);
             }
-            Stmt::ForOf { body, .. } | Stmt::While { body, .. } => simplify(body),
+            Stmt::ForOf { body, .. } | Stmt::ForIn { body, .. } | Stmt::While { body, .. } => {
+                simplify(body)
+            }
             Stmt::Switch { cases, .. } => {
                 for (_, body) in cases {
                     simplify(body);

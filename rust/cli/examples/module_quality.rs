@@ -30,6 +30,7 @@ fn main() -> Result<()> {
         let mut calls = 0;
         let mut property_definitions = 0;
         let mut for_of = 0;
+        let mut for_in = 0;
         let mut analyzed = 0;
         let mut def_use_edges = 0;
         let mut origin_modules = 0;
@@ -72,6 +73,11 @@ fn main() -> Result<()> {
                 .statements
                 .iter()
                 .filter(|s| matches!(s.node.kind, abcde::ir::Stmt::ForOf { .. }))
+                .count();
+            for_in += index
+                .statements
+                .iter()
+                .filter(|s| matches!(s.node.kind, abcde::ir::Stmt::ForIn { .. }))
                 .count();
             if let Ok(values) = index.values() {
                 let flow = values.dataflow();
@@ -130,7 +136,7 @@ fn main() -> Result<()> {
                 "call_origin_modules":origin_modules, "traced_calls":traced_calls,
                 "callees_with_import_origin":import_calls, "cyclic_callees":cyclic_calls,
                 "truncated_callees":truncated_calls,
-                "ir_data_definitions":property_definitions,"ir_for_of":for_of,
+                "ir_data_definitions":property_definitions,"ir_for_of":for_of,"ir_for_in":for_in,
                 "calls_with_invocation":evidenced,"distinct_invocations":invocation_sites,
                 "mapped_import_callees":mapped_import_calls,"distinct_import_invocations":import_sites,
                 "modules_with_import_invocations":import_modules,

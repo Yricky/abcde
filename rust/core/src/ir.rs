@@ -212,6 +212,13 @@ pub enum Stmt {
         iterable: Expr,
         body: Vec<Statement>,
     },
+    /// Enumerate enumerable string keys, including the prototype chain.
+    /// This operation has no iterator return method.
+    ForIn {
+        binding: String,
+        object: Expr,
+        body: Vec<Statement>,
+    },
     While {
         condition: Expr,
         body: Vec<Statement>,

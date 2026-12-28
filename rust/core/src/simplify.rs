@@ -50,6 +50,7 @@ fn expressions(s: &mut Stmt, visit: &mut impl FnMut(&mut Expr)) {
         Stmt::ForOf {
             iterable: value, ..
         }
+        | Stmt::ForIn { object: value, .. }
         | Stmt::Switch { value, .. } => visit(value),
         _ => {}
     }
@@ -75,7 +76,9 @@ fn bodies(s: &mut Stmt, visit: &mut impl FnMut(&mut Vec<Statement>)) {
             }
             visit(finally);
         }
-        Stmt::ForOf { body, .. } | Stmt::While { body, .. } => visit(body),
+        Stmt::ForOf { body, .. } | Stmt::ForIn { body, .. } | Stmt::While { body, .. } => {
+            visit(body)
+        }
         Stmt::Switch { cases, .. } => {
             for (_, body) in cases {
                 visit(body);
@@ -110,7 +113,7 @@ fn declaration_counts(body: &[Statement], counts: &mut BTreeMap<String, usize>) 
                 }
                 declaration_counts(finally, counts);
             }
-            Stmt::ForOf { binding, body, .. } => {
+            Stmt::ForOf { binding, body, .. } | Stmt::ForIn { binding, body, .. } => {
                 *counts.entry(binding.clone()).or_default() += 1;
                 declaration_counts(body, counts);
             }
@@ -190,6 +193,11 @@ fn read_stmt(s: &Stmt, names: &mut Names) {
         }
         Stmt::ForOf {
             iterable: condition,
+            body,
+            ..
+        }
+        | Stmt::ForIn {
+            object: condition,
             body,
             ..
         }
@@ -300,6 +308,7 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
                 | Stmt::Switch { .. }
                 | Stmt::While { .. }
                 | Stmt::ForOf { .. }
+                | Stmt::ForIn { .. }
         )
     });
     for _ in 0..if structured { 3 } else { 2 } {
@@ -357,7 +366,9 @@ fn written(body: &[Statement], names: &mut Names) {
                 written(then_body, names);
                 written(else_body, names);
             }
-            Stmt::ForOf { body, .. } | Stmt::While { body, .. } => written(body, names),
+            Stmt::ForOf { body, .. } | Stmt::ForIn { body, .. } | Stmt::While { body, .. } => {
+                written(body, names)
+            }
             Stmt::Switch { cases, .. } => {
                 for (_, b) in cases {
                     written(b, names);
@@ -488,6 +499,11 @@ pub(crate) fn direct_eval_body(body: &[Statement]) -> bool {
         } => direct_eval(condition) || direct_eval_body(then_body) || direct_eval_body(else_body),
         Stmt::ForOf {
             iterable: condition,
+            body,
+            ..
+        }
+        | Stmt::ForIn {
+            object: condition,
             body,
             ..
         }
@@ -688,6 +704,7 @@ fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
             }
             Stmt::If { .. }
             | Stmt::ForOf { .. }
+            | Stmt::ForIn { .. }
             | Stmt::While { .. }
             | Stmt::Switch { .. }
             | Stmt::Try { .. }
@@ -700,7 +717,7 @@ fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
             }
             _ => {}
         }
-        if let Stmt::ForOf { binding, body, .. } = &mut s.kind {
+        if let Stmt::ForOf { binding, body, .. } | Stmt::ForIn { binding, body, .. } = &mut s.kind {
             let scoped = loop_atoms(binding, body, atoms);
             forward(body, eligible, &scoped);
         } else {
@@ -887,6 +904,7 @@ fn fold(
         | Stmt::ForOf {
             iterable: value, ..
         }
+        | Stmt::ForIn { object: value, .. }
         | Stmt::Expr(value) => value,
         _ => return false,
     };

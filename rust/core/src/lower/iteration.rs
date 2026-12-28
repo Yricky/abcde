@@ -225,30 +225,38 @@ impl Iterations {
             removed[start + 1..find(info.end)].fill(true);
         }
         ensure!(scoped.is_empty(), "unowned iteration declarations");
-        let mut ids = vec![None; blocks.len()];
-        let mut pcs = Vec::new();
-        for (n, block) in graph.blocks.iter().enumerate() {
-            if !removed[n] {
-                ids[n] = Some(pcs.len());
-                pcs.push(block.offset);
-            }
-        }
-        let target = |old: usize| ids[old].context("iterator region has external entry");
-        let mut index = 0;
-        blocks.retain(|_| {
-            index += 1;
-            !removed[index - 1]
-        });
-        for block in blocks {
-            match &mut block.end {
-                End::Goto(next) => *next = target(*next)?,
-                End::Branch(_, a, b) => {
-                    *a = target(*a)?;
-                    *b = target(*b)?;
-                }
-                _ => {}
-            }
-        }
-        Ok(pcs)
+        compact(graph, blocks, &removed)
     }
+}
+
+pub(super) fn compact(
+    graph: &Graph,
+    blocks: &mut Vec<LoweredBlock>,
+    removed: &[bool],
+) -> Result<Vec<u32>> {
+    let mut ids = vec![None; blocks.len()];
+    let mut pcs = Vec::new();
+    for (n, block) in graph.blocks.iter().enumerate() {
+        if !removed[n] {
+            ids[n] = Some(pcs.len());
+            pcs.push(block.offset);
+        }
+    }
+    let target = |old: usize| ids[old].context("iterator region has external entry");
+    let mut index = 0;
+    blocks.retain(|_| {
+        index += 1;
+        !removed[index - 1]
+    });
+    for block in blocks {
+        match &mut block.end {
+            End::Goto(next) => *next = target(*next)?,
+            End::Branch(_, a, b) => {
+                *a = target(*a)?;
+                *b = target(*b)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(pcs)
 }

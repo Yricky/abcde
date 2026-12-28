@@ -561,6 +561,11 @@ impl<'a> Emitter<'a> {
                 binding,
                 iterable,
                 body,
+            }
+            | Stmt::ForIn {
+                binding,
+                object: iterable,
+                body,
             } => {
                 let decl = a.variable_declarator(
                     SPAN,
@@ -576,7 +581,11 @@ impl<'a> Emitter<'a> {
                     a.vec1(decl),
                     false,
                 );
-                a.statement_for_of(SPAN, false, left, self.expr(iterable)?, self.block(body)?)
+                if matches!(statement, Stmt::ForIn { .. }) {
+                    a.statement_for_in(SPAN, left, self.expr(iterable)?, self.block(body)?)
+                } else {
+                    a.statement_for_of(SPAN, false, left, self.expr(iterable)?, self.block(body)?)
+                }
             }
             Stmt::While { condition, body } => {
                 a.statement_while(SPAN, self.expr(condition)?, self.block(body)?)

@@ -493,6 +493,11 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
                 binding,
                 iterable,
                 body,
+            }
+            | Stmt::ForIn {
+                binding,
+                object: iterable,
+                body,
             } => {
                 self.begin_scope();
                 self.declare(
