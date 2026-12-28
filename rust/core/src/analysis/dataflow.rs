@@ -315,7 +315,13 @@ fn tracked_bindings(index: &Index<'_>) -> Vec<Tracking> {
         .map(|b| {
             if dynamic[b.function.0] {
                 Tracking::DynamicScope
-            } else if b.kind == BindingKind::Import {
+            } else if matches!(
+                b.kind,
+                BindingKind::Import
+                    | BindingKind::OuterLexical
+                    | BindingKind::OuterReadiness
+                    | BindingKind::OuterModule
+            ) {
                 Tracking::External
             } else if b.captured {
                 Tracking::Captured

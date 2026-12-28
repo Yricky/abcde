@@ -35,6 +35,32 @@ pub struct Recovery {
     pub layout: ExceptionLayout,
 }
 
+/// Both source recovery and independent context discovery must consume
+/// the same checked instruction view and retained exception layout.
+pub(crate) fn normalize(
+    method: &Method,
+    instructions: &[Instruction],
+    root: u32,
+) -> Result<Option<Recovery>> {
+    Ok(if matches!(method.function_kind(), 4 | 6) {
+        Some(recover(method, instructions).map_err(|error| {
+            let category = if error.to_string().starts_with("async_analysis_limit:") {
+                "async_analysis_limit"
+            } else {
+                "unsupported_async_protocol"
+            };
+            error.context(format!(
+                "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
+                root,
+                method.offset,
+                instructions.first().map_or(0, |i| i.offset)
+            ))
+        })?)
+    } else {
+        None
+    })
+}
+
 pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
     let code = method.code.as_ref().context("async method has no code")?;
     ensure!(

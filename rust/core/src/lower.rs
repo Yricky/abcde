@@ -208,25 +208,7 @@ fn lower_inner(
     if method.function_kind() == 6 && method.offset == wrapper.offset {
         check_arrow(code, instructions)?;
     }
-    let async_recovery = if matches!(method.function_kind(), 4 | 6) {
-        Some(
-            crate::async_recovery::recover(method, instructions).map_err(|error| {
-                let category = if error.to_string().starts_with("async_analysis_limit:") {
-                    "async_analysis_limit"
-                } else {
-                    "unsupported_async_protocol"
-                };
-                error.context(format!(
-                    "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
-                    context.active[0],
-                    method.offset,
-                    instructions.first().map_or(0, |i| i.offset)
-                ))
-            })?,
-        )
-    } else {
-        None
-    };
+    let async_recovery = crate::async_recovery::normalize(method, instructions, context.active[0])?;
     let mut async_origins = async_recovery
         .as_ref()
         .map(|r| vec![r.origin.clone()])
@@ -1776,10 +1758,11 @@ pub(crate) fn lower_context_template(
     module: &crate::module::State,
 ) -> Result<Lowered> {
     ensure!(
-        matches!(method.function_kind(), 1 | 2),
+        matches!(method.function_kind(), 1 | 2 | 4 | 6),
         "NEEDS_CONTEXT: unsupported template function kind"
     );
     if method.function_kind() == 2 {
+        // Kind 6 is checked at the root of lower_inner alongside its async protocol.
         check_arrow(method.code.as_ref().context("no code")?, instructions)?;
     }
     let mut context = ClosureContext {

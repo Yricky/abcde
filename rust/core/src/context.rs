@@ -573,7 +573,7 @@ impl ContextIndex {
                     "NEEDS_CONTEXT: class assembly/protocol required for discovery"
                 );
                 ensure!(
-                    matches!(method.function_kind(), 1 | 2),
+                    matches!(method.function_kind(), 1 | 2 | 4 | 6),
                     "NEEDS_CONTEXT: unsupported function protocol"
                 );
                 ensure!(
@@ -584,13 +584,21 @@ impl ContextIndex {
                     }),
                     "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
                 );
-                let instructions = code.decode(isa)?;
-                let layout = crate::exception::ExceptionLayout::new(code, &instructions)?;
+                let raw = code.decode(isa)?;
+                let (instructions, layout) =
+                    match crate::async_recovery::normalize(method, &raw, parent.module_entry)? {
+                        Some(async_body) => (async_body.instructions, async_body.layout),
+                        None => {
+                            let layout = crate::exception::ExceptionLayout::new(code, &raw)?;
+                            (raw, layout)
+                        }
+                    };
                 let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
                 crate::lexical::discover(
                     method,
                     &instructions,
                     &graph,
+                    &layout,
                     &parent.capture,
                     &module,
                     &mut visits,
@@ -685,7 +693,7 @@ impl ContextIndex {
                 if edge.opcode == "definefunc"
                     && !abc
                         .method(target)
-                        .is_some_and(|m| matches!(m.function_kind(), 1 | 2))
+                        .is_some_and(|m| matches!(m.function_kind(), 1 | 2 | 4 | 6))
                 {
                     unsafe_environments.extend(
                         capture
@@ -877,7 +885,7 @@ impl ContextIndex {
         let runtime_length = context.creation_length.context("missing_creation_length")?;
         Ok(ContextTemplate {
             function_kind: method.function_kind(),
-            arrow: method.function_kind() == 2,
+            arrow: matches!(method.function_kind(), 2 | 6),
             runtime_name: crate::lower::runtime_function_name(&method.name),
             runtime_length,
             lowered,

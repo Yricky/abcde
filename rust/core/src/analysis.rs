@@ -55,6 +55,10 @@ pub enum BindingKind {
     Iteration,
     ClassName,
     Local,
+    /// Shared binding requirements of an explicitly selected context.
+    OuterLexical,
+    OuterReadiness,
+    OuterModule,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,11 +135,23 @@ pub struct Index<'ir> {
 
 impl<'ir> Index<'ir> {
     pub fn function(function: &'ir Function, imports: &'ir [Import]) -> Result<Self> {
-        Self::build(&function.body, Some(&function.params), imports, true)
+        Self::build(&function.body, Some(&function.params), imports, true, None)
     }
 
     pub fn module(module: &'ir crate::module::RecoveredModule) -> Result<Self> {
-        Self::build(module.body(), None, &module.lowered.imports, true)
+        Self::build(module.body(), None, &module.lowered.imports, true, None)
+    }
+
+    /// Resolve required outer bindings without inventing local definitions.
+    pub fn template(template: &'ir crate::context::ContextTemplate) -> Result<Self> {
+        let lowered = &template.lowered;
+        Self::build(
+            &lowered.function.body,
+            Some(&lowered.function.params),
+            &lowered.imports,
+            true,
+            Some(template),
+        )
     }
 
     pub fn references_to(&self, id: BindingId) -> impl Iterator<Item = &Reference<'ir>> {
@@ -145,7 +161,7 @@ impl<'ir> Index<'ir> {
     }
 
     pub(crate) fn scope(body: &'ir [Statement], params: &'ir [String]) -> Result<Self> {
-        Self::build(body, Some(params), &[], false)
+        Self::build(body, Some(params), &[], false, None)
     }
 
     fn build(
@@ -153,6 +169,7 @@ impl<'ir> Index<'ir> {
         params: Option<&'ir [String]>,
         imports: &'ir [Import],
         descend: bool,
+        template: Option<&'ir crate::context::ContextTemplate>,
     ) -> Result<Self> {
         let mut builder = Builder {
             descend,
@@ -167,6 +184,22 @@ impl<'ir> Index<'ir> {
         for (n, import) in imports.iter().enumerate() {
             builder.declare(&import.local, BindingKind::Import, None);
             builder.index.bindings.last_mut().unwrap().import_index = Some(n);
+        }
+        if let Some(template) = template {
+            // A nested closure and its parent can require the same slot.
+            let mut outer = BTreeMap::new();
+            for slot in &template.required_lexical {
+                outer.insert(&slot.binding, BindingKind::OuterLexical);
+                if let Some(flag) = &slot.initialized_binding {
+                    outer.insert(flag, BindingKind::OuterReadiness);
+                }
+            }
+            for slot in &template.required_module {
+                outer.insert(&slot.binding, BindingKind::OuterModule);
+            }
+            for (name, kind) in outer {
+                builder.declare(name, kind, None);
+            }
         }
         if let Some(params) = params {
             builder.begin_scope();

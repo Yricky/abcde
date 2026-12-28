@@ -6,6 +6,7 @@ use abcde::{
     async_recovery::AsyncOrigin,
     bindings::BindingOrigin,
     cfg::Graph,
+    context::{ContextFact, ContextTemplate, ModuleBindingRequirement},
     exception::ExceptionOrigin,
     ir::{Function, Import, Statement},
     lexical::Slot,
@@ -29,6 +30,18 @@ enum Subject<'a> {
     RecoveredMethodIr {
         method: serde_json::Value,
         function: &'a Function,
+    },
+    ContextualFunctionIrTemplate {
+        standalone_callable: bool,
+        context: &'a ContextFact,
+        function: &'a Function,
+        function_kind: u8,
+        arrow: bool,
+        runtime_name: &'a str,
+        runtime_length: u32,
+        required_lexical: &'a [Slot],
+        required_module: &'a [ModuleBindingRequirement],
+        required_imports: &'a [Import],
     },
 }
 
@@ -92,6 +105,34 @@ pub(super) fn method(
     write(out, entry, hash, subject, lowered, index)
 }
 
+pub(super) fn context(
+    out: &Path,
+    entry: &str,
+    hash: &str,
+    template: &ContextTemplate,
+) -> Result<()> {
+    let subject = Subject::ContextualFunctionIrTemplate {
+        standalone_callable: false,
+        context: &template.context,
+        function: &template.lowered.function,
+        function_kind: template.function_kind,
+        arrow: template.arrow,
+        runtime_name: &template.runtime_name,
+        runtime_length: template.runtime_length,
+        required_lexical: &template.required_lexical,
+        required_module: &template.required_module,
+        required_imports: &template.lowered.imports,
+    };
+    write(
+        out,
+        entry,
+        hash,
+        subject,
+        &template.lowered,
+        Index::template(template)?,
+    )
+}
+
 fn write(
     out: &Path,
     entry: &str,
@@ -142,6 +183,7 @@ fn write(
                 "Call origins follow local copies and property reads only. Check cycle, truncated, and dynamic keys.",
                 "A binding's import_index refers to imports. Bytecode slot numbers are recorded in import_origins.",
                 "Offsets are relative to the owning method. The bytecode CFG describes the root method only.",
+                "Context templates require the selected creation path and shared external bindings.",
             ],
         },
     )

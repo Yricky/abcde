@@ -991,13 +991,13 @@ pub(crate) fn discover(
     method: &Method,
     instructions: &[Instruction],
     graph: &Graph,
+    layout: &crate::exception::ExceptionLayout,
     capture: &Capture,
     module: &crate::module::State,
     visits: &mut usize,
 ) -> Result<Discovery> {
     let code = method.code.as_ref().context("no code")?;
-    let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
-    let guarded_loads = guarded_deferred_loads(&layout, instructions)?;
+    let guarded_loads = guarded_deferred_loads(layout, instructions)?;
     let block_at: BTreeMap<_, _> = graph
         .blocks
         .iter()

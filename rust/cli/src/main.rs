@@ -243,24 +243,7 @@ fn run() -> Result<()> {
         let out = args.required("--out")?;
         let index = abcde::context::ContextIndex::build(&abc, &isa)?;
         let template = index.lower_template(&abc, &isa, id)?;
-        return write_json(
-            Path::new(out),
-            &json!({
-                "schema":1, "engine_version":env!("CARGO_PKG_VERSION"),
-                "output_kind":"contextual_function_ir_template", "standalone_callable":false,
-                "original_source_recovered":false, "entry":entry, "abc_sha256":hash,
-                "context":template.context, "function":template.lowered.function,
-                "function_kind":template.function_kind, "arrow":template.arrow,
-                "runtime_name":template.runtime_name, "runtime_length":template.runtime_length,
-                "required_lexical":template.required_lexical, "required_module":template.required_module,
-                "required_imports":template.lowered.imports, "cfg":template.lowered.graph,
-                "diagnostics":template.lowered.diagnostics,
-                "closures":template.lowered.closures, "classes":template.lowered.classes,
-                "exception_origins":template.lowered.exception_origins,
-                "async_origins":template.lowered.async_origins,
-                "notes":["IR requires the selected creation context and shared external bindings; this is not standalone JavaScript or complete module source."]
-            }),
-        );
+        return ir_report::context(Path::new(out), entry, &hash, &template);
     }
     if args.command == "inspect" {
         let filtered: Vec<_> = abc

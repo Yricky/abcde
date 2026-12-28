@@ -2045,6 +2045,19 @@ fn context_cli_emits_selected_ir_requirements_without_javascript() {
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
     assert_eq!(json["standalone_callable"], false);
     assert_eq!(json["required_lexical"].as_array().unwrap().len(), 1);
+    assert_eq!(json["output_kind"], "contextual_function_ir_template");
+    assert_eq!(json["required_imports"], json["imports"]);
+    let slot = &json["required_lexical"][0]["binding"];
+    let (binding, outer) = json["analysis"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b["name"] == *slot)
+        .unwrap();
+    assert_eq!(outer["kind"], "OuterLexical");
+    assert_eq!(json["dataflow"]["tracking"][binding], "External");
+    assert!(json["dataflow_diagnostic"].is_null());
     assert!(json.get("source").is_none());
     assert!(json.get("function").is_some());
     let bad = directory.join("bad.json");

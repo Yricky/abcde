@@ -470,7 +470,12 @@ fn module_initialization_is_at_creation_and_intersects_branches() {
     assert!(early.module_initialized.is_empty());
     assert_eq!(late.module_initialized, vec![0]);
     assert!(index.lower_template(&abc, &isa, &early.id).is_err());
-    assert!(index.lower_template(&abc, &isa, &late.id).is_ok());
+    let template = index.lower_template(&abc, &isa, &late.id).unwrap();
+    verify_requirement(
+        &template,
+        &template.required_module[0].binding,
+        abcde::analysis::BindingKind::OuterModule,
+    );
     let (abc, _, index) = self::index(
         &[
             root(&[2, 79, 5, 0, 124, 0, 51, 0, 1, 0, 0, 101]),
@@ -1069,6 +1074,16 @@ fn deferred_template_explicitly_requires_runtime_readiness_without_claiming_init
         .initialized_binding
         .as_ref()
         .expect("deferred template must expose readiness dependency");
+    verify_requirement(
+        &template,
+        &requirement.binding,
+        abcde::analysis::BindingKind::OuterLexical,
+    );
+    verify_requirement(
+        &template,
+        flag,
+        abcde::analysis::BindingKind::OuterReadiness,
+    );
     let source = abcde::emit::emit(&template.lowered.function).unwrap();
     let full = abcde::decompile(&abc, &abc.methods[0], &isa).unwrap();
     let script = format!(
@@ -1087,4 +1102,145 @@ fn deferred_template_explicitly_requires_runtime_readiness_without_claiming_init
         "{}\n{script}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn verify_requirement(
+    template: &abcde::context::ContextTemplate,
+    name: &str,
+    kind: abcde::analysis::BindingKind,
+) {
+    use abcde::analysis::{BindingId, Index, dataflow::Tracking, values::Root};
+    let index = Index::template(template).unwrap();
+    let (id, b) = index
+        .bindings
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.name == name)
+        .unwrap();
+    assert_eq!(b.kind, kind);
+    let values = index.values().unwrap();
+    assert_eq!(values.dataflow().tracking[id], Tracking::External);
+    let r = index.references_to(BindingId(id)).next().unwrap();
+    let trace = values.trace(r.expression).unwrap();
+    assert_eq!(trace.origins[0].root, Root::Untracked(Tracking::External));
+    assert_eq!(trace.origins[0].binding, Some(BindingId(id)));
+    assert!(
+        values
+            .dataflow()
+            .definitions
+            .iter()
+            .all(|d| d.binding != BindingId(id))
+    );
+}
+
+#[test]
+fn async_contexts_share_protocol_and_lexical_owners_with_module_recovery() {
+    let isa = Isa::load().unwrap();
+    for (input, record, count, arrows) in [
+        (
+            include_bytes!("fixtures/async-capture/o0.abc").as_slice(),
+            "&async_capture&1",
+            2,
+            0,
+        ),
+        (
+            include_bytes!("fixtures/async-capture/o2.abc").as_slice(),
+            "&async_capture&1",
+            2,
+            0,
+        ),
+        (
+            include_bytes!("fixtures/async-arrow/o0.abc").as_slice(),
+            "&arrows&1",
+            4,
+            4,
+        ),
+        (
+            include_bytes!("fixtures/async-arrow/o2.abc").as_slice(),
+            "&arrows&1",
+            4,
+            4,
+        ),
+    ] {
+        let abc = Abc::parse(input.to_owned()).unwrap();
+        let recovered = abcde::module::recover_module(&abc, record, &isa).unwrap();
+        let index = ContextIndex::build(&abc, &isa).unwrap();
+        assert!(index.diagnostics.is_empty());
+        let mut async_count = 0;
+        let mut async_arrows = 0;
+        let mut captures = 0;
+        for c in index.contexts.iter().filter(|c| c.role == "function") {
+            let template = index.lower_template(&abc, &isa, &c.id).unwrap();
+            let ir = abcde::analysis::Index::template(&template).unwrap();
+            assert!(ir.values().unwrap().call_origins().is_ok());
+            if matches!(template.function_kind, 4 | 6) {
+                async_count += 1;
+                async_arrows += usize::from(template.arrow);
+                assert_eq!(
+                    template.lowered.function.flavor,
+                    abcde::ir::FunctionFlavor::Async
+                );
+                let origin = template
+                    .lowered
+                    .async_origins
+                    .iter()
+                    .find(|a| a.owner_method == c.method)
+                    .unwrap();
+                let module_origin = recovered
+                    .lowered
+                    .async_origins
+                    .iter()
+                    .find(|a| a.owner_method == c.method)
+                    .unwrap();
+                assert_eq!(origin.await_offsets, module_origin.await_offsets);
+                assert_eq!(origin.reject_handler, module_origin.reject_handler);
+            }
+            if c.depth == 2 {
+                captures += 1;
+                assert!(!template.required_lexical.is_empty());
+                for r in &template.required_lexical {
+                    verify_requirement(
+                        &template,
+                        &r.binding,
+                        abcde::analysis::BindingKind::OuterLexical,
+                    );
+                }
+            }
+        }
+        assert_eq!((async_count, async_arrows, captures), (count, arrows, 2));
+    }
+}
+
+#[test]
+fn malformed_async_parent_cannot_certify_child_captures() {
+    let mut child = method("bad_async", 0, 0, &[9, 1, 0, 61, 0, 51, 0, 2, 0, 0, 100]);
+    child.kind = 4;
+    let (abc, isa, index) = index(
+        &[
+            root(&[51, 0, 1, 0, 0, 101]),
+            child,
+            method("read", 0, 0, &[60, 0, 100]),
+        ],
+        &Metadata::default(),
+    );
+    assert_eq!(index.creations.len(), 2);
+    assert!(
+        index
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unsupported_async_protocol"))
+    );
+    assert!(
+        !index
+            .contexts
+            .iter()
+            .any(|c| c.method == abc.methods[2].offset)
+    );
+    for context in index
+        .contexts
+        .iter()
+        .filter(|c| c.method == abc.methods[1].offset)
+    {
+        assert!(index.lower_template(&abc, &isa, &context.id).is_err());
+    }
 }
