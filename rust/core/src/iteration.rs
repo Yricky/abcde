@@ -110,6 +110,9 @@ impl Loop {
                     }
                 }
             }
+            for c in &self.completions {
+                scratch.extend(c.copies.iter().map(|copy| copy.dest));
+            }
             let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
             ensure!(
                 scratch.len() <= 128,
@@ -975,7 +978,8 @@ fn verify_loop(
             c.copies
                 .iter()
                 .all(|copy| (exit != break_exit || !private.contains(&copy.dest))
-                    && !private.contains(&copy.source)),
+                    && (!private.contains(&copy.source)
+                        || copy.source == next && tracked.contains(&next))),
             "iterator break result exposes private register"
         );
         hidden.extend(c.start..c.end);
@@ -1061,7 +1065,7 @@ fn verify_loop(
     // On abrupt paths the allocator can reuse its slot as a normal local.
     let exits: BTreeMap<_, _> = completions
         .iter()
-        .map(|c| (ins[c.start].offset, c.exit))
+        .map(|c| (ins[c.start].offset, c))
         .collect();
     if children.is_empty() {
         let back = if normal_back {
@@ -1089,7 +1093,7 @@ fn verify_loop(
         }
     } else {
         ensure!(
-            !exits.values().any(|e| *e == Exit::Return(Some(next))),
+            !exits.values().any(|c| c.exit == Exit::Return(Some(next))),
             "nested iterator returns next"
         );
     }

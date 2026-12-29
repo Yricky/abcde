@@ -1,7 +1,9 @@
 //! Verify use of iterator registers through catch edges and loop updates.
 //! The bytecode allocator can spill a private binding, reuse its original
 //! slot for ordinary locals, then restore it before the next test.
-use super::{Dispatch, ExceptionLayout, Exit, Instruction, is_exit, is_jump, jump_target};
+use super::{
+    Completion, Dispatch, ExceptionLayout, Exit, Instruction, is_exit, is_jump, jump_target,
+};
 use crate::flow::{WorkList, reads_register, writes_register};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,7 +76,7 @@ pub(super) struct Body<'a> {
     pub continues: &'a BTreeSet<u32>,
     /// Original backedge PC and its target, which can itself be an update.
     pub back: Option<(u32, u32)>,
-    pub completions: &'a BTreeMap<u32, Exit>,
+    pub completions: &'a BTreeMap<u32, &'a Completion>,
     pub limit: i64,
 }
 
@@ -99,10 +101,12 @@ impl Body<'_> {
         while let Some(pos) = work.pop()? {
             let i = &body[pos];
             let mut state = incoming[pos];
-            if let Some(exit) = self.completions.get(&i.offset) {
+            if let Some(c) = self.completions.get(&i.offset) {
                 ensure!(
-                    *exit != Exit::Return(Some(register)) || state & PRIVATE == 0,
-                    "unproven private register at return"
+                    state & PRIVATE == 0
+                        || (c.exit != Exit::Return(Some(register))
+                            && !c.copies.iter().any(|copy| copy.source == register)),
+                    "unproven private register at completion"
                 );
                 continue;
             }

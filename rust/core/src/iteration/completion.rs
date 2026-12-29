@@ -128,6 +128,33 @@ impl State {
 }
 
 impl Protocol<'_> {
+    // O2 sometimes schedules moves for the absent-method path after
+    // the rethrows. Only follow nonthrowing copies to this exact exit.
+    fn detached(&self, pc: u32) -> bool {
+        let mut next = pc;
+        for _ in 0..32 {
+            if next == self.ins[self.exit].offset {
+                return true;
+            }
+            if next <= self.ins[self.frame.handler].offset || next > self.ins[self.exit].offset {
+                return false;
+            }
+            let Ok(pos) = self.ins.binary_search_by_key(&next, |i| i.offset) else {
+                return false;
+            };
+            let i = &self.ins[pos];
+            match i.name.as_str() {
+                "mov" | "nop" => next = i.offset + i.size,
+                "jmp" => match jump_target(i) {
+                    Ok(target) if target > next => next = target,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn run(
         &self,
         range: std::ops::Range<usize>,
@@ -173,7 +200,7 @@ impl Protocol<'_> {
         let mut called = false;
         let mut failed = false;
         let mut pos = range.start;
-        let mut budget = range.len();
+        let mut budget = range.len() + 32;
         let result = loop {
             if pos == self.exit {
                 break Outcome::Break;
@@ -181,7 +208,10 @@ impl Protocol<'_> {
             if budget == 0 {
                 return Err(CloseBudget.into());
             }
-            ensure!(range.contains(&pos), "close escaped its completion region");
+            ensure!(
+                range.contains(&pos) || self.ins.get(pos).is_some_and(|i| self.detached(i.offset)),
+                "close escaped its completion region"
+            );
             budget -= 1;
             visited.insert(pos);
             let i = &self.ins[pos];
@@ -557,7 +587,7 @@ impl Protocol<'_> {
                 let target = jump_target(i)?;
                 ensure!(
                     target > i.offset
-                        && (target == ins[self.exit].offset
+                        && (self.detached(target)
                             || (target < ins[end].offset
                                 && ins.binary_search_by_key(&target, |i| i.offset).is_ok())),
                     "external branch in inline close"

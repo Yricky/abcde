@@ -190,3 +190,79 @@ fn separate_break_and_done_edges_cannot_expose_the_iterator() {
         );
     }
 }
+
+#[test]
+fn detached_break_results_match_the_successful_close_path() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/iterator-detached-break/o0.abc").as_slice(),
+        include_bytes!("fixtures/iterator-detached-break/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&iterator_detached_break&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js=r#"
+const vm=require('node:vm'), assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);
+    await m.link(()=>assert.fail());await m.evaluate();
+    const {choose}=m.namespace, mapped={}, other={}, marker={};
+    for (const mode of ['absent','ok','throw','bad']) for(const hit of [true,false]){
+        const log=[];
+        let n=0;
+        const items={
+            [Symbol.iterator](){return this},
+            next(){return {value:{ok:++n===2,value:other},done:n>2}},
+            get return(){
+                log.push('get');
+                if(mode==='absent')return undefined;
+                if(mode==='throw')throw marker;
+                return function(){assert.equal(this,items);log.push('close');return mode==='ok'?{}:0};
+            }
+        };
+        const run=()=>choose(items,()=>hit,()=>mapped);
+        if(mode==='throw')assert.throws(run,e=>e===marker);
+        else if(mode==='bad')assert.throws(run, TypeError);
+        else assert.equal(run(),hit?mapped:other);
+        assert.deepEqual(log,mode==='absent'||mode==='throw'?['get']:['get','close']);
+        assert.equal(n,hit?1:2);
+    }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#.replace("$SRC",&serde_json::to_string(&source).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &js])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn detached_result_must_match_and_rejoin_without_a_side_effect() {
+    let abc =
+        Abc::parse(include_bytes!("fixtures/iterator-detached-break/o2.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#choose"))
+        .unwrap();
+    let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    for (pc, operand, value) in [(0x123, 1, 2), (0x125, 0, -2), (0x6b, 0, 0x108 - 0x6b)] {
+        let mut bad = code.clone();
+        bad.iter_mut().find(|i| i.offset == pc).unwrap().operands[operand].value = value;
+        assert!(
+            abcde::decompile_decoded(&abc, method, &bad).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+}
