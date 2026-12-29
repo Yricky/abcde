@@ -150,7 +150,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 - `getmodulenamespace` 按 **module request 索引**恢复 namespace import。仅接受能在同一 ABC 中验证为 ESM 的目标；native、CommonJS、JSON、跨 HAP 或未解析的目标不会被错误转换成通用 ES namespace。
 - `newlexenv`、`newlexenvwithname`、`ldlexvar`、`stlexvar`、`poplexenv` 与 Hole 检查经过 CFG 数据流分析。记录分配点、深度、槽位、初始化状态及内部环境值；合流要求环境栈一致，不能证明值可用时拒绝。可表示的局部槽位输出 `let`，原始名称保留为 sidecar 提示，不凭名称猜捕获关系。`newlexenv` 写入累加器的内部对象不能泄漏到普通 JS 运算。
 
-- `definefunc` 用真实 MSL MethodId 查找子方法并递归降低，直接构造匿名普通函数/箭头函数 AST。FunctionKind 按 bits 8–15 解码（已修复此前误读索引区编号的问题）。接受普通函数（kind 1）、箭头函数（kind 2）、经协议验证的异步函数（kind 4）和异步箭头函数（kind 6）。generator、concurrent 和独立 Sendable 函数协议仍未支持。
+- `definefunc` 用真实 MSL MethodId 查找子方法并递归降低，直接构造匿名普通函数/箭头函数 AST。FunctionKind 按 bits 8–15 解码（已修复此前误读索引区编号的问题）。接受普通函数（kind 1）、箭头函数（kind 2）、经协议验证的异步函数（kind 4）和异步箭头函数（kind 6）。ArkTS 模块另支持验证过的并发函数（kind 7）。generator 和独立 Sendable 函数协议仍未支持。
 - `definemethod` 的普通方法（serialized FunctionKind 0）及经证明的异步方法（kind 4）恢复为原生 object method，再提取函数值；保留动态 this、arguments、不可构造性、无 own prototype、每次创建的独立身份及 name/length。所有子函数体仍递归验证。只有创建点可证明 home object 是对象时才接受。如果方法需要访问 `super`，还须证明它属于类构造器或类的原型。`definegettersetterbyvalue` 的安装和名称变化协议及普通 await 已接入；generator 与未知的 home-object 协议继续拒绝。
 - 捕获通过所属方法、环境分配点和槽位定位，父子函数与兄弟函数共享可写的 `let` 绑定。遇到延迟初始化时，`lexical_slots[].initialized_binding` 区分从未初始化和已写入 `undefined`。如果创建后、首次可能调用前必然写入了该槽，`initialized_before_call` 记录写入 PC。创建瞬间的 `initialized_slots` 仍反映当时的真实状态。没有这份证明时，读取必须有等价的 TDZ 检查。
 - 已验证的 `for…of` 把捕获变量和初始化标记放在循环体内。计数循环只有在每个槽都能按原顺序保存和恢复、更新段不创建闭包且控制流入口明确时，才允许两个分配点代表同一个逻辑槽。每轮在循环头创建独立绑定，增量表达式作用于下一轮的副本。未初始化的槽只能在私有复制段中传递，普通读取和捕获仍需证明初始化。
@@ -168,7 +168,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 普通 `callruntime.ldlazymodulevar` / `callruntime.wideldlazymodulevar` 按 regular import 槽位恢复为显式 `LazyImportRead`，保留活绑定、重复读取及结果未使用的读取；操作属于 `MayThrow`，异常状态使用原始指令前状态。读取和 Hole 检查之间只允许无副作用的复制。若 catch 读取了中间写入的寄存器，必须证明该复制在每条到达路径上都保持原值，且异常分派相同。子函数、类方法和已支持的 async 函数共用同一导入绑定。
 
-`--format esm` 是默认格式，继续输出普通 `.mjs` 并拒绝模块自身的 lazy 请求。`--format arkts` 使用 `decompile_with_format(..., ModuleFormat::ArkTs)`，输出 `recovered_arkts_module` / `.ts`，按请求顺序生成 `import lazy`，保留未读取的 lazy 绑定且不为 lazy 请求生成 eager bare import。导入声明由 AST 按语句装配。Oxc 验证普通导入投影，sidecar 明确标记 `oxc_projection_ark_imports_unchecked`，完整 Ark 语法另外由 es2abc 验证。服务端为包含 lazy 请求或已解析 Sendable 类的模块选择 Ark 输出。页面显示对应扩展名和请求阶段。验证过的 Sendable 类成员可读取 eager 和 lazy 外部绑定。lazy namespace、lazy 间接导出、lazy star export、Sendable async 和类型恢复仍未支持。
+`--format esm` 是默认格式，继续输出普通 `.mjs` 并拒绝模块自身的 lazy 请求。`--format arkts` 使用 `decompile_with_format(..., ModuleFormat::ArkTs)`，输出 `recovered_arkts_module` / `.ts`，按请求顺序生成 `import lazy`，保留未读取的 lazy 绑定且不为 lazy 请求生成 eager bare import。导入声明由 AST 按语句装配。Oxc 验证普通导入投影，sidecar 明确标记 `oxc_projection_ark_imports_unchecked`，完整 Ark 语法另外由 es2abc 验证。服务端为包含 lazy 请求、并发函数或已解析 Sendable 类的模块选择 Ark 输出。页面显示对应扩展名和请求阶段。验证过的 Sendable 类成员可读取 eager 和 lazy 外部绑定。lazy namespace、lazy 间接导出、lazy star export、Sendable async 和类型恢复仍未支持。
 
 属性定义覆盖 `definepropertybyname`、`definefieldbyname`、`callruntime.definefieldbyvalue/index`，保留 own data property 的属性、ACC 和异常行为。`stownbyname/value/index` 及已有 wide 形式跟踪未逃逸的新对象和数组。当别名、捕获和隐式参数区间均能证明分配对象保持私有时，可跨越无关调用、构造、强制转换和前向分支合流。支持 `[{ routeName, builder }]` 等嵌套初始化。对象逃逸时撤销其全部别名的证明。未知 receiver、访问器、计算键和不明确的合流继续保守处理。新建类及 prototype 作为同一身份族跟踪，接受可证明兼容的数据属性写入，保留不可枚举属性。特殊键、已有 accessor 和未知 receiver 继续拒绝。
 
@@ -201,6 +201,8 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 `callruntime.definesendableclass` 的 Hole 父类参数表示没有父类。`sendable::decode` 单独解析构造器、成员、共享字段名、类型掩码及静态标记，保留原始偏移。满足无父类、无共享字段、无特殊环境、名称和形参长度可验证等条件时，ArkTS 模块生成带 `"use sendable"` 构造器指令的具名类。普通 ESM 不支持这种运行时语义。需要字段布局、共享继承或未验证协议时保留诊断，结构索引仍可使用。
 
 `dynamicimport` 恢复为原生 `import(...)`，支持受保护区域、then 链和 await，保留请求字符串、原始 PC 与 Promise 拒绝行为。当前只接受同一基本块中经常量和纯复制证明的字符串：Ark 在异步任务中转换 specifier，而原生 JS import 在表达式求值时转换，未知对象不能直接等价替换。加载仍依赖原始模块上下文和兼容的加载器。空 catch 与正常出口共用纯 `returnundefined` 尾块的编译器模式也已支持。
+
+并发函数使用原生 `"use concurrent"` 指令。IR 通过 `Concurrent` 和 `AsyncConcurrent` 区分同步及异步函数，`concurrent_origins` 保留方法、每个返回通知的位置和模块请求集合。恢复器验证通知值与返回值一致、没有其他分支进入通知序列，并核对嵌套函数使用的导入。存在未验证的外部捕获、依赖集合不匹配或缺失通知时会返回诊断。普通 ESM 和独立方法不提供并发回调语义。
 
 async 恢复覆盖 kind 4 普通函数、kind 6 箭头函数、实例/静态类方法及受支持的 `definemethod`。异步入口可带本层环境分配、常量槽和参数快照。普通函数可在已验证的创建上下文中读取或捕获 `new.target`。多个异步对象副本必须在所有输入路径上成立，挂起和恢复之间的冗余保存依靠寄存器等值分析验证。成功恢复时可以写入普通参数，拒绝路径不能观察到未完成的写入。外层 reject handler 中经过验证的 carrier 副本记录在 `reject_carrier_copies` 中。`async_recovery` 证明唯一局部 carrier、编译器 reject 包装、每次 resolve 后的 return 及普通 await/suspend/resume/mode-check 序列。THROW 模式常量允许在参数校验、可观察操作和提前返回之后初始化，也允许比较之后复用寄存器。有界数据流证明每次读取处所有普通与异常路径上的值仍为数值 1，覆盖回边、合流、异常绕过定义和失败写入的 prestate。以原始 await PC 生成 MayThrow 的归一化指令和原生 Await AST。只删除已证明的编译器包装，保留用户 catch 的原始分派顺序。普通分支、多次 await/return 交给现有 CFG 恢复。跨 catch 分派的 await、可观察的 resume 临时寄存器、可被异常边跳过的模式常量初始化、carrier 逃逸和未知 suspend/resume 变体仍拒绝。O0/O2 编译器样本与 Node 原源码行为比较覆盖 Promise adoption、微任务顺序、thenable 和异常身份。没有进行 Ark VM 差分执行。`async_origins.await_offsets` 和 `recovered_async_awaits` 记录已验证的 await 位置与数量。
 
@@ -629,9 +631,15 @@ cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli \
   --example module_roundtrip -- sample.hap /path/to/es2abc 4 > differences.txt
 ```
 
-`module_roundtrip` 对成功恢复的每个模块分别生成完整和简化 ArkTS，使用本地编译器的 API 18、O2 设置，逐个编译并重新解析。它比较请求顺序和阶段、导入集合、导出别名分组、间接与星号导出、Sendable 成员及共享读取来源。只改变静态读取指令次数的记录单独计数。每个任务使用独立临时目录，输出仅包含记录摘要、模式、差异类别及汇总统计。此检查不执行产物。
+`module_roundtrip` 对成功恢复的每个模块分别生成完整和简化 ArkTS，使用本地编译器的 API 18、O2 设置，逐个编译并重新解析。它比较请求顺序和阶段、导入集合、导出别名分组、间接与星号导出、并发函数的同步或异步类型与依赖集合、Sendable 成员及共享读取来源。只改变静态读取指令次数的记录单独计数。每个任务使用独立临时目录，输出仅包含记录摘要、模式、差异类别及汇总统计。此检查不执行产物。
 
 ### P0 模块恢复结果
+
+#### 2026-12-29 Batch 6 并发函数与依赖集合
+
+完整恢复从 **23,493 增至 23,540 / 24,039（97.92%）**，剩余 499 个。上次首个错误为 `unsupported_closure_kind` 的 58 个模块包含 54 个并发函数相关失败和 4 个生成器相关失败。本次完整恢复 47 个，另有 7 个继续遇到迭代器、共享字段、异常、BigInt 或并发请求校验问题。详见并发函数回归报告。
+
+原有模块两种源码的哈希均未变化。上下文从 71,936 增至 72,073，无丢失。新增模块含 55 个并发函数，两种视图共 94 份源码通过 es2abc API 18、O2 回编译及重解析。逐模块比较的并发函数类型与请求集合、导入、导出和请求阶段均一致。公开样例验证了普通调用、异步兑现、拒绝及嵌套回调的行为，未执行 Ark 并发调度。
 
 #### 2026-12-29 Batch 6 异步、捕获与异常控制流
 
