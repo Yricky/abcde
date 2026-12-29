@@ -1,4 +1,6 @@
 //! Validated class buffers. Every serialized member must be accounted for.
+mod constructor;
+
 use crate::{
     abc::{Abc, Method},
     isa::{Instruction, OperandKind},
@@ -390,6 +392,7 @@ pub(crate) fn recover(
     role: Role,
     capture: &crate::lexical::Capture,
     object_sites: &std::collections::BTreeSet<u32>,
+    iterations: &crate::iteration::Iterations,
 ) -> Result<Recovery> {
     use crate::ir::{Expr, Statement, Stmt};
     use crate::isa::AccEffect;
@@ -403,15 +406,9 @@ pub(crate) fn recover(
         deferred_arrows: BTreeSet::new(),
     };
     let derived = role == Role::DerivedConstructor;
-    ensure!(
-        !derived
-            || graph
-                .blocks
-                .iter()
-                .enumerate()
-                .all(|(at, block)| block.successors.iter().all(|&next| next > at)),
-        "unsupported_derived_control_flow: receiver proof requires forward-only control flow"
-    );
+    let flow = derived
+        .then(|| constructor::Flow::new(instructions, graph))
+        .transpose()?;
     let hidden_this = i64::from(code.num_vregs + 2);
     let mut registers = BTreeMap::new();
     let forwarding = instructions.iter().any(|i| {
@@ -507,7 +504,10 @@ pub(crate) fn recover(
     let mut receiver_slot = Value::This(0);
     let mut acc = Value::Unknown;
     let mut epoch = if derived { 0 } else { 1 };
-    let starts: BTreeSet<_> = graph.blocks.iter().map(|b| b.offset).collect();
+    let starts: BTreeSet<_> = flow.as_ref().map_or_else(
+        || graph.blocks.iter().map(|b| b.offset).collect(),
+        |f| f.starts.clone(),
+    );
     let mut removed = BTreeSet::new();
     let mut forwarding_prefix = true;
     let get =
@@ -518,27 +518,55 @@ pub(crate) fn recover(
         result.instructions[index].operands.clear();
         result.instructions[index].acc = AccEffect::None;
     };
-    // Forward edges make physical block order a topological order. A join keeps
-    // only equal facts, and must never forget a possible internal Hole alias.
+    // Forward edges propagate equal facts. Loop headers forget changing
+    // aliases up front. A throw transfers the frame but replaces ACC.
     let mut exits = Vec::<(BTreeMap<i64, Value>, Value, u32, Value)>::new();
     let mut saved_registers = 0usize;
+    let mut loop_budget = 1_000_000;
     for (block_index, block) in graph.blocks.iter().enumerate() {
-        if derived && block_index != 0 {
-            let predecessors: Vec<_> = graph.blocks[..block_index]
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.successors.contains(&block_index))
-                .map(|(n, _)| n)
-                .collect();
-            let first = *predecessors
-                .first()
-                .context("unsupported_derived_control_flow: unreachable constructor block")?;
+        if let Some(flow) = &flow
+            && block_index != 0
+        {
+            let entry = &flow.entries[block_index];
+            let mut predecessors = entry.predecessors();
+            let Some((first, exceptional)) = predecessors.next() else {
+                // O0/O2 retain unreachable rethrow stubs and dead
+                // IteratorClose result checks. Only a proved private
+                // protocol can be skipped without a receiver input.
+                let body = &instructions[block.instructions.clone()];
+                ensure!(
+                    body.iter().all(|i| iterations.contains(i.offset)
+                        && !i.name.contains("super")
+                        && !i.name.contains("thisby")
+                        && !matches!(
+                            i.name.as_str(),
+                            "ldthis"
+                                | "definefunc"
+                                | "definemethod"
+                                | "defineclasswithbuffer"
+                                | "stlexvar"
+                                | "wide.stlexvar"
+                        ))
+                        || matches!(body, [save, load, throw] if save.name == "sta" && load.name == "lda"
+                        && throw.name == "throw" && save.operand(0)? == load.operand(0)?
+                        && (0..i64::from(code.num_vregs)).contains(&save.operand(0)?)
+                        && code.tries.iter().any(|t| t.catches.iter().any(|c| c.handler_pc == save.offset)
+                            && crate::exception::isolated_rethrow(code, instructions, t) == Some(throw.offset))),
+                    "unsupported_derived_control_flow: unreachable constructor block"
+                );
+                exits.push((BTreeMap::new(), Value::Unknown, 0, Value::Unknown));
+                continue;
+            };
             (registers, acc, epoch, receiver_slot) = exits[first].clone();
+            if exceptional {
+                acc = Value::Unknown;
+            }
             if captured_slot.is_none()
+                && entry.throws.is_empty()
                 && block.successors.is_empty()
-                && predecessors.iter().any(|&p| exits[p].2 != epoch)
+                && entry.ordinary.iter().any(|&p| exits[p].2 != epoch)
                 && let Some(r) = receiver_return(&instructions[block.instructions.clone()])
-                && predecessors.iter().all(|&p| {
+                && entry.ordinary.iter().all(|&p| {
                     let (state, _, version, _) = &exits[p];
                     *version <= 1 && get(state, r) == Value::This(*version)
                 })
@@ -562,8 +590,13 @@ pub(crate) fn recover(
                 exits.push((BTreeMap::new(), Value::Unknown, 0, Value::Unknown));
                 continue;
             }
-            for previous in predecessors.into_iter().skip(1) {
+            for (previous, exceptional) in predecessors {
                 let (incoming, incoming_acc, incoming_epoch, incoming_slot) = &exits[previous];
+                let incoming_acc = if exceptional {
+                    &Value::Unknown
+                } else {
+                    incoming_acc
+                };
                 ensure!(
                     epoch == *incoming_epoch && receiver_slot == *incoming_slot,
                     "unsupported_derived_control_flow: inconsistent super initialization at join"
@@ -580,13 +613,35 @@ pub(crate) fn recover(
                 }
                 ensure!(
                     acc == *incoming_acc
-                        || acc != Value::This(0) && *incoming_acc != Value::This(0),
+                        || !matches!(acc, Value::This(0) | Value::Function)
+                            && !matches!(*incoming_acc, Value::This(0) | Value::Function),
                     "unsupported_derived_control_flow: internal accumulator receiver differs at join"
                 );
                 registers.retain(|r, value| incoming.get(r) == Some(value));
                 if acc != *incoming_acc {
                     acc = Value::Unknown;
                 }
+            }
+            ensure!(
+                entry.throws.is_empty()
+                    || epoch == 1 && (captured_slot.is_none() || receiver_slot == Value::This(1)),
+                "unsupported_derived_control_flow: handler before receiver initialization"
+            );
+            if entry.latch.is_some() {
+                ensure!(
+                    !forwarding
+                        && epoch == 1
+                        && (captured_slot.is_none() || receiver_slot == Value::This(1)),
+                    "unsupported_derived_control_flow: loop before receiver initialization"
+                );
+                entry.restrict_loop(
+                    instructions,
+                    graph,
+                    block.instructions.start,
+                    &mut registers,
+                    &mut acc,
+                    &mut loop_budget,
+                )?;
             }
         }
         for index in block.instructions.clone() {
@@ -1094,23 +1149,14 @@ pub(crate) fn recover(
 /// es2panda wraps the final receiver guard in an identity catch-all. O2
 /// may retain a receiver reload in the protected range and a local save/reload
 /// in the handler. Only these no-effect copies may accompany the guard/rethrow.
-pub(crate) fn constructor_instructions(
+pub(crate) fn constructor_instructions<'a>(
     code: &crate::abc::Code,
-    instructions: &[Instruction],
-    role: Role,
-) -> Result<Vec<Instruction>> {
-    if code.tries.is_empty() {
-        return Ok(instructions.to_vec());
-    }
-    ensure!(
-        role == Role::DerivedConstructor,
-        "unsupported_exception_region: only derived receiver guard rethrows are recognized"
-    );
-    let layout = crate::exception::ExceptionLayout::new(code, instructions)?;
-    let Some(region) = layout.regions.first() else {
-        return Ok(instructions.to_vec());
+    instructions: &'a [Instruction],
+) -> Result<crate::exception::CheckedCode<'a>> {
+    let mut checked = crate::exception::ExceptionLayout::checked(code, instructions)?;
+    let Some(handler_pc) = checked.layout.regions.iter().map(|r| r.handler).max() else {
+        return Ok(checked);
     };
-    let handler_pc = region.handler;
     let handler_index = instructions
         .iter()
         .position(|i| i.offset == handler_pc)
@@ -1134,9 +1180,29 @@ pub(crate) fn constructor_instructions(
                 .is_some_and(|i| i.offset + i.size == code.bytes.len() as u32),
         "unsupported_exception_region: handler must be a final identity rethrow"
     );
-    for region in &layout.regions {
+    // Dispatch order is serialized and need not match PC order. Remove
+    // only the final, isolated identity catch. No user range can gain
+    // coverage of the receiver guard or catch its rethrow after removal.
+    let guard_start = checked
+        .layout
+        .regions
+        .iter()
+        .filter(|r| r.handler == handler_pc)
+        .map(|r| r.start)
+        .min()
+        .unwrap();
+    for region in &checked.layout.regions {
+        if region.handler != handler_pc {
+            ensure!(
+                region.end <= guard_start
+                    && region.handler < guard_start
+                    && region.handler_end <= guard_start,
+                "unsupported_exception_region: overlapping derived receiver cleanup"
+            );
+            continue;
+        }
         ensure!(
-            region.handler == handler_pc
+            region.end <= handler_pc
                 && (region.handler_end == handler_pc
                     || region.handler_end == code.bytes.len() as u32),
             "unsupported_exception_region: handler must be catch-all identity rethrow"
@@ -1157,32 +1223,24 @@ pub(crate) fn constructor_instructions(
             "unsupported_exception_region: try must contain only receiver reloads and the receiver guard"
         );
     }
-    let graph = crate::cfg::Graph::build(instructions)?;
-    let mut pending = vec![0];
-    let mut visited = std::collections::BTreeSet::new();
-    while let Some(index) = pending.pop() {
-        if !visited.insert(index) {
-            continue;
-        }
+    ensure!(
+        handler_index > 0
+            && matches!(
+                instructions[handler_index - 1].name.as_str(),
+                "throw" | "return" | "returnundefined" | "jmp"
+            ),
+        "unsupported_exception_region: fallthrough enters rethrow handler"
+    );
+    for i in instructions.iter().filter(|i| crate::cfg::is_jump(&i.name)) {
         ensure!(
-            !instructions[graph.blocks[index].instructions.clone()]
-                .iter()
-                .any(|i| i.offset >= handler_pc),
-            "unsupported_exception_region: rethrow reachable on normal path"
-        );
-        pending.extend(graph.blocks[index].successors.iter().copied());
-    }
-    // Unreachable branches also remain subject to whole-method validation.
-    for block in &graph.blocks {
-        ensure!(
-            !block
-                .successors
-                .iter()
-                .any(|&next| graph.blocks[next].offset >= handler_pc),
-            "unsupported_exception_region: branch or fallthrough enters handler"
+            crate::cfg::jump_target(i)? < handler_pc,
+            "unsupported_exception_region: branch enters rethrow handler"
         );
     }
-    Ok(instructions[..handler_index].to_vec())
+    checked.layout.regions.retain(|r| r.handler != handler_pc);
+    checked.removed.extend(handler.iter().map(|i| i.offset));
+    checked.instructions.to_mut().truncate(handler_index);
+    Ok(checked)
 }
 
 /// RuntimeDefineMethod casts ACC to ECMAObject. Track only definitely-object local

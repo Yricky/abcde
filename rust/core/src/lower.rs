@@ -271,27 +271,6 @@ fn lower_inner(
     let instructions = async_recovery
         .as_ref()
         .map_or(instructions, |r| r.instructions.as_slice());
-    let normalized_instructions =
-        if code.tries.is_empty() || role != crate::classes::Role::DerivedConstructor {
-            None
-        } else {
-            Some(crate::classes::constructor_instructions(
-                code,
-                instructions,
-                role,
-            )?)
-        };
-    let removed_handlers: Vec<_> = if let Some(normalized) = &normalized_instructions {
-        let retained: BTreeSet<_> = normalized.iter().map(|i| i.offset).collect();
-        instructions
-            .iter()
-            .filter(|i| !retained.contains(&i.offset))
-            .map(|i| i.offset)
-            .collect()
-    } else {
-        vec![]
-    };
-    let instructions = normalized_instructions.as_deref().unwrap_or(instructions);
     if !context.arkts
         && let Some(i) = instructions
             .iter()
@@ -314,15 +293,14 @@ fn lower_inner(
             .is_some_and(|n| n <= 65536),
         "excessive register count"
     );
-    let checked = if async_recovery.is_some() || normalized_instructions.is_some() {
+    let checked = if let Some(recovery) = &async_recovery {
         crate::exception::CheckedCode {
-            layout: async_recovery
-                .as_ref()
-                .map(|r| r.layout.clone())
-                .unwrap_or_default(),
+            layout: recovery.layout.clone(),
             instructions: std::borrow::Cow::Borrowed(instructions),
             removed: vec![],
         }
+    } else if !code.tries.is_empty() && role == crate::classes::Role::DerivedConstructor {
+        crate::classes::constructor_instructions(code, instructions)?
     } else {
         crate::exception::ExceptionLayout::checked(code, instructions)?
     };
@@ -365,6 +343,7 @@ fn lower_inner(
         role,
         capture,
         &object_sites,
+        &iterations,
     )?;
     iterations.hide_completion_sentinels(&mut class_recovery.instructions);
     let mut dead_copies = dead_hidden_copies(code, instructions)?;
@@ -1011,7 +990,6 @@ fn lower_inner(
         diagnostics: diagnostics.into_iter().collect(),
         elided_offsets: dead_copies
             .into_iter()
-            .chain(removed_handlers)
             .chain(checked.removed)
             .chain(
                 async_recovery
