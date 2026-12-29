@@ -41,12 +41,7 @@ impl Completions {
                 // Both IteratorClose and user finally use a private Hole.
                 // Only the loop verifier can consume a marker overlapping
                 // its protocol. A surrounding finally can start after it.
-                if iterations.is_some_and(|verified| {
-                    verified
-                        .loops
-                        .iter()
-                        .any(|l| path.start < l.end && l.head < path.end)
-                }) {
+                if iterations.is_some_and(|verified| verified.overlaps(path.start, path.end)) {
                     continue;
                 }
                 // Each path's stores, test and private Hole rewrites form one

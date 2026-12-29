@@ -23,12 +23,42 @@ impl Iterations {
         mut scoped: BTreeMap<u32, Vec<Statement>>,
     ) -> Result<Vec<u32>> {
         let mut removed = vec![false; blocks.len()];
+        let find = |position: usize| {
+            graph
+                .blocks
+                .partition_point(|b| b.instructions.end <= position)
+        };
+        for p in &self.patterns {
+            let start = find(p.head);
+            let end = find(p.end);
+            ensure!(
+                start < end && end < blocks.len() && graph.blocks[end].instructions.start == p.end,
+                "array pattern CFG boundary mismatch"
+            );
+            let targets = p
+                .targets
+                .iter()
+                .enumerate()
+                .map(|(n, r)| {
+                    if let Some(r) = r {
+                        super::reg(code, *r)
+                    } else {
+                        Ok(Expr::name(format!("__abc_unpack_{}_{}", p.offsets[0], n)))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            blocks[start].statements.push(Statement {
+                owner_method: Some(owner),
+                offsets: p.offsets.clone(),
+                kind: Stmt::Destructure {
+                    targets,
+                    iterable: Expr::name(ACC),
+                },
+            });
+            blocks[start].end = End::Goto(end);
+            removed[start + 1..end].fill(true);
+        }
         for info in &self.loops {
-            let find = |position: usize| {
-                graph
-                    .blocks
-                    .partition_point(|b| b.instructions.end <= position)
-            };
             let start = find(info.head);
             let first = find(info.body);
             let end = find(info.back);

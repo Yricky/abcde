@@ -940,7 +940,11 @@ fn lower_inner(
     let mut names = BTreeSet::new();
     LocalNames(&mut names).visit_body(&body);
     for name in names {
-        if name == ACC || name.starts_with("__abc_v") || name.starts_with("__abc_pending_") {
+        if name == ACC
+            || name.starts_with("__abc_unpack_")
+            || name.starts_with("__abc_v")
+            || name.starts_with("__abc_pending_")
+        {
             declarations.push(Statement::synthetic(Stmt::Let { name, value: None }));
         }
     }

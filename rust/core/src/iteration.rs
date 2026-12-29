@@ -1,6 +1,7 @@
 //! Verify the compiler's synchronous iterator protocol before contracting it.
 //! Keep the real CFG and exception table for register, import and capture proofs.
 mod completion;
+mod pattern;
 use crate::{
     abc::{Abc, Code, Method},
     cfg::{is_exit, is_jump, jump_target},
@@ -11,11 +12,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 pub(crate) use completion::Exit;
 use completion::{Completion, Protocol};
+use pattern::Pattern;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(crate) struct Iterations {
     pub(crate) loops: Vec<Loop>,
+    pub(crate) patterns: Vec<Pattern>,
     pub(crate) outer: ExceptionLayout,
     protocol: BTreeSet<u32>,
 }
@@ -159,6 +162,13 @@ impl Iterations {
     /// marker as a public value so lexical validation cannot mistake its
     /// internal comparison for a user operation.
     pub(crate) fn hide_completion_sentinels(&self, instructions: &mut [Instruction]) {
+        for pattern in &self.patterns {
+            for i in &mut instructions[pattern.head..pattern.end] {
+                if i.name == "ldhole" {
+                    i.name = "ldundefined".into();
+                }
+            }
+        }
         for info in &self.loops {
             // The exceptional close may itself be unreachable when a user
             // catch handles every throw. Its O0 marker is equally private.
@@ -178,7 +188,12 @@ impl Iterations {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.loops.is_empty()
+        self.loops.is_empty() && self.patterns.is_empty()
+    }
+
+    pub(crate) fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.loops.iter().any(|l| start < l.end && l.head < end)
+            || self.patterns.iter().any(|p| start < p.end && p.head < end)
     }
 
     pub(crate) fn verify(
@@ -204,12 +219,7 @@ impl Iterations {
                 // With disjoint loops the first pass may have ignored a
                 // refresh between them. Keep those instructions and redo
                 // the entire liveness proof before committing any elision.
-                let owned = |pos| {
-                    verified
-                        .loops
-                        .iter()
-                        .any(|l| (l.head..l.end).contains(&pos))
-                };
+                let owned = |pos| verified.overlaps(pos, pos + 1);
                 if ins
                     .iter()
                     .zip(&projected)
@@ -228,7 +238,7 @@ impl Iterations {
                     verified = checked;
                 }
                 for (pos, (old, new)) in ins.iter().zip(&projected).enumerate() {
-                    if old.name == new.name {
+                    if old.name == new.name || verified.protocol.contains(&old.offset) {
                         continue;
                     }
                     let Some(owner) = verified
@@ -258,23 +268,64 @@ impl Iterations {
         layout: &ExceptionLayout,
     ) -> Result<Self> {
         let mut result = Self::default();
-        // Prove inner loops first. A verified child has one ordinary
-        // continuation and an exceptional exit to its enclosing handler.
+        // Destructuring uses GETITERATOR too, but the steps are unrolled.
+        // Retain the real layout for flow proofs and project only its verified
+        // private handlers out of enclosing iterator and user regions.
+        let mut projected = std::borrow::Cow::Borrowed(layout);
+        let mut sites = Vec::new();
         for (at, i) in ins
             .iter()
             .enumerate()
             .filter(|(_, i)| i.name == "getiterator")
-            .rev()
         {
-            let core = || format!("unsupported_instruction: getiterator at 0x{:x}", i.offset);
             ensure!(
-                result.loops.len() < 128
-                    && (result.loops.len() + 1).saturating_mul(ins.len()) <= 1_000_000,
-                "{}: iterator analysis budget",
-                core()
+                sites.len() < 128 && (sites.len() + 1).saturating_mul(ins.len()) <= 1_000_000,
+                "unsupported_instruction: getiterator at 0x{:x}: iterator analysis budget",
+                i.offset
             );
-            let info = verify_loop(abc, method, code, ins, layout, at, &result.loops)
-                .with_context(core)?;
+            sites.push(at);
+        }
+        for &at in &sites {
+            if !Pattern::candidate(ins, at) {
+                continue;
+            }
+            let p = Pattern::verify(abc, method, code, ins, layout, at).with_context(|| {
+                format!(
+                    "unsupported_instruction: getiterator at 0x{:x}",
+                    ins[at].offset
+                )
+            })?;
+            result.protocol.extend(p.offsets.iter().copied());
+            projected
+                .to_mut()
+                .regions
+                .retain(|r| !(ins[p.head].offset..ins[p.end].offset).contains(&r.handler));
+            result.patterns.push(p);
+        }
+        let layout = projected.as_ref();
+        // Prove inner loops first. A verified child has one ordinary
+        // continuation and an exceptional exit to its enclosing handler.
+        for &at in sites.iter().rev() {
+            if result.contains(ins[at].offset) {
+                continue;
+            }
+            let core = || {
+                format!(
+                    "unsupported_instruction: getiterator at 0x{:x}",
+                    ins[at].offset
+                )
+            };
+            let info = verify_loop(
+                abc,
+                method,
+                code,
+                ins,
+                layout,
+                at,
+                &result.loops,
+                &result.patterns,
+            )
+            .with_context(core)?;
             result.protocol.extend(info.offsets.iter().copied());
             result.loops.push(info);
         }
@@ -446,6 +497,7 @@ fn physical_end(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_loop(
     abc: &Abc,
     method: &Method,
@@ -454,6 +506,7 @@ fn verify_loop(
     layout: &ExceptionLayout,
     at: usize,
     later: &[Loop],
+    patterns: &[Pattern],
 ) -> Result<Loop> {
     const HEAD: [&str; 16] = [
         "getiterator",
@@ -1033,6 +1086,7 @@ fn verify_loop(
                 );
             }
             if children.iter().any(|c| (c.head..c.end).contains(&index))
+                || patterns.iter().any(|p| (p.head..p.end).contains(&index))
                 || (body_cycle && index == back)
             {
                 continue;
