@@ -359,18 +359,21 @@ fn validate_body(body: &[Statement], slots: &BTreeSet<u32>) -> Result<()> {
 pub enum ModuleFormat {
     EcmaScript,
     ArkTs,
+    CommonJs,
 }
 impl ModuleFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::EcmaScript => "mjs",
             Self::ArkTs => "ts",
+            Self::CommonJs => "cjs",
         }
     }
     pub fn output_kind(self) -> &'static str {
         match self {
             Self::EcmaScript => "recovered_es_module",
             Self::ArkTs => "recovered_arkts_module",
+            Self::CommonJs => "recovered_commonjs_module",
         }
     }
     /// Oxc has no Ark lazy-import AST/parser support. Ark output validates a
@@ -379,6 +382,7 @@ impl ModuleFormat {
         match self {
             Self::EcmaScript => "oxc_parse_and_semantic",
             Self::ArkTs => "oxc_projection_ark_imports_unchecked",
+            Self::CommonJs => "oxc_commonjs_wrapper",
         }
     }
 }
@@ -393,6 +397,15 @@ pub struct RecoveredModule {
 }
 
 impl RecoveredModule {
+    /// Preserve each verified record's actual loader in mixed Ark archives.
+    pub fn archive_format(&self) -> ModuleFormat {
+        if self.metadata.commonjs.is_some() {
+            ModuleFormat::CommonJs
+        } else {
+            ModuleFormat::ArkTs
+        }
+    }
+
     /// The module body excludes the initializer's implicit terminal return.
     pub fn body(&self) -> &[Statement] {
         let body = &self.lowered.function.body;
@@ -532,7 +545,10 @@ pub fn decompile_with_format(
     isa: &Isa,
     format: ModuleFormat,
 ) -> Result<DecompiledModule> {
-    let module = recover_inner(abc, record_name, isa, format == ModuleFormat::ArkTs)?;
+    let module = match format {
+        ModuleFormat::CommonJs => crate::commonjs::recover(abc, record_name, isa)?,
+        _ => recover_inner(abc, record_name, isa, format == ModuleFormat::ArkTs)?,
+    };
     let source = module.emit(format).context("ast_validation_failed")?;
     Ok(DecompiledModule {
         format,
@@ -548,6 +564,9 @@ pub fn decompile_with_format(
 /// Recover module IR without constructing an Oxc program or generating source.
 /// Lazy imports are retained. Choose an appropriate dialect when emitting.
 pub fn recover_module(abc: &Abc, record_name: &str, isa: &Isa) -> Result<RecoveredModule> {
+    if abc.is_commonjs(record_name)? {
+        return crate::commonjs::recover(abc, record_name, isa);
+    }
     recover_inner(abc, record_name, isa, true)
 }
 

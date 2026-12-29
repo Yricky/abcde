@@ -62,9 +62,14 @@ pub enum RequestPhase {
     Lazy,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ModuleRecord {
+    /// ABC module literal offset. Verified CommonJS records have no
+    /// module literal, use the absent offset and expose the loader proof.
+    #[serde(skip_serializing_if = "absent_offset")]
     pub offset: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commonjs: Option<crate::commonjs::Origin>,
     /// Raw module literal count, retained independently from entry counts.
     pub literal_count: u32,
     /// Entries and re-exports share a checked request by table index.
@@ -86,7 +91,19 @@ pub struct ModuleRecord {
     pub indirect_exports: Vec<IndirectExport>,
     pub star_exports: Vec<StarExport>,
 }
+fn absent_offset(offset: &u32) -> bool {
+    *offset == u32::MAX
+}
+
 impl ModuleRecord {
+    pub fn commonjs(origin: crate::commonjs::Origin) -> Self {
+        Self {
+            commonjs: Some(origin),
+            offset: u32::MAX,
+            ..Default::default()
+        }
+    }
+
     pub fn request_phase(&self, index: u32) -> Result<RequestPhase> {
         self.request_phases
             .as_ref()
@@ -270,6 +287,10 @@ impl Abc {
     pub fn scope_names_offset(&self, class_name: &str) -> Result<Option<u32>> {
         self.record_field(class_name, "scopeNames")
     }
+    /// Format hint only. Source recovery separately verifies the loader.
+    pub fn is_commonjs(&self, class_name: &str) -> Result<bool> {
+        Ok(self.record_field(class_name, "isCommonjs")? == Some(1))
+    }
     pub fn module_record(&self, class_name: &str) -> Result<Option<ModuleRecord>> {
         let Some(offset) = self.record_field(class_name, "moduleRecordIdx")? else {
             return Ok(None);
@@ -447,6 +468,7 @@ impl Abc {
             });
         }
         Ok(ModuleRecord {
+            commonjs: None,
             offset,
             literal_count,
             module_requests,

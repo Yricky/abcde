@@ -25,6 +25,7 @@ fn closure(params: &[&str], body: Vec<Statement>) -> Expr {
 fn metadata(exports: &[(u32, &str)], lazy: bool) -> ModuleRecord {
     ModuleRecord {
         offset: 0,
+        commonjs: None,
         literal_count: 0,
         shared: false,
         shared_requests: vec![],

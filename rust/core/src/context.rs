@@ -1,6 +1,6 @@
 //! Whole-ABC structural facts and bounded, explicitly selected context templates.
 //! Discovery never invokes JavaScript lowering and never guesses an empty outer
-//! environment for an arbitrary method. Only verified ESM entries seed paths.
+//! environment for an arbitrary method. Only verified module entries seed paths.
 use crate::{
     abc::{Abc, Method},
     isa::{Instruction, Isa, OperandKind},
@@ -43,6 +43,8 @@ pub struct RecordFact {
     pub fields: Vec<RecordFieldFact>,
     pub record: String,
     pub metadata: Option<ModuleRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commonjs: Option<crate::commonjs::Origin>,
     pub requests: Vec<RequestFact>,
     pub entry_method: Option<u32>,
     pub verified_root: bool,
@@ -487,13 +489,25 @@ impl ContextIndex {
                 }
             };
             let entry = abc.module_entry(&class.name).ok();
-            let verified_root = metadata.is_some()
-                && crate::module::check_flags(abc, &class.name, true).is_ok()
-                && entry.is_some_and(|m| {
-                    m.function_kind() == 1
-                        && m.code.as_ref().is_some_and(|c| c.num_args == 3)
-                        && abc.check_default_call_type(m).is_ok()
-                });
+            let commonjs = if abc.is_commonjs(&class.name).unwrap_or(false) {
+                match crate::commonjs::verify(abc, &class.name, isa) {
+                    Ok(origin) => Some(origin),
+                    Err(e) => {
+                        index.diagnostic(entry.map(|m| m.offset), None, format!("{e:#}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let verified_root = commonjs.is_some()
+                || metadata.is_some()
+                    && crate::module::check_flags(abc, &class.name, true).is_ok()
+                    && entry.is_some_and(|m| {
+                        m.function_kind() == 1
+                            && m.code.as_ref().is_some_and(|c| c.num_args == 3)
+                            && abc.check_default_call_type(m).is_ok()
+                    });
             let requests = metadata
                 .as_ref()
                 .map(|m| {
@@ -517,10 +531,8 @@ impl ContextIndex {
                     crate::module::State {
                         entry: method.offset,
                         slots: metadata
-                            .as_ref()
-                            .unwrap()
-                            .local_exports
                             .iter()
+                            .flat_map(|m| &m.local_exports)
                             .map(|e| e.slot)
                             .collect::<BTreeSet<_>>()
                             .into(),
@@ -533,7 +545,12 @@ impl ContextIndex {
                     method: method.offset,
                     parent_context: None,
                     creation_id: None,
-                    role: "module_entry".into(),
+                    role: if commonjs.is_some() {
+                        "commonjs_entry"
+                    } else {
+                        "module_entry"
+                    }
+                    .into(),
                     capture: Capture::default(),
                     creation_length: None,
                     module_initialized: vec![],
@@ -555,6 +572,7 @@ impl ContextIndex {
                     .collect(),
                 record: class.name.clone(),
                 metadata,
+                commonjs,
                 requests,
                 entry_method: entry.map(|e| e.offset),
                 verified_root,
@@ -753,7 +771,7 @@ impl ContextIndex {
         ensure!(
             matches!(
                 parent.role.as_str(),
-                "module_entry" | "function" | "object_method"
+                "module_entry" | "commonjs_entry" | "function" | "object_method"
             ),
             "NEEDS_CONTEXT: class assembly/protocol required for discovery"
         );

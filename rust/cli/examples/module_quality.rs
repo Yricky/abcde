@@ -1,11 +1,6 @@
 //! Whole-input regression probe. Only hashes, aggregate counts and sizes
 //! leave the process; generated source and original names stay in memory.
-use abcde::{
-    abc::Abc,
-    analysis::Index,
-    isa::Isa,
-    module::{ModuleFormat, recover_module},
-};
+use abcde::{abc::Abc, analysis::Index, isa::Isa, module::recover_module};
 use abcde_cli::input;
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -103,11 +98,11 @@ fn main() -> Result<()> {
                 analyzed += 1;
                 def_use_edges += flow.definitions.iter().map(|d| d.uses.len()).sum::<usize>();
             }
-            let Ok(full) = module.emit(ModuleFormat::ArkTs) else {
+            let Ok(full) = module.emit(module.archive_format()) else {
                 continue;
             };
             emitted += 1;
-            let Ok(readable) = module.simplified_source(ModuleFormat::ArkTs) else {
+            let Ok(readable) = module.simplified_source(module.archive_format()) else {
                 continue;
             };
             simplified += 1;

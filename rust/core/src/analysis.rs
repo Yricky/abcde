@@ -163,8 +163,13 @@ impl<'ir> Index<'ir> {
     }
 
     pub fn module(module: &'ir crate::module::RecoveredModule) -> Result<Self> {
+        let params = module
+            .metadata
+            .commonjs
+            .as_ref()
+            .map(|_| (module.lowered.function.params.as_slice(), false));
         Ok(
-            Self::build(module.body(), None, &module.lowered.imports, true, None)?
+            Self::build(module.body(), params, &module.lowered.imports, true, None)?
                 .with_invocations(&module.lowered),
         )
     }

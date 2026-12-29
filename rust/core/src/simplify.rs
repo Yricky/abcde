@@ -17,8 +17,12 @@ use crate::ir::{
 type Names = BTreeSet<String>;
 
 pub fn simplify(body: &[Statement]) -> Vec<Statement> {
+    with_params(body, &[])
+}
+
+pub(crate) fn with_params(body: &[Statement], params: &[String]) -> Vec<Statement> {
     let mut body = body.to_vec();
-    scope(&mut body, &[]);
+    scope(&mut body, params);
     body
 }
 

@@ -6,6 +6,7 @@ pub mod browse;
 pub(crate) mod budget;
 pub mod cfg;
 pub mod classes;
+pub mod commonjs;
 mod completion;
 pub mod concurrent;
 pub mod context;

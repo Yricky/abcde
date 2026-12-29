@@ -354,6 +354,7 @@ fn empty_then_inverts_without_repeating_condition() {
 fn metadata() -> crate::metadata::ModuleRecord {
     crate::metadata::ModuleRecord {
         offset: 0,
+        commonjs: None,
         literal_count: 0,
         shared: false,
         shared_requests: vec![],

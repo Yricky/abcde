@@ -1,11 +1,11 @@
-//! Compile recovered ArkTS with a local es2abc and compare serialized facts.
+//! Compile recovered ArkTS and CommonJS with a local es2abc and compare serialized facts.
 //! No produced code is executed. Keep each job in a private temporary directory.
 //! Output contains hashes and summary counts, never source or compiler output.
 use abcde::{
     abc::Abc,
     isa::Isa,
     metadata::ModuleRecord,
-    module::{ModuleFormat, recover_module},
+    module::recover_module,
     sendable::{self, SendableClass},
 };
 use abcde_cli::input;
@@ -92,6 +92,7 @@ struct Concurrent {
 
 #[derive(PartialEq, Eq)]
 struct Surface {
+    commonjs: bool,
     shared_module: bool,
     requests: Vec<(String, bool)>,
     imports: Vec<(u16, String, bool)>,
@@ -151,6 +152,7 @@ impl Surface {
         shared.sort();
         concurrent.sort();
         Ok(Self {
+            commonjs: m.commonjs.is_some(),
             shared_module: m.shared,
             requests: m
                 .module_requests
@@ -177,9 +179,12 @@ impl Surface {
     }
     fn decoded(bytes: Vec<u8>, isa: &Isa) -> Result<Self> {
         let abc = Abc::parse(bytes)?;
-        let m = abc
-            .module_record(RECORD)?
-            .context("missing module record")?;
+        let m = if abc.is_commonjs(RECORD)? {
+            ModuleRecord::commonjs(abcde::commonjs::verify(&abc, RECORD, isa)?)
+        } else {
+            abc.module_record(RECORD)?
+                .context("missing module record")?
+        };
         let mut shared = vec![];
         let mut concurrent = vec![];
         for method in &abc.methods {
@@ -232,6 +237,7 @@ struct Summary {
     changed_exports: usize,
     concurrent_functions: usize,
     changed_concurrent_structure: usize,
+    commonjs_modules: usize,
     shared_classes: usize,
     shared_modules: usize,
     changed_module_kind: usize,
@@ -253,13 +259,19 @@ impl Summary {
         self.shared_modules += usize::from(job.original.shared_module);
         self.concurrent_functions += job.original.concurrent.len();
         let dir = tempfile::tempdir()?;
-        let src = dir.path().join("input.ts");
+        let (flag, filename) = if job.original.commonjs {
+            self.commonjs_modules += 1;
+            ("--commonjs", "input.js")
+        } else {
+            ("--module", "input.ts")
+        };
+        let src = dir.path().join(filename);
         let bin = dir.path().join("output.abc");
         fs::write(&src, source)?;
         let status = Command::new(compiler)
             .current_dir(dir.path())
             .args([
-                "--module",
+                flag,
                 "--merge-abc",
                 "--target-api-version",
                 "18",
@@ -269,7 +281,7 @@ impl Summary {
                 RECORD,
                 "--output",
                 "output.abc",
-                "input.ts",
+                filename,
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -286,7 +298,7 @@ impl Summary {
         };
         self.reparsed += 1;
         let before = &job.original;
-        if before.shared_module != after.shared_module {
+        if before.shared_module != after.shared_module || before.commonjs != after.commonjs {
             self.changed_module_kind += 1;
             note("module_kind");
         }
@@ -358,6 +370,7 @@ impl Summary {
         self.changed_exports += other.changed_exports;
         self.concurrent_functions += other.concurrent_functions;
         self.changed_concurrent_structure += other.changed_concurrent_structure;
+        self.commonjs_modules += other.commonjs_modules;
         self.shared_modules += other.shared_modules;
         self.changed_module_kind += other.changed_module_kind;
         self.shared_classes += other.shared_classes;
@@ -435,8 +448,8 @@ fn main() -> Result<()> {
                 let job = Job {
                     hash: input::digest(class.name.as_bytes()),
                     original: Surface::new(&m.metadata, shared, concurrent)?,
-                    full: m.emit(ModuleFormat::ArkTs)?,
-                    simplified: m.simplified_source(ModuleFormat::ArkTs)?,
+                    full: m.emit(m.archive_format())?,
+                    simplified: m.simplified_source(m.archive_format())?,
                 };
                 if send.send(job).is_err() {
                     disconnected = true;

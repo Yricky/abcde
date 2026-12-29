@@ -88,7 +88,11 @@ pub fn emit_simplified_module(
     metadata: &crate::metadata::ModuleRecord,
     format: crate::module::ModuleFormat,
 ) -> Result<String> {
-    let body = crate::simplify::simplify(body);
+    let body = if metadata.commonjs.is_some() {
+        crate::simplify::with_params(body, &crate::commonjs::PARAMETERS.map(String::from))
+    } else {
+        crate::simplify::simplify(body)
+    };
     emit_module_style(&body, imports, metadata, format, true)
 }
 
@@ -99,6 +103,11 @@ fn emit_module_style(
     format: crate::module::ModuleFormat,
     readable: bool,
 ) -> Result<String> {
+    let cjs = format == crate::module::ModuleFormat::CommonJs;
+    ensure!(
+        cjs == metadata.commonjs.is_some(),
+        "unsupported_module_kind: CommonJS requires its own format and verified loader"
+    );
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
@@ -115,6 +124,35 @@ fn emit_module_style(
         "unsupported_shared_module: ArkTS output required"
     );
     let a = emitter.ast;
+    if cjs {
+        ensure!(
+            imports.is_empty()
+                && metadata.module_requests.is_empty()
+                && metadata.imports.is_empty()
+                && metadata.local_exports.is_empty()
+                && metadata.indirect_exports.is_empty()
+                && metadata.star_exports.is_empty()
+                && metadata.request_phases.is_none()
+                && metadata.phase_table_offset.is_none(),
+            "unsupported_commonjs_wrapper: unexpected static module bindings"
+        );
+        let program = a.program(
+            SPAN,
+            SourceType::cjs(),
+            "",
+            a.vec(),
+            None,
+            a.vec1(a.use_strict_directive()),
+            emitter.statements(body)?,
+        );
+        let source = Codegen::new().build(&program).code;
+        // Validate in the native loader scope, including arguments,
+        // new.target, early returns and redeclarations of loader parameters.
+        let params = crate::commonjs::PARAMETERS.join(",");
+        validate(&format!("(function({params}) {{\n{source}\n}});"))
+            .context("generated CommonJS wrapper failed Oxc validation")?;
+        return Ok(source);
+    }
     let mut statements = a.vec();
     let directives = || {
         if metadata.shared {
