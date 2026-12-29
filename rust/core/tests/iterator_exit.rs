@@ -21,6 +21,63 @@ fn native_iteration_preserves_completion_order_and_error_priority() {
     );
 }
 
+const ONE_BREAK: [&[u8]; 2] = [
+    include_bytes!("fixtures/iterator-one-break/o0.abc"),
+    include_bytes!("fixtures/iterator-one-break/o2.abc"),
+];
+
+#[test]
+fn a_verified_final_break_can_reuse_the_dead_next_method_register() {
+    compare_exits(
+        ONE_BREAK,
+        "&iterator_one_break&1",
+        include_str!("fixtures/iterator-one-break/source.js"),
+        2,
+    );
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(ONE_BREAK[1].to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#takeOne"))
+        .unwrap();
+    let code = method.code.as_ref().unwrap();
+    let mut instructions = code.decode(&isa).unwrap();
+    let head = instructions
+        .iter()
+        .position(|op| op.name == "getiterator")
+        .unwrap();
+    assert_eq!(
+        instructions[head + 3].operand(0).unwrap(),
+        instructions[head + 8].operand(0).unwrap()
+    );
+    let test = instructions[head + 6].offset;
+    let end = instructions
+        .iter()
+        .position(|i| {
+            i.offset
+                == code
+                    .tries
+                    .iter()
+                    .find(|t| t.start == instructions[head + 16].offset)
+                    .unwrap()
+                    .catches[0]
+                    .handler_pc
+        })
+        .unwrap();
+    let last = &mut instructions[end - 1];
+    assert_eq!(last.name, "jmp");
+    // A backedge would need the overwritten next method on iteration two.
+    last.operands.last_mut().unwrap().value = i64::from(test) - i64::from(last.offset);
+    let error = abcde::decompile_decoded_with_isa(&abc, method, &instructions, &isa)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("invalid iterator scratch alias"),
+        "{error:#}"
+    );
+}
+
 const EARLY: [&[u8]; 2] = [
     include_bytes!("fixtures/iterator-early/o0.abc"),
     include_bytes!("fixtures/iterator-early/o2.abc"),

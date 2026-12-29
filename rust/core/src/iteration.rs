@@ -589,12 +589,15 @@ fn verify_loop(
     let aliases = (iterator, done) != (saved_iterator, saved_done);
     // A one-shot loop has no second call to next. O2 may store both
     // the result and the item over the now-dead method. Require a terminal
-    // last arm and reject every branch back to the test, even from catches.
+    // last arm (including a verified unconditional break) and reject
+    // every branch back to the test, even from catches. A jump to the
+    // exit still has to pass the complete inline IteratorClose proof.
     let one_shot = next == step
         && !debug
         && latches.is_empty()
         && !detached_backedge
-        && is_exit(&f[0].name)
+        && (is_exit(&f[0].name)
+            || (f[0].name == "jmp" && jump_target(f[0])? == exit_pc && exit >= end))
         && !ins[body..back]
             .iter()
             .any(|i| is_jump(&i.name) && jump_target(i).ok() == Some(ins[test].offset));
