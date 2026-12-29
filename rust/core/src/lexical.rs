@@ -513,6 +513,7 @@ pub fn recover_with_capture(
         method,
         instructions,
         capture,
+        &Default::default(),
         Control {
             graph,
             layout: &layout,
@@ -571,6 +572,7 @@ pub(crate) fn recover_with_capture_layout(
     method: &Method,
     instructions: &[Instruction],
     capture: &Capture,
+    methods: &crate::bindings::ObjectMethods,
     control: Control<'_>,
 ) -> Result<Recovery> {
     let Control {
@@ -580,7 +582,7 @@ pub(crate) fn recover_with_capture_layout(
         renewals,
     } = control;
     let mut result = Recovery::default();
-    if !instructions.iter().any(|i| relevant(&i.name)) {
+    if methods.is_empty() && !instructions.iter().any(|i| relevant(&i.name)) {
         return Ok(result);
     }
     let code = method.code.as_ref().context("no code")?;
@@ -661,7 +663,7 @@ pub(crate) fn recover_with_capture_layout(
             ensure!(
                 !instructions[block.instructions.clone()]
                     .iter()
-                    .any(|i| relevant(&i.name)),
+                    .any(|i| relevant(&i.name) || methods.contains_key(&i.offset)),
                 "unreachable_lexical_region: no entry state"
             );
             continue;
@@ -680,7 +682,8 @@ pub(crate) fn recover_with_capture_layout(
             if matches!(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer"
-            ) {
+            ) || methods.contains_key(&i.offset)
+            {
                 control.check_capture(method.offset, &state)?;
                 let stores = crate::bindings::HoistedStores::scan(
                     &instructions[pos..block.instructions.end],

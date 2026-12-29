@@ -175,6 +175,7 @@ fn method_receiver_slot(
     ins: &[Instruction],
     graph: &crate::cfg::Graph,
     hidden: i64,
+    methods: &crate::bindings::ObjectMethods,
 ) -> Option<(u32, u32)> {
     let mut frames = ins.iter().enumerate().filter(|(_, i)| {
         matches!(
@@ -201,10 +202,11 @@ fn method_receiver_slot(
     let slot = entry[store].operand(1).ok()?;
     for (n, i) in ins.iter().enumerate() {
         if n < store
-            && matches!(
-                i.name.as_str(),
-                "definefunc" | "definemethod" | "defineclasswithbuffer"
-            )
+            && (methods.contains_key(&i.offset)
+                || matches!(
+                    i.name.as_str(),
+                    "definefunc" | "definemethod" | "defineclasswithbuffer"
+                ))
         {
             return None;
         }
@@ -224,6 +226,7 @@ fn method_receiver_slot(
 /// Fuse only the compiler's effect-free gap between constructing the superclass
 /// result and checking/binding this. Native super binds this itself; moving that
 /// binding over any observable instruction would change exception timing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recover(
     abc: &Abc,
     method: &Method,
@@ -232,6 +235,7 @@ pub(crate) fn recover(
     graph: &crate::cfg::Graph,
     role: Role,
     capture: &crate::lexical::Capture,
+    methods: &crate::bindings::ObjectMethods,
 ) -> Result<Recovery> {
     use crate::ir::{Expr, Statement, Stmt};
     use crate::isa::AccEffect;
@@ -314,7 +318,7 @@ pub(crate) fn recover(
     // This proves identity, not that a borrowed method was called with
     // a non-null receiver. Only a constructor proves initialization.
     if matches!(role, Role::Method | Role::Constructor) {
-        result.home_receiver = method_receiver_slot(instructions, graph, hidden_this);
+        result.home_receiver = method_receiver_slot(instructions, graph, hidden_this, methods);
     }
     let inherited_home = if let Role::HomeArrow(owner) = role {
         capture.home_receiver(owner)
@@ -447,10 +451,11 @@ pub(crate) fn recover(
             }
             if derived
                 && captured_slot.is_some()
-                && matches!(
-                    name,
-                    "definefunc" | "definemethod" | "defineclasswithbuffer"
-                )
+                && (methods.contains_key(&i.offset)
+                    || matches!(
+                        name,
+                        "definefunc" | "definemethod" | "defineclasswithbuffer"
+                    ))
             {
                 ensure!(
                     matches!(receiver_slot, Value::This(1..)),

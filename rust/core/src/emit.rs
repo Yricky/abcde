@@ -383,6 +383,15 @@ impl<'a> Emitter<'a> {
     }
 
     fn parameters(&self, names: &[String], has_rest: bool) -> Result<FormalParameters<'a>> {
+        self.method_parameters(names, has_rest, None)
+    }
+
+    fn method_parameters(
+        &self,
+        names: &[String],
+        has_rest: bool,
+        length: Option<u32>,
+    ) -> Result<FormalParameters<'a>> {
         let a = self.ast;
         let (names, rest) = if has_rest {
             let (last, fixed) = names.split_last().context("missing rest parameter")?;
@@ -399,13 +408,17 @@ impl<'a> Emitter<'a> {
             (names, None)
         };
         let mut parameters = a.vec_with_capacity(names.len());
-        for name in names {
+        for (index, name) in names.iter().enumerate() {
+            // Defaults execute in the recovered body. A no-op initializer on
+            // the first optional parameter restores native Function.length.
+            let initializer =
+                (length.map(|n| n as usize) == Some(index)).then(|| a.alloc(a.void_0(SPAN)));
             parameters.push(a.formal_parameter(
                 SPAN,
                 a.vec(),
                 self.binding(name)?,
                 NONE,
-                NONE,
+                initializer,
                 false,
                 None,
                 false,
@@ -663,6 +676,30 @@ impl<'a> Emitter<'a> {
         Ok(self.ast.expression_array(SPAN, elements))
     }
 
+    fn method(
+        &self,
+        flavor: ir::FunctionFlavor,
+        params: &[String],
+        has_rest: bool,
+        body: &[ir::Statement],
+        length: Option<u32>,
+    ) -> Result<Expression<'a>> {
+        let a = self.ast;
+        Ok(a.expression_function(
+            SPAN,
+            FunctionType::FunctionExpression,
+            None,
+            false,
+            flavor == ir::FunctionFlavor::Async,
+            false,
+            NONE,
+            NONE,
+            self.method_parameters(params, has_rest, length)?,
+            NONE,
+            Some(a.function_body(SPAN, a.vec(), self.statements(body)?)),
+        ))
+    }
+
     fn object<'e>(
         &self,
         values: impl ExactSizeIterator<Item = (&'e str, &'e Expr)>,
@@ -677,12 +714,27 @@ impl<'a> Emitter<'a> {
             } else {
                 a.expression_string_literal(SPAN, a.str(key), None).into()
             };
+            let (value, method) = if let Expr::Method {
+                flavor,
+                params,
+                has_rest,
+                body,
+                literal_length: Some(length),
+            } = value
+            {
+                (
+                    self.method(*flavor, params, *has_rest, body, Some(*length))?,
+                    true,
+                )
+            } else {
+                (self.expr(value)?, false)
+            };
             properties.push(a.object_property_kind_object_property(
                 SPAN,
                 PropertyKind::Init,
                 key,
-                self.expr(value)?,
-                false,
+                value,
+                method,
                 false,
                 computed,
             ));
@@ -1266,22 +1318,13 @@ impl<'a> Emitter<'a> {
                 params,
                 has_rest,
                 body,
+                literal_length,
             } => {
-                // An actual object-method node supplies [[Call]] without [[Construct]]
-                // or an own prototype. Lowering proves its original home object unused.
-                let function = a.expression_function(
-                    SPAN,
-                    FunctionType::FunctionExpression,
-                    None,
-                    false,
-                    *flavor == ir::FunctionFlavor::Async,
-                    false,
-                    NONE,
-                    NONE,
-                    self.parameters(params, *has_rest)?,
-                    NONE,
-                    Some(a.function_body(SPAN, a.vec(), self.statements(body)?)),
+                ensure!(
+                    literal_length.is_none(),
+                    "literal method outside its object"
                 );
+                let function = self.method(*flavor, params, *has_rest, body, None)?;
                 let key = a.expression_string_literal(SPAN, "m", None).into();
                 let property = a.object_property_kind_object_property(
                     SPAN,
@@ -1516,6 +1559,7 @@ mod tests {
             validate(&source).unwrap();
         }
         let source = returns(Expr::Method {
+            literal_length: None,
             flavor: ir::FunctionFlavor::Async,
             has_rest: false,
             params: vec![],

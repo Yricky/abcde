@@ -222,7 +222,11 @@ impl Renewal {
             }
             if matches!(
                 name,
-                "definefunc" | "definemethod" | "defineclasswithbuffer" | crate::sendable::DEFINE
+                "definefunc"
+                    | "definemethod"
+                    | "defineclasswithbuffer"
+                    | "createobjectwithbuffer"
+                    | crate::sendable::DEFINE
             ) {
                 if !(head..save).contains(&pos) {
                     return None;

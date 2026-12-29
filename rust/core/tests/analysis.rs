@@ -180,6 +180,7 @@ fn visitors_walk_receiver_and_deferred_expressions_once() {
         vec![
             Expr::name("a"),
             Expr::Method {
+                literal_length: None,
                 flavor: FunctionFlavor::Sync,
                 has_rest: false,
                 params: vec![],

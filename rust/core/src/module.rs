@@ -98,6 +98,7 @@ pub(crate) fn recover(
     instructions: &[Instruction],
     graph: &Graph,
     incoming: &State,
+    methods: &crate::bindings::ObjectMethods,
     layout: &crate::exception::ExceptionLayout,
 ) -> Result<Recovery> {
     let timing = crate::bindings::GuardTiming::for_method(method, layout, instructions);
@@ -176,15 +177,16 @@ pub(crate) fn recover(
             ensure!(
                 !instructions[block.instructions.clone()]
                     .iter()
-                    .any(|i| matches!(
-                        i.name.strip_prefix("wide.").unwrap_or(&i.name),
-                        "stmodulevar"
-                            | "ldlocalmodulevar"
-                            | "definefunc"
-                            | "definemethod"
-                            | "defineclasswithbuffer"
-                            | crate::sendable::DEFINE
-                    )),
+                    .any(|i| methods.contains_key(&i.offset)
+                        || matches!(
+                            i.name.strip_prefix("wide.").unwrap_or(&i.name),
+                            "stmodulevar"
+                                | "ldlocalmodulevar"
+                                | "definefunc"
+                                | "definemethod"
+                                | "defineclasswithbuffer"
+                                | crate::sendable::DEFINE
+                        )),
                 "unreachable_module_operation: no entry state"
             );
             continue;
@@ -195,7 +197,8 @@ pub(crate) fn recover(
             if matches!(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer" | crate::sendable::DEFINE
-            ) {
+            ) || methods.contains_key(&i.offset)
+            {
                 snapshot_cost = snapshot_cost.saturating_add(incoming.slots.len().max(1));
                 ensure!(
                     snapshot_cost <= 1_000_000,
@@ -635,6 +638,7 @@ mod tests {
             &graph,
             &state(),
             &Default::default(),
+            &Default::default(),
         )
         .unwrap();
         assert_eq!(recovery.children[&10].initialized, BTreeSet::from([0]));
@@ -657,7 +661,15 @@ mod tests {
             }],
         };
         let graph = Graph::build_with_layout(&instructions, &layout).unwrap();
-        let recovery = recover(&method(), &instructions, &graph, &state(), &layout).unwrap();
+        let recovery = recover(
+            &method(),
+            &instructions,
+            &graph,
+            &state(),
+            &Default::default(),
+            &layout,
+        )
+        .unwrap();
         assert!(recovery.children[&7].initialized.is_empty());
         assert_eq!(recovery.origins[0].operation, "initialize");
     }
@@ -672,6 +684,7 @@ mod tests {
             &instructions,
             &graph,
             &incoming,
+            &Default::default(),
             &Default::default(),
         )
         .unwrap();

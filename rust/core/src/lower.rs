@@ -342,8 +342,18 @@ fn lower_inner(
     }
     let instructions = normalized.as_ref();
     crate::dynamic_import::verify(instructions, &graph)?;
-    let mut class_recovery =
-        crate::classes::recover(abc, method, code, instructions, &graph, role, capture)?;
+    let (mut bindings, mut object_methods) =
+        crate::bindings::recover_with_layout(abc, method, instructions, &layout, role.sendable())?;
+    let mut class_recovery = crate::classes::recover(
+        abc,
+        method,
+        code,
+        instructions,
+        &graph,
+        role,
+        capture,
+        &object_methods,
+    )?;
     iterations.hide_completion_sentinels(&mut class_recovery.instructions);
     let mut dead_copies = dead_hidden_copies(code, instructions)?;
     dead_copies.extend(rest.elided);
@@ -354,6 +364,7 @@ fn lower_inner(
         method,
         &class_recovery.instructions,
         capture,
+        &object_methods,
         crate::lexical::Control {
             graph: &graph,
             layout: &layout,
@@ -366,13 +377,20 @@ fn lower_inner(
         class_recovery.captured_receiver,
         class_recovery.home_receiver,
     )?;
-    let mut bindings =
-        crate::bindings::recover_with_layout(abc, method, instructions, &layout, role.sendable())?;
     let spreads = spread::recover(abc, method, instructions, &layout, role, &bindings)?;
     let properties = crate::properties::recover(abc, method, instructions, &graph)?;
     let mut property_definitions = properties.definitions;
     let mut module_bindings = module_state
-        .map(|state| crate::module::recover(method, instructions, &graph, state, &layout))
+        .map(|state| {
+            crate::module::recover(
+                method,
+                instructions,
+                &graph,
+                state,
+                &object_methods,
+                &layout,
+            )
+        })
         .transpose()?
         .unwrap_or_default();
     let mut closures = Vec::new();
@@ -628,114 +646,160 @@ fn lower_inner(
                 ));
                 continue;
             }
-            if matches!(ins.name.as_str(), "definefunc" | "definemethod") {
-                let is_method = ins.name == "definemethod";
-                let id = ins
-                    .operands
-                    .iter()
-                    .find(|o| o.kind == OperandKind::MethodId)
-                    .context("definefunc method ID")?;
-                let child_id = abc.resolve_id(method, u32::try_from(id.value)?)?;
-                let child = abc
-                    .method(child_id)
-                    .context("invalid_closure_method: method ID is not a local method")?;
-                ensure!(
-                    child.class_name == method.class_name,
-                    "unsupported_cross_record_closure: different module record"
-                );
-                let kind = child.function_kind();
-                ensure!(
-                    if is_method {
-                        matches!(kind, 0 | 4)
-                    } else {
-                        matches!(kind, 1 | 2 | 4 | 6)
-                    },
-                    "unsupported_closure_kind: {kind} for {}",
-                    ins.name
-                );
-                let child_code = child.code.as_ref().context("closure method has no code")?;
-                let decoded = child_code
-                    .decode(context.isa)
-                    .context("closure_decode_failed")?;
-                if matches!(kind, 2 | 6) {
-                    check_arrow(child_code, &decoded)?;
-                }
-                let captured = lexical
-                    .captures
-                    .get(&ins.offset)
-                    .context("unreachable_closure: no lexical entry state")?;
-                let nested = context
-                    .lower(
-                        abc,
-                        child,
-                        &decoded,
-                        captured,
-                        module_bindings.children.get(&ins.offset),
-                        role.for_child(method.offset, matches!(kind, 2 | 6)),
-                    )
-                    .with_context(|| {
-                        format!("closure_body at 0x{:x} -> 0x{child_id:x}", ins.offset)
-                    })?;
-                let name = runtime_function_name(&child.name);
-                let length =
-                    u32::try_from(ins.operands.last().context("definefunc length")?.value)?;
-                closures.push(ClosureOrigin {
-                    creation_opcode: ins.name.clone(),
-                    parent_method: method.offset,
-                    definition_offset: ins.offset,
-                    method: child_id,
-                    function_kind: kind,
-                    name: name.clone(),
-                    length,
-                    environments: captured.environments(),
-                });
-                closures.extend(nested.closures);
-                invocations.extend(nested.invocations);
-                classes.extend(nested.classes);
-                exception_origins.extend(nested.exception_origins);
-                async_origins.extend(nested.async_origins);
-                property_definitions += nested.property_definitions;
-                module_bindings.origins.extend(nested.module_origins);
-                for import in nested.imports {
-                    if let Some(existing) =
-                        bindings.imports.iter().find(|i| i.local == import.local)
-                    {
+            let literal = object_methods.remove(&ins.offset);
+            if literal.is_some() || matches!(ins.name.as_str(), "definefunc" | "definemethod") {
+                let is_method = literal.is_some() || ins.name == "definemethod";
+                // All methods in a literal close over the state at the allocation PC.
+                let mut lower_child = |child_id: u32,
+                                       length: u32,
+                                       key: Option<&str>|
+                 -> Result<Expr> {
+                    let child = abc
+                        .method(child_id)
+                        .context("invalid_closure_method: method ID is not a local method")?;
+                    ensure!(
+                        child.class_name == method.class_name,
+                        "unsupported_cross_record_closure: different module record"
+                    );
+                    let kind = child.function_kind();
+                    ensure!(
+                        if is_method {
+                            matches!(kind, 0 | 4)
+                        } else {
+                            matches!(kind, 1 | 2 | 4 | 6)
+                        },
+                        "unsupported_closure_kind: {kind} for {}",
+                        ins.name
+                    );
+                    let child_code = child.code.as_ref().context("closure method has no code")?;
+                    let decoded = child_code
+                        .decode(context.isa)
+                        .context("closure_decode_failed")?;
+                    if matches!(kind, 2 | 6) {
+                        check_arrow(child_code, &decoded)?;
+                    }
+                    let captured = lexical
+                        .captures
+                        .get(&ins.offset)
+                        .context("unreachable_closure: no lexical entry state")?;
+                    let nested = context
+                        .lower(
+                            abc,
+                            child,
+                            &decoded,
+                            captured,
+                            module_bindings.children.get(&ins.offset),
+                            if key.is_some() {
+                                crate::classes::Role::Method
+                            } else {
+                                role.for_child(method.offset, matches!(kind, 2 | 6))
+                            },
+                        )
+                        .with_context(|| {
+                            format!("closure_body at 0x{:x} -> 0x{child_id:x}", ins.offset)
+                        })?;
+                    let name = runtime_function_name(&child.name);
+                    if let Some(key) = key {
                         ensure!(
-                            existing == &import,
-                            "conflicting_closure_import: {}",
-                            import.local
+                            name == key,
+                            "unsupported_object_method_name: serialized function name differs from its key"
                         );
+                        let fixed = nested
+                            .function
+                            .params
+                            .len()
+                            .saturating_sub(usize::from(nested.function.has_rest));
+                        ensure!(
+                            length as usize <= fixed,
+                            "invalid_object_method_length: exceeds fixed parameter count"
+                        );
+                    }
+                    closures.push(ClosureOrigin {
+                        creation_opcode: ins.name.clone(),
+                        parent_method: method.offset,
+                        definition_offset: ins.offset,
+                        method: child_id,
+                        function_kind: kind,
+                        name: name.clone(),
+                        length,
+                        environments: captured.environments(),
+                    });
+                    closures.extend(nested.closures);
+                    invocations.extend(nested.invocations);
+                    classes.extend(nested.classes);
+                    exception_origins.extend(nested.exception_origins);
+                    async_origins.extend(nested.async_origins);
+                    property_definitions += nested.property_definitions;
+                    module_bindings.origins.extend(nested.module_origins);
+                    for import in nested.imports {
+                        if let Some(existing) =
+                            bindings.imports.iter().find(|i| i.local == import.local)
+                        {
+                            ensure!(
+                                existing == &import,
+                                "conflicting_closure_import: {}",
+                                import.local
+                            );
+                        } else {
+                            bindings.imports.push(import);
+                        }
+                    }
+                    bindings.origins.extend(nested.import_origins);
+                    bindings.literal_buffers += nested.literal_buffers;
+                    lexical.slots.extend(nested.lexical_slots);
+                    lexical.environment_count += nested.lexical_environments;
+                    diagnostics.extend(nested.diagnostics);
+                    diagnostics.insert("Nested function name/length descriptors assume standard Object.defineProperties and Object.setPrototypeOf intrinsics are unmodified. Captures use shared owner bindings; source scope names are not yet restored.".into());
+                    let function = if is_method {
+                        Expr::Method {
+                            literal_length: key.map(|_| length),
+                            flavor: nested.function.flavor,
+                            has_rest: nested.function.has_rest,
+                            params: nested.function.params,
+                            body: nested.function.body,
+                        }
                     } else {
-                        bindings.imports.push(import);
+                        Expr::Closure {
+                            flavor: nested.function.flavor,
+                            has_rest: nested.function.has_rest,
+                            params: nested.function.params,
+                            body: nested.function.body,
+                            arrow: matches!(kind, 2 | 6),
+                        }
+                    };
+                    if key.is_some() {
+                        return Ok(function);
                     }
-                }
-                bindings.origins.extend(nested.import_origins);
-                bindings.literal_buffers += nested.literal_buffers;
-                lexical.slots.extend(nested.lexical_slots);
-                lexical.environment_count += nested.lexical_environments;
-                diagnostics.extend(nested.diagnostics);
-                diagnostics.insert("Nested function name/length descriptors assume standard Object.defineProperties and Object.setPrototypeOf intrinsics are unmodified. Captures use shared owner bindings; source scope names are not yet restored.".into());
-                let function = if is_method {
-                    Expr::Method {
-                        flavor: nested.function.flavor,
-                        has_rest: nested.function.has_rest,
-                        params: nested.function.params,
-                        body: nested.function.body,
-                    }
-                } else {
-                    Expr::Closure {
-                        flavor: nested.function.flavor,
-                        has_rest: nested.function.has_rest,
-                        params: nested.function.params,
-                        body: nested.function.body,
-                        arrow: matches!(kind, 2 | 6),
-                    }
+                    Ok(Expr::FunctionObject {
+                        value: Box::new(function),
+                        name,
+                        length,
+                        member_overrides: vec![],
+                    })
                 };
-                let value = Expr::FunctionObject {
-                    value: Box::new(function),
-                    name,
-                    length,
-                    member_overrides: vec![],
+                let value = if let Some(entries) = literal {
+                    use crate::bindings::ObjectEntry;
+                    let mut properties = Vec::with_capacity(entries.len());
+                    for (key, entry) in entries {
+                        let value = match entry {
+                            ObjectEntry::Data(value) => value,
+                            ObjectEntry::Method { offset, length } => {
+                                lower_child(offset, length, Some(&key))?
+                            }
+                        };
+                        properties.push((key, value));
+                    }
+                    Expr::Object(properties)
+                } else {
+                    let id = ins
+                        .operands
+                        .iter()
+                        .find(|o| o.kind == OperandKind::MethodId)
+                        .context("definefunc method ID")?;
+                    let child_id = abc.resolve_id(method, u32::try_from(id.value)?)?;
+                    let length =
+                        u32::try_from(ins.operands.last().context("definefunc length")?.value)?;
+                    lower_child(child_id, length, None)?
                 };
                 statements.push(Statement::at(
                     ins.offset,

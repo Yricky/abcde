@@ -122,8 +122,11 @@ pub enum Expr {
         body: Vec<Statement>,
         arrow: bool,
     },
-    /// Native non-constructable ordinary method; its original home object is unobservable.
+    /// A literal method is bound to its enclosing object, including for super.
+    /// A detached method must have an unobservable original home object.
     Method {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        literal_length: Option<u32>,
         flavor: FunctionFlavor,
         params: Vec<String>,
         /// The last binding receives the native rest array.

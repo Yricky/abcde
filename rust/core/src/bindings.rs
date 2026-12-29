@@ -97,7 +97,12 @@ pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Resu
         method.code.as_ref().context("no code")?,
         instructions,
     )?;
-    recover_with_layout(abc, method, instructions, &layout, false)
+    let (result, methods) = recover_with_layout(abc, method, instructions, &layout, false)?;
+    ensure!(
+        methods.is_empty(),
+        "unsupported_literal_value: object methods require closure lowering"
+    );
+    Ok(result)
 }
 
 pub(crate) fn recover_with_layout(
@@ -106,7 +111,8 @@ pub(crate) fn recover_with_layout(
     instructions: &[Instruction],
     layout: &crate::exception::ExceptionLayout,
     sendable: bool,
-) -> Result<Recovery> {
+) -> Result<(Recovery, ObjectMethods)> {
+    let mut methods = ObjectMethods::new();
     let mut result = Recovery::default();
     let timing = GuardTiming::for_method(method, layout, instructions);
     let mut module: Option<ModuleRecord> = None;
@@ -134,12 +140,18 @@ pub(crate) fn recover_with_layout(
                     let value = if key.1 {
                         object(&values)?
                     } else {
-                        array(&values)?
+                        Buffer::Data(array(&values)?)
                     };
                     entry.insert(value);
                 }
                 result.literal_buffers += 1;
-                buffers[&key].clone()
+                match buffers[&key].clone() {
+                    Buffer::Data(value) => value,
+                    Buffer::Methods(entries) => {
+                        methods.insert(i.offset, entries);
+                        continue;
+                    }
+                }
             }
             "ldexternalmodulevar"
             | "getmodulenamespace"
@@ -250,7 +262,7 @@ pub(crate) fn recover_with_layout(
             )],
         );
     }
-    Ok(result)
+    Ok((result, methods))
 }
 
 /// JS throws at the binding read, Ark at its explicit TDZ guard. Prove
@@ -411,21 +423,69 @@ fn scalar(value: &Literal, object: bool) -> Result<Expr> {
     })
 }
 
-fn object(values: &[Literal]) -> Result<Expr> {
-    ensure!(
-        values.len().is_multiple_of(2),
-        "invalid_object_buffer: expected key/value pairs"
-    );
-    let mut properties = Vec::with_capacity(values.len() / 2);
-    for pair in values.as_chunks::<2>().0 {
-        // Ark separates numeric elements from named properties; scalar string keys
-        // reproduce ordinary own-data-property creation, including __proto__.
-        let Literal::String(key) = &pair[0] else {
-            bail!("unsupported_object_key: scalar string key required");
-        };
-        properties.push((key.clone(), scalar(&pair[1], true)?));
+#[derive(Clone)]
+enum Buffer {
+    Data(Expr),
+    Methods(Vec<(String, ObjectEntry)>),
+}
+
+#[derive(Clone)]
+pub(crate) enum ObjectEntry {
+    Data(Expr),
+    Method { offset: u32, length: u32 },
+}
+
+pub(crate) type ObjectMethods = BTreeMap<u32, Vec<(String, ObjectEntry)>>;
+
+// A Method stores its target, then MethodAffiliate finishes the property
+// with its JS length. It is not the key of the next data property.
+fn object(mut values: &[Literal]) -> Result<Buffer> {
+    use crate::metadata::LiteralMethodKind;
+    if !values.iter().any(|v| matches!(v, Literal::Method { .. })) {
+        let (pairs, tail) = values.as_chunks::<2>();
+        ensure!(
+            tail.is_empty(),
+            "invalid_object_buffer: expected key/value pairs"
+        );
+        let mut properties = Vec::with_capacity(pairs.len());
+        for [key, value] in pairs {
+            let Literal::String(key) = key else {
+                bail!("unsupported_object_key: scalar string key required");
+            };
+            properties.push((key.clone(), scalar(value, true)?));
+        }
+        return Ok(Buffer::Data(Expr::Object(properties)));
     }
-    Ok(Expr::Object(properties))
+    let mut keys = BTreeSet::new();
+    let mut entries = Vec::new();
+    while !values.is_empty() {
+        let [Literal::String(key), value, rest @ ..] = values else {
+            bail!("invalid_object_buffer: missing property key or value");
+        };
+        ensure!(
+            keys.insert(key),
+            "invalid_object_buffer: duplicate method or data key"
+        );
+        values = rest;
+        let entry = match value {
+            Literal::Method {
+                offset,
+                kind: LiteralMethodKind::Method,
+            } => {
+                let [Literal::MethodAffiliate(length), tail @ ..] = rest else {
+                    bail!("invalid_object_buffer: missing method affiliate");
+                };
+                values = tail;
+                ObjectEntry::Method {
+                    offset: *offset,
+                    length: u32::from(*length),
+                }
+            }
+            _ => ObjectEntry::Data(scalar(value, true)?),
+        };
+        entries.push((key.clone(), entry));
+    }
+    Ok(Buffer::Methods(entries))
 }
 fn array(values: &[Literal]) -> Result<Expr> {
     Ok(Expr::Array(
@@ -531,5 +591,44 @@ mod tdz_range_tests {
             &instruction(0, "callthisrange", &[0, 4, 11]),
             &std::collections::BTreeSet::from([16])
         ));
+    }
+}
+
+#[cfg(test)]
+mod object_tests {
+    use super::*;
+    use crate::metadata::LiteralMethodKind;
+
+    #[test]
+    fn method_records_are_atomic() {
+        let key = Literal::String("m".into());
+        let method = Literal::Method {
+            offset: 1,
+            kind: LiteralMethodKind::Method,
+        };
+        let affiliate = Literal::MethodAffiliate(1);
+        for values in [
+            vec![key.clone(), method.clone()],
+            vec![key.clone(), affiliate.clone()],
+            vec![key.clone(), method.clone(), Literal::Integer(1)],
+            vec![key.clone(), method.clone(), affiliate.clone(), key.clone()],
+            vec![
+                key.clone(),
+                method,
+                affiliate.clone(),
+                key.clone(),
+                Literal::Bool(true),
+            ],
+            vec![
+                key,
+                Literal::Method {
+                    offset: 1,
+                    kind: LiteralMethodKind::Generator,
+                },
+                affiliate,
+            ],
+        ] {
+            assert!(object(&values).is_err());
+        }
     }
 }
