@@ -90,6 +90,7 @@ pub struct Recovery {
     pub imports: Vec<Import>,
     pub origins: Vec<BindingOrigin>,
     pub literal_buffers: usize,
+    pub(crate) accessors: BTreeMap<u32, BTreeSet<String>>,
 }
 
 pub fn recover(abc: &Abc, method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
@@ -147,9 +148,21 @@ pub(crate) fn recover_with_layout(
                 result.literal_buffers += 1;
                 match buffers[&key].clone() {
                     Buffer::Data(value) => value,
-                    Buffer::Methods(entries) => {
-                        methods.insert(i.offset, entries);
-                        continue;
+                    Buffer::Object(entries) => {
+                        let keys = accessor_keys(&entries);
+                        if !keys.is_empty() {
+                            result.accessors.insert(i.offset, keys);
+                        }
+                        if entries
+                            .iter()
+                            .any(|(_, v)| matches!(v, ObjectEntry::Method { .. }))
+                        {
+                            methods.insert(i.offset, entries);
+                            continue;
+                        }
+                        assemble(entries, |_, _, _| {
+                            bail!("object method requires closure lowering")
+                        })?
                     }
                 }
             }
@@ -251,16 +264,9 @@ pub(crate) fn recover_with_layout(
             }
             _ => continue,
         };
-        result.overrides.insert(
-            i.offset,
-            vec![Statement::at(
-                i.offset,
-                Stmt::Assign {
-                    target: Expr::name("__abc_acc"),
-                    value: expression,
-                },
-            )],
-        );
+        result
+            .overrides
+            .insert(i.offset, result.assign(i.offset, expression));
     }
     Ok((result, methods))
 }
@@ -426,13 +432,14 @@ fn scalar(value: &Literal, object: bool) -> Result<Expr> {
 #[derive(Clone)]
 enum Buffer {
     Data(Expr),
-    Methods(Vec<(String, ObjectEntry)>),
+    Object(Vec<(String, ObjectEntry)>),
 }
 
 #[derive(Clone)]
 pub(crate) enum ObjectEntry {
     Data(Expr),
     Method { offset: u32, length: u32 },
+    Accessor,
 }
 
 pub(crate) type ObjectMethods = BTreeMap<u32, Vec<(String, ObjectEntry)>>;
@@ -441,7 +448,10 @@ pub(crate) type ObjectMethods = BTreeMap<u32, Vec<(String, ObjectEntry)>>;
 // with its JS length. It is not the key of the next data property.
 fn object(mut values: &[Literal]) -> Result<Buffer> {
     use crate::metadata::LiteralMethodKind;
-    if !values.iter().any(|v| matches!(v, Literal::Method { .. })) {
+    if !values
+        .iter()
+        .any(|v| matches!(v, Literal::Method { .. } | Literal::Accessor(_)))
+    {
         let (pairs, tail) = values.as_chunks::<2>();
         ensure!(
             tail.is_empty(),
@@ -481,12 +491,73 @@ fn object(mut values: &[Literal]) -> Result<Buffer> {
                     length: u32::from(*length),
                 }
             }
+            Literal::Accessor(0) => ObjectEntry::Accessor,
             _ => ObjectEntry::Data(scalar(value, true)?),
         };
         entries.push((key.clone(), entry));
     }
-    Ok(Buffer::Methods(entries))
+    Ok(Buffer::Object(entries))
 }
+fn accessor_keys(entries: &[(String, ObjectEntry)]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|(_, v)| matches!(v, ObjectEntry::Accessor))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Independent property queries must use the same buffer proof as lowering.
+pub(crate) fn buffered_accessors(
+    abc: &Abc,
+    method: &Method,
+    i: &Instruction,
+) -> Result<BTreeSet<String>> {
+    let id = i
+        .operands
+        .iter()
+        .find(|o| o.kind == OperandKind::LiteralId)
+        .context("literal buffer ID")?;
+    let values = abc.literals(abc.resolve_id(method, u32::try_from(id.value)?)?)?;
+    match object(&values)? {
+        Buffer::Object(entries) => Ok(accessor_keys(&entries)),
+        Buffer::Data(_) => Ok(BTreeSet::new()),
+    }
+}
+
+pub(crate) fn assemble(
+    entries: Vec<(String, ObjectEntry)>,
+    mut lower: impl FnMut(u32, u32, &str) -> Result<Expr>,
+) -> Result<Expr> {
+    let mut properties = Vec::with_capacity(entries.len());
+    for (key, entry) in entries {
+        let value = match entry {
+            ObjectEntry::Data(value) => value,
+            ObjectEntry::Method { offset, length } => lower(offset, length, &key)?,
+            // Reserve this insertion position. assign installs the actual
+            // descriptor before the object is visible to any other instruction.
+            ObjectEntry::Accessor => Expr::Undefined,
+        };
+        properties.push((key, value));
+    }
+    Ok(Expr::Object(properties))
+}
+
+impl Recovery {
+    pub(crate) fn assign(&self, pc: u32, value: Expr) -> Vec<Statement> {
+        let mut result = vec![Statement::at(
+            pc,
+            Stmt::Assign {
+                target: Expr::name("__abc_acc"),
+                value,
+            },
+        )];
+        if let Some(keys) = self.accessors.get(&pc) {
+            result.push(crate::properties::empty_accessors(pc, keys));
+        }
+        result
+    }
+}
+
 fn array(values: &[Literal]) -> Result<Expr> {
     Ok(Expr::Array(
         values
@@ -608,6 +679,7 @@ mod object_tests {
         };
         let affiliate = Literal::MethodAffiliate(1);
         for values in [
+            vec![key.clone(), Literal::Accessor(1)],
             vec![key.clone(), method.clone()],
             vec![key.clone(), affiliate.clone()],
             vec![key.clone(), method.clone(), Literal::Integer(1)],

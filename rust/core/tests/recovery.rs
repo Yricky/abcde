@@ -500,3 +500,31 @@ fn external_imports_require_tdz_check_before_observable_operations() {
         rejects(&abc, "unproven_import_tdz");
     }
 }
+
+#[test]
+fn buffered_accessor_is_an_empty_descriptor_before_any_install() {
+    let abc = buffer(
+        &[7, 0, 0, 0, 100],
+        &[
+            Lit::String("z"),
+            Lit::Accessor,
+            Lit::String("b"),
+            Lit::Null,
+            Lit::String("__proto__"),
+            Lit::Accessor,
+        ],
+    );
+    execute(
+        &recover(&abc).unwrap(),
+        r#"
+const a = $FN();
+assert.deepEqual(Object.keys(a), ['z', 'b', '__proto__']);
+assert.equal(Object.getPrototypeOf(a), Object.prototype);
+for (const k of ['z','__proto__']) {
+  assert.deepEqual(Object.getOwnPropertyDescriptor(a,k),
+    {get:undefined,set:undefined,enumerable:true,configurable:true});
+  assert.equal(Reflect.set(a,k,1),false);
+}
+"#,
+    );
+}

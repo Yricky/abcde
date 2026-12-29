@@ -95,3 +95,69 @@ assert.deepEqual(p['two words'](1,2), [1,2]);
         );
     }
 }
+
+#[test]
+fn install_accessors_in_order_while_preserving_the_other_half() {
+    for bytes in [
+        &include_bytes!("fixtures/object-accessors/o0.abc")[..],
+        &include_bytes!("fixtures/object-accessors/o2.abc")[..],
+    ] {
+        recover(
+            bytes,
+            "&object_accessors&1",
+            r#"
+const a = subject.namespace.make(1), b = subject.namespace.make(2);
+assert.deepEqual(Object.keys(a), ['tag', 'value', 'name', 'change']);
+const d = Object.getOwnPropertyDescriptor(a, 'value');
+assert.equal(d.get.name, 'get value');
+assert.equal(d.set.name, 'set value');
+assert.equal(d.get.length, 0);
+assert.equal(d.set.length, 1);
+assert.equal(d.enumerable, true);
+assert.equal(d.configurable, true);
+assert.throws(() => new d.get(), TypeError);
+a.value = 4;
+assert.equal(a.value, 4);
+assert.equal(b.value, 2);
+assert.equal(Object.getOwnPropertyDescriptor(a, 'name').set, undefined);
+assert.equal(Object.getOwnPropertyDescriptor(a, 'change').get, undefined);
+assert.equal(Reflect.set(a, 'name', 1), false);
+a.change = 'changed';
+assert.equal(a.name, 'changed');
+assert.equal(b.name, 'sample');
+"#,
+        );
+    }
+}
+
+#[test]
+fn reject_own_store_to_accessor_even_before_first_getter_install() {
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(include_bytes!("fixtures/object-accessors/o2.abc").to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#make"))
+        .unwrap();
+    let mut ins = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let first = ins
+        .iter()
+        .position(|i| i.name == "definegettersetterbyvalue")
+        .unwrap();
+    let mut tail = isa.decode(&[120, 0, 0, 0, 100]).unwrap();
+    for i in &mut tail {
+        i.offset += ins[first].offset;
+    }
+    tail[0].operands[1].value = ins[first].operand(0).unwrap();
+    tail[0].operands[2].value = ins[first].operand(1).unwrap();
+    ins.truncate(first);
+    ins.extend(tail);
+    let graph = abcde::cfg::Graph::build(&ins).unwrap();
+    let err = abcde::properties::recover(&abc, method, &ins, &graph)
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("unproven_own_property_receiver"),
+        "{err:#}"
+    );
+}

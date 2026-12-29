@@ -181,6 +181,16 @@ pub fn recover(
     instructions: &[Instruction],
     graph: &Graph,
 ) -> Result<Recovery> {
+    recover_with_buffers(abc, method, instructions, graph, None)
+}
+
+pub(crate) fn recover_with_buffers(
+    abc: &Abc,
+    method: &Method,
+    instructions: &[Instruction],
+    graph: &Graph,
+    bindings: Option<&crate::bindings::Recovery>,
+) -> Result<Recovery> {
     let code = method.code.as_ref().context("method has no code")?;
     let mut result = Recovery::default();
     if !instructions
@@ -313,7 +323,21 @@ pub fn recover(
             }
             match name {
                 "createemptyobject" | "createobjectwithbuffer" => {
-                    state.allocation(i.offset, Kind::Object)
+                    state.allocation(i.offset, Kind::Object);
+                    if name == "createobjectwithbuffer" {
+                        let keys = if let Some(bindings) = bindings {
+                            bindings
+                                .accessors
+                                .get(&i.offset)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            crate::bindings::buffered_accessors(abc, method, i)?
+                        };
+                        if !keys.is_empty() {
+                            state.accessors.insert(i.offset * 2, keys);
+                        }
+                    }
                 }
                 "createemptyarray" | "createarraywithbuffer" => {
                     state.allocation(i.offset, Kind::Array)
@@ -619,6 +643,33 @@ fn descriptor(fields: Vec<(&str, Expr)>) -> Expr {
             Expr::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect()),
             Expr::Null,
         ],
+    )
+}
+
+/// Ark's ACCESSOR tag creates an enumerable, configurable property with
+/// undefined get and set. Later definitions can install either half separately.
+pub(crate) fn empty_accessors(pc: u32, keys: &BTreeSet<String>) -> Statement {
+    let descriptors = keys
+        .iter()
+        .map(|key| {
+            (
+                key.clone(),
+                descriptor(vec![
+                    ("get", Expr::Undefined),
+                    ("set", Expr::Undefined),
+                    ("enumerable", Expr::Bool(true)),
+                    ("configurable", Expr::Bool(true)),
+                ]),
+            )
+        })
+        .collect();
+    Statement::at(
+        pc,
+        Stmt::Expr(intrinsic(
+            "Object",
+            "defineProperties",
+            vec![Expr::name("__abc_acc"), Expr::Object(descriptors)],
+        )),
     )
 }
 

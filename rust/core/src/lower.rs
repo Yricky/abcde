@@ -378,7 +378,13 @@ fn lower_inner(
         class_recovery.home_receiver,
     )?;
     let spreads = spread::recover(abc, method, instructions, &layout, role, &bindings)?;
-    let properties = crate::properties::recover(abc, method, instructions, &graph)?;
+    let properties = crate::properties::recover_with_buffers(
+        abc,
+        method,
+        instructions,
+        &graph,
+        Some(&bindings),
+    )?;
     let mut property_definitions = properties.definitions;
     let mut module_bindings = module_state
         .map(|state| {
@@ -408,7 +414,7 @@ fn lower_inner(
     if spreads.uses_apply {
         diagnostics.insert("Spread calls require standard Reflect.apply and Reflect.construct on the already materialized argument array.".into());
     }
-    if property_definitions != 0 {
+    if property_definitions != 0 || !bindings.accessors.is_empty() {
         diagnostics.insert("Property definitions use standard Object/Reflect intrinsics and Symbol.prototype.description; they must not be replaced by application code.".into());
     }
     if !bindings.imports.is_empty() {
@@ -778,18 +784,9 @@ fn lower_inner(
                     })
                 };
                 let value = if let Some(entries) = literal {
-                    use crate::bindings::ObjectEntry;
-                    let mut properties = Vec::with_capacity(entries.len());
-                    for (key, entry) in entries {
-                        let value = match entry {
-                            ObjectEntry::Data(value) => value,
-                            ObjectEntry::Method { offset, length } => {
-                                lower_child(offset, length, Some(&key))?
-                            }
-                        };
-                        properties.push((key, value));
-                    }
-                    Expr::Object(properties)
+                    crate::bindings::assemble(entries, |id, length, key| {
+                        lower_child(id, length, Some(key))
+                    })?
                 } else {
                     let id = ins
                         .operands
@@ -801,13 +798,7 @@ fn lower_inner(
                         u32::try_from(ins.operands.last().context("definefunc length")?.value)?;
                     lower_child(child_id, length, None)?
                 };
-                statements.push(Statement::at(
-                    ins.offset,
-                    Stmt::Assign {
-                        target: Expr::name(ACC),
-                        value,
-                    },
-                ));
+                statements.extend(bindings.assign(ins.offset, value));
                 continue;
             }
             if let Some(items) = class_recovery
