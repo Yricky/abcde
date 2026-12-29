@@ -38,6 +38,7 @@ pub(crate) struct Loop {
     pub(crate) body: usize,
     pub(crate) back: usize,
     pub(crate) exit: usize,
+    pub(crate) break_exit: usize,
     pub(crate) end: usize,
     pub(crate) test: usize,
     pub(crate) setup: std::ops::Range<usize>,
@@ -716,6 +717,7 @@ fn verify_loop(
     for child in &children {
         ensure!(
             child.end <= body_end
+                && child.break_exit == child.exit
                 && (continue_pcs.contains(&ins[child.exit].offset)
                     || (child.end..=body_end).contains(&child.exit) && child.exit != handler),
             "overlapping iterator or nonlocal nested exit"
@@ -726,10 +728,26 @@ fn verify_loop(
             .iter()
             .any(|l| (body..body_end).contains(&l.head) && l.owns(r, ins))
     };
+    // A final break may bypass copies that apply only when the iterator
+    // is exhausted. Preserve the two distinct successors in the outer CFG.
+    let break_exit = if !debug && !normal_back && !body_cycle && f[0].name == "jmp" {
+        let target = jump_target(f[0])?;
+        let pos = ins
+            .binary_search_by_key(&target, |i| i.offset)
+            .ok()
+            .context("invalid iterator break exit")?;
+        ensure!(
+            pos == exit || (exit >= end && pos >= end && parents.is_empty()),
+            "invalid iterator backedge or rethrow"
+        );
+        pos
+    } else {
+        exit
+    };
     ensure!(
         (normal_back
             || body_cycle
-            || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == exit_pc)))
+            || (!debug && (is_exit(&f[0].name) || jump_target(f[0])? == ins[break_exit].offset)))
             && jump_target(f[4])? == footer[first_nop(footer, close_indices[16])].offset
             && jump_target(f[10])? == footer[first_nop(footer, close_indices[16])].offset
             && (footer[first_nop(footer, close_indices[14])].offset..=f[14].offset)
@@ -767,7 +785,7 @@ fn verify_loop(
         layout,
         frame,
         parents,
-        exit,
+        exit: break_exit,
     }
     .verify(body, body_end, &key, &child_owns, &children)?;
     ensure!(
@@ -956,7 +974,8 @@ fn verify_loop(
         ensure!(
             c.copies
                 .iter()
-                .all(|copy| !private.contains(&copy.dest) && !private.contains(&copy.source)),
+                .all(|copy| (exit != break_exit || !private.contains(&copy.dest))
+                    && !private.contains(&copy.source)),
             "iterator break result exposes private register"
         );
         hidden.extend(c.start..c.end);
@@ -1077,6 +1096,17 @@ fn verify_loop(
     // When .done is true, step is the final result object. Neither it nor
     // the compiler's iterator record is exposed by a native for-of statement.
     for r in private.into_iter().chain([step]) {
+        if break_exit != exit
+            && !dead_before_read(ins, layout, ins[break_exit].offset, r, None, limit)?
+        {
+            ensure!(
+                completions
+                    .iter()
+                    .filter(|c| c.exit == Exit::Break)
+                    .all(|c| c.copies.iter().any(|copy| copy.dest == r)),
+                "observable iterator scratch on break"
+            );
+        }
         ensure!(
             dead_before_read(ins, layout, exit_pc, r, None, limit)?,
             "observable iterator scratch on exit"
@@ -1087,6 +1117,7 @@ fn verify_loop(
         body,
         back: body_end,
         exit,
+        break_exit,
         end,
         item,
         test,

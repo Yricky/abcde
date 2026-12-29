@@ -115,3 +115,78 @@ fn mismatched_live_results_and_private_close_operands_are_rejected() {
         assert!(format!("{err:#}").contains("getiterator"), "{err:#}");
     }
 }
+
+#[test]
+fn exhaustion_initializes_the_fallback_but_break_keeps_the_selected_item() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/iterator-split-exit/o0.abc").as_slice(),
+        include_bytes!("fixtures/iterator-split-exit/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&iterator_split_exit&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js = r#"
+const vm=require('node:vm'), assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);
+    await m.link(()=>assert.fail());await m.evaluate();
+    const {choose}=m.namespace;
+    const marker={},hit={},fallback={},log=[];
+    function* items(fail=false) {
+        try {yield 1;yield hit;log.push('end')}
+        finally {log.push('close');if(fail)throw marker}
+    }
+    assert.deepEqual(choose(items(),x=>x===hit,fallback,false),[fallback,fallback]);
+    assert.deepEqual(log,[]);
+    assert.deepEqual(choose([],()=>true,fallback,true),[fallback,fallback]);
+    const miss=choose(items(),()=>false,fallback,true);
+    assert.equal(miss[0],fallback);assert.equal(miss[1],fallback);
+    const found=choose(items(),x=>x===hit,fallback,true);
+    assert.equal(found[0],hit);assert.equal(found[1],fallback);
+    assert.throws(()=>choose(items(true),x=>x===hit,fallback,true),e=>e===marker);
+    assert.deepEqual(log,['end','close','close','close']);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#
+            .replace("$SRC", &serde_json::to_string(&source).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &js])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn separate_break_and_done_edges_cannot_expose_the_iterator() {
+    let abc = Abc::parse(include_bytes!("fixtures/iterator-split-exit/o2.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#choose"))
+        .unwrap();
+    let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    for (pc, n, r) in [
+        (0xc6, 1, 0),
+        (0x94, 1, 0),
+        (0x98, 0, 1),
+        (0x9e, 0, 0xa2 - 0x9e),
+    ] {
+        let mut bad = code.clone();
+        bad.iter_mut().find(|i| i.offset == pc).unwrap().operands[n].value = r;
+        assert!(
+            abcde::decompile_decoded(&abc, method, &bad).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+}

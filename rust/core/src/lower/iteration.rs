@@ -110,6 +110,16 @@ impl Iterations {
                     blocks[start].statements.extend(copies);
                 }
             }
+            let broke =
+                (info.exit != info.break_exit).then(|| format!("__abc_break_{}", info.offsets[0]));
+            if let Some(name) = &broke {
+                blocks[start]
+                    .statements
+                    .push(Statement::synthetic(Stmt::Let {
+                        name: name.clone(),
+                        value: Some(Expr::Bool(false)),
+                    }));
+            }
             let updates = info.latches.iter().map(|&p| find(p)).collect::<Vec<_>>();
             let back_target = match blocks[end].end {
                 End::Goto(to) if updates.contains(&to) => to,
@@ -176,6 +186,12 @@ impl Iterations {
                                         value: super::reg(code, copy.source)?,
                                     },
                                 ));
+                            }
+                            if let Some(name) = &broke {
+                                block.statements.push(Statement::synthetic(Stmt::Assign {
+                                    target: Expr::name(name),
+                                    value: Expr::Bool(true),
+                                }));
                             }
                             block
                                 .statements
@@ -278,7 +294,17 @@ impl Iterations {
                     value: Expr::Bool(true),
                 },
             ));
-            blocks[start].end = End::Goto(exit);
+            blocks[start].end = if let Some(name) = broke {
+                let target = find(info.break_exit);
+                ensure!(
+                    target < blocks.len()
+                        && graph.blocks[target].instructions.start == info.break_exit,
+                    "iterator break CFG boundary mismatch"
+                );
+                End::Branch(Expr::name(name), target, exit)
+            } else {
+                End::Goto(exit)
+            };
             removed[start + 1..find(info.end)].fill(true);
         }
         ensure!(scoped.is_empty(), "unowned iteration declarations");
