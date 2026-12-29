@@ -169,37 +169,36 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             "newlexenv" | "newlexenvwithname" if environment.is_none() => {
                 environment = Some(i.operand(0)?);
             }
-            "ldai" | "ldundefined" => {
-                // A compiler may hoist a constant above enter. Preserve both
-                // the load and save. No observable operation is moved.
-                let store = prelude
-                    .next()
-                    .context("missing constant save before enter")?;
-                ensure!(
-                    store.name == "sta"
-                        && (0..i64::from(code.num_vregs)).contains(&store.operand(0)?)
-                        && store.operand(0)? != carrier,
-                    "pc 0x{:x}: invalid constant save before enter",
-                    store.offset
-                );
-            }
-            "lda" => {
-                let size = environment.context("async prelude requires a local environment")?;
-                let arg = i.operand(0)?;
-                ensure!(
-                    arg >= i64::from(code.num_vregs) + 2 && arg < register_limit,
-                    "pc 0x{:x}: expected this or explicit argument before enter",
-                    i.offset
-                );
-                let store = prelude.next().context("missing async prelude slot store")?;
-                ensure!(
-                    matches!(store.name.as_str(), "stlexvar" | "wide.stlexvar")
-                        && store.operand(0)? == 0
-                        && (0..size).contains(&store.operand(1)?)
-                        && stored.insert(store.operand(1)?),
-                    "pc 0x{:x}: expected a fresh local slot before enter",
-                    store.offset
-                );
+            "ldai" | "ldundefined" | "lda" => {
+                // Hoisted constants and parameters may initialize a fresh
+                // lexical slot. Only constants may also use a local save.
+                if i.name == "lda" {
+                    let arg = i.operand(0)?;
+                    ensure!(
+                        (i64::from(code.num_vregs) + 2..register_limit).contains(&arg),
+                        "pc 0x{:x}: expected this or explicit argument before enter",
+                        i.offset
+                    );
+                }
+                let store = prelude.next().context("missing async prelude store")?;
+                if store.name == "sta" && i.name != "lda" {
+                    ensure!(
+                        (0..i64::from(code.num_vregs)).contains(&store.operand(0)?)
+                            && store.operand(0)? != carrier,
+                        "pc 0x{:x}: invalid constant save before enter",
+                        store.offset
+                    );
+                } else {
+                    let size = environment.context("async prelude requires a local environment")?;
+                    ensure!(
+                        matches!(store.name.as_str(), "stlexvar" | "wide.stlexvar")
+                            && store.operand(0)? == 0
+                            && (0..size).contains(&store.operand(1)?)
+                            && stored.insert(store.operand(1)?),
+                        "pc 0x{:x}: expected a fresh local slot before enter",
+                        store.offset
+                    );
+                }
             }
             _ => anyhow::bail!("pc 0x{:x}: unsupported prelude {}", i.offset, i.name),
         }
@@ -332,8 +331,11 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 && result != carrier
                 && mode != carrier
                 && result != mode
-                && result >= 0
-                && result < i64::from(code.num_vregs)
+                // A fulfilled result is an ordinary committed store. O2
+                // can reuse a dead parameter, while implicit arguments
+                // and observable rejection scratch remain forbidden.
+                && ((0..i64::from(code.num_vregs)).contains(&result)
+                    || (i64::from(code.num_vregs)+3..register_limit).contains(&result))
                 && mode >= 0
                 && mode < i64::from(code.num_vregs)
                 && is_one(tail[8], instructions, &layout)?
