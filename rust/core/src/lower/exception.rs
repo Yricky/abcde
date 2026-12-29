@@ -47,7 +47,7 @@ pub(super) fn structure(
         // An empty catch may share a continuation with normal execution.
         // Keep the exceptional ACC assignment inside catch. The shared
         // continuation must discard the incoming value on both paths.
-        let shared = discards_accumulator(&original[handler]);
+        let shared = discards_accumulator(original, handler);
         ensure!(
             handler != 0 && (shared || original.iter().all(|b| !successors(b).contains(&handler))),
             "unsupported_exception_region: handler has ordinary entry"
@@ -400,21 +400,28 @@ pub(super) fn structure(
 /// A compiler copy can precede the first overwrite. Only permit scalar
 /// assignments that do not consume the incoming accumulator. A later throw
 /// replaces ACC with the new exception on the exceptional edge.
-fn discards_accumulator(block: &LoweredBlock) -> bool {
-    for statement in &block.statements {
-        match &statement.kind {
-            Stmt::Assign {
-                target: Expr::Name(name),
-                value,
-            } if !uses_acc(value) => {
-                if name == ACC {
-                    return true;
+fn discards_accumulator(blocks: &[LoweredBlock], mut at: usize) -> bool {
+    while let Some(block) = blocks.get(at) {
+        for statement in &block.statements {
+            match &statement.kind {
+                Stmt::Assign {
+                    target: Expr::Name(name),
+                    value,
+                } if !uses_acc(value) => {
+                    if name == ACC {
+                        return true;
+                    }
                 }
+                _ => return false,
             }
+        }
+        // A synthetic done block at the end of a projected loop body
+        // continues at the next test, which overwrites ACC before any read.
+        match block.end {
+            End::Return(None) | End::Done => return true,
+            End::Goto(to) if to > at => at = to,
             _ => return false,
         }
     }
-    // A synthetic done block at the end of a projected loop body
-    // continues at the next test, which overwrites ACC before any read.
-    matches!(block.end, End::Return(None) | End::Done)
+    false
 }

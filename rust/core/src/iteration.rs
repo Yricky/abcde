@@ -952,18 +952,15 @@ fn verify_loop(
             .collect(),
     };
     ensure!(
-        protected.regions.is_empty()
-            || (latches.is_empty()
-                && completions
-                    .iter()
-                    .all(|c| protected
-                        .regions
-                        .iter()
-                        .all(
-                            |r| (r.end <= ins[c.start].offset || r.start >= ins[c.end].offset)
-                                && (r.handler <= ins[c.start].offset
-                                    || r.handler >= ins[c.end].offset)
-                        ))),
+        completions
+            .iter()
+            .all(|c| protected
+                .regions
+                .iter()
+                .all(
+                    |r| (r.end <= ins[c.start].offset || r.start >= ins[c.end].offset)
+                        && (r.handler <= ins[c.start].offset || r.handler >= ins[c.end].offset)
+                )),
         "unsupported mixed iterator body completions"
     );
     ensure!(

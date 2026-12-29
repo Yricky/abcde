@@ -135,13 +135,25 @@ impl Iterations {
                 .collect();
             let latch = find(info.end - 1);
             let detached = latch > end && matches!(blocks[latch].end, End::Goto(to) if to == test);
+            // When the last handler starts on the original backedge, its
+            // exception origin must retain that PC. Keep a separate jump
+            // to the selected copy block instead of conflating it with the
+            // first update in bytecode order.
+            let stop = graph.blocks[end].offset;
+            let keep_back =
+                !updates.is_empty() && info.protected.regions.iter().any(|r| r.handler == stop);
+            let update_base = kept.len() + usize::from(keep_back);
+            let done = update_base + updates.len();
             let compact = |target: usize| -> Result<usize> {
+                if target == end && keep_back {
+                    return Ok(kept.len());
+                }
                 let target = if target == end { back_target } else { target };
                 if target == test || (detached && target == latch) {
-                    return Ok(kept.len() + updates.len());
+                    return Ok(done);
                 }
                 if let Some(i) = updates.iter().position(|&block| block == target) {
-                    return Ok(kept.len() + i);
+                    return Ok(update_base + i);
                 }
                 kept.binary_search(&target)
                     .ok()
@@ -173,7 +185,7 @@ impl Iterations {
                     }
                 } else {
                     match &block.end {
-                        End::Goto(to) if compact(*to)? == kept.len() + updates.len() => End::Done,
+                        End::Goto(to) if compact(*to)? == done => End::Done,
                         End::Goto(to) => End::Goto(compact(*to)?),
                         End::Branch(c, a, b) => End::Branch(c.clone(), compact(*a)?, compact(*b)?),
                         End::Throw(value) => End::Throw(value.clone()),
@@ -184,6 +196,13 @@ impl Iterations {
                     statements: std::mem::take(&mut block.statements),
                     end,
                     offset: block.offset,
+                });
+            }
+            if keep_back {
+                region.push(LoweredBlock {
+                    statements: vec![],
+                    end: End::Goto(compact(back_target)?),
+                    offset: stop,
                 });
             }
             for &id in &updates {
@@ -211,17 +230,25 @@ impl Iterations {
                         b.end = End::Goto(exit_id);
                     }
                 }
-                let stop = graph.blocks[end].offset;
                 region.push(LoweredBlock {
                     statements: vec![],
                     end: End::Done,
                     offset: stop,
                 });
-                let pcs = kept
+                // Latch blocks come from before step.value, but run after
+                // their own body path. They contain only local copies and
+                // jumps. Give them ordered projection keys outside all
+                // protected intervals, retaining the actual statement PCs.
+                let mut pcs = kept
                     .iter()
                     .map(|&id| graph.blocks[id].offset)
-                    .chain([stop])
                     .collect::<Vec<_>>();
+                for n in 0..=updates.len() + usize::from(keep_back) {
+                    pcs.push(
+                        stop.checked_add(u32::try_from(n)?)
+                            .context("iterator projection overflow")?,
+                    );
+                }
                 let sites = &graph.throw_sites;
                 let first_site = sites.partition_point(|site| site.origin_pc < pcs[0]);
                 let after = sites.partition_point(|site| site.origin_pc < stop);
