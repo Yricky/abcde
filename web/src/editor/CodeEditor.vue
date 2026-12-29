@@ -116,7 +116,7 @@ async function copy() {
             ? "{ }"
             : language === "plaintext"
               ? "TXT"
-              : "JS"
+              : language === "typescript" ? "TS" : "JS"
       }}</span
       ><span>{{ filename }}</span
       ><span class="read-only">只读</span>

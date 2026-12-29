@@ -102,7 +102,7 @@ watch(() => tab.section, () => load(), { immediate: true });
           :source="simplified ? data.simplified_source ?? data.text : data.text"
           :location="location"
           :language="data.language === 'json' ? 'json-preview' : data.language"
-          :filename="`${data.method.name}.${tab.section === 'asm' ? 'asm' : tab.section === 'debug' ? 'json' : 'js'}`"
+          :filename="`${data.method.name}.${tab.section === 'asm' ? 'asm' : tab.section === 'debug' ? 'json' : data.source_extension ?? 'js'}`"
           :model-key="
             JSON.stringify([
               tab.tab.workspace,

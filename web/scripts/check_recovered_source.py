@@ -4,6 +4,7 @@ Uses only repository fixtures. The child server must acquire its own port.
 No task is submitted to a previously running workspace.
 """
 import argparse
+import json
 from contextlib import contextmanager
 from pathlib import Path
 import re
@@ -183,6 +184,37 @@ def check(directory):
                 assert copy() == views["full"]
                 assert operations.count("module") == before + 1
                 print(f"PASS {fixture} source and clipboard match CLI across both switches")
+            lazy = ROOT / "rust/server-app/tests/fixtures/lazy-import.abc"
+            detail = json.loads(subprocess.run(
+                [cli, "inspect", lazy, "--filter", "#change"], check=True, capture_output=True, text=True,
+            ).stdout)["methods"][0]
+            methods = {
+                view: subprocess.run(
+                    [cli, "decompile", lazy, "--method", detail["offset"], "--format", "arkts", "--view", view],
+                    check=True, capture_output=True, text=True,
+                ).stdout.rstrip("\n")
+                for view in ("full", "simplified")
+            }
+            button("首页").click()
+            button("打开文件").click()
+            page.get_by_role("textbox", name="文件路径").fill(str(lazy))
+            button("打开路径").click()
+            pane.locator(".tree-row-leaf").filter(has_text="lazy_probe").first.click()
+            tab("结构信息").click()
+            pane.locator(".table-link").filter(has_text="#change").click()
+            tab("方法源码").click()
+            expect(mode).to_have_value("full")
+            expect(pane.locator(".editor-toolbar")).to_contain_text(detail["name"] + ".ts")
+            expect(pane.locator(".editor-footer")).to_contain_text("ArkTS")
+            assert copy() == methods["full"]
+            before = operations.count("method")
+            mode.select_option("simplified")
+            assert copy() == methods["simplified"]
+            assert "import lazy { update }" in methods["simplified"]
+            mode.select_option("full")
+            assert copy() == methods["full"]
+            assert operations.count("method") == before
+            print("PASS lazy method format, both views, cached switches and clipboard")
             assert not errors, errors
         finally:
             if browser.is_connected():

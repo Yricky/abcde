@@ -108,7 +108,10 @@ export type MethodDetail = {
   simplification_diagnostic: string | null;
   method: MethodBrief;
   text: string;
-  language: "javascript" | "plaintext" | "json";
+  language: "javascript" | "typescript" | "plaintext" | "json";
+  source_format: "esm" | "arkts" | null;
+  source_extension: "js" | "ts" | null;
+  source_validation: string | null;
   diagnostic: string | null;
   metadata: unknown;
 };

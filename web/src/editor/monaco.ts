@@ -6,6 +6,7 @@ import "monaco-editor/editor/contrib/clipboard/browser/clipboard";
 import "monaco-editor/editor/contrib/contextmenu/browser/contextmenu";
 import "monaco-editor/editor/contrib/hover/browser/hoverContribution";
 import "monaco-editor/languages/definitions/javascript/register";
+import "monaco-editor/languages/definitions/typescript/register";
 import "monaco-editor/codicon.css";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 

@@ -123,6 +123,7 @@ const methods = computed(() => {
           v-if="displayedSource != null"
           :key="`source:${record}`"
           :source="displayedSource"
+          :language="module.source_format === 'arkts' ? 'typescript' : 'javascript'"
           :filename="`${module.name}.${module.source_extension ?? 'mjs'}`"
           :model-key="
             JSON.stringify([tab.tab.workspace, tab.tab.entry, record, 'source'])

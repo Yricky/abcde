@@ -170,6 +170,32 @@ fn lazy_module_source_and_phase_metadata_are_returned_through_workspace() {
     assert_eq!(module["method_count"], 4);
     assert!(module["phase_table_offset"].as_u64().unwrap() > 0);
     assert_eq!(module["import_bindings"].as_array().unwrap().len(), 3);
+    let change = module["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"].as_str().unwrap().ends_with("#change"))
+        .unwrap();
+    let method = success(
+        &workspace,
+        json!({"operation":"method","session":opened["id"],"method":change["id"],"view":"source"}),
+    );
+    assert_eq!(method["source_format"], "arkts");
+    assert_eq!(method["source_extension"], "ts");
+    assert_eq!(method["language"], "typescript");
+    assert_eq!(
+        method["source_validation"],
+        "oxc_projection_ark_imports_unchecked"
+    );
+    assert!(
+        method["text"]
+            .as_str()
+            .unwrap()
+            .contains("update as __abc_import_")
+    );
+    let readable = method["simplified_source"].as_str().unwrap();
+    assert!(readable.contains("import lazy { update }") && readable.contains("return value;"));
+    assert!(method["simplification_diagnostic"].is_null());
     workspace.shutdown();
 }
 
@@ -584,11 +610,14 @@ fn only_method_source_view_computes_both_variants() {
                     .contains("Reflect[\"apply\"]"),
                 "{result}"
             );
+            assert_eq!(result["source_extension"], "js");
+            assert_eq!(result["language"], "javascript");
             let simplified = result["simplified_source"].as_str().unwrap();
             assert!(simplified.contains(".method("), "{simplified}");
             abcde::emit::validate(simplified).unwrap();
         } else {
             assert!(result["simplified_source"].is_null());
+            assert!(result["source_format"].is_null() && result["source_extension"].is_null());
         }
     }
     workspace.shutdown();

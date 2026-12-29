@@ -709,6 +709,7 @@ impl State {
                 }
                 let mut text = String::new();
                 let mut language = "plaintext";
+                let mut source_format = None;
                 let mut diagnostic = None;
                 let mut simplified_source = None;
                 let mut simplification_diagnostic = None;
@@ -742,8 +743,17 @@ impl State {
                         }
                         "source" => {
                             language = "javascript";
-                            match abcde::decompile(abc, method, isa) {
+                            let recovered =
+                                abcde::recover_method(abc, method, isa).and_then(|lowered| {
+                                    let format = lowered.method_format();
+                                    lowered.into_method(format)
+                                });
+                            match recovered {
                                 Ok(value) => {
+                                    source_format = Some(value.format);
+                                    if value.format == abcde::MethodFormat::ArkTs {
+                                        language = "typescript";
+                                    }
                                     match value.simplified_source() {
                                         Ok(source) => simplified_source = Some(source),
                                         Err(error) => {
@@ -764,7 +774,10 @@ impl State {
                     }
                 }
                 Ok(
-                    json!({"method":brief(method),"text":text,"language":language,"diagnostic":diagnostic,"metadata":metadata,"simplified_source":simplified_source,"simplification_diagnostic":simplification_diagnostic}),
+                    json!({"method":brief(method),"text":text,"language":language,"source_format":source_format.map(abcde::MethodFormat::name),
+                        "source_extension":source_format.map(abcde::MethodFormat::extension),
+                        "source_validation":source_format.map(abcde::MethodFormat::validation),
+                        "diagnostic":diagnostic,"metadata":metadata,"simplified_source":simplified_source,"simplification_diagnostic":simplification_diagnostic}),
                 )
             }
             "search" => {
