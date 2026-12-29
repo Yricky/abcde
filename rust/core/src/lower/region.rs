@@ -133,7 +133,7 @@ fn shared_tails(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
     Some(body)
 }
 
-/// Contract innermost single-entry loops with a single normal exit. Within
+/// Contract innermost single-entry loops with at most one normal exit. Within
 /// each iteration a backedge is the virtual end of the body, and an exit is
 /// a native break. A return or throw already has the correct completion.
 /// This runs after region ownership and throw dispatch have been checked.
@@ -159,32 +159,69 @@ fn loops(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
         else {
             return forward(&blocks);
         };
-        let last = blocks
+        let mut last = blocks
             .iter()
             .rposition(|b| targets(&b.end).any(|to| to == head))?;
-        let size = last + 1 - head;
-        let mut exits = std::collections::BTreeSet::new();
-        for (i, b) in blocks.iter().enumerate() {
-            let inside = (head..=last).contains(&i);
-            if inside && matches!(b.end, End::Done) {
-                exits.insert(n);
-            }
-            for to in targets(&b.end) {
-                if inside {
-                    if to < head || to > last {
+        let mut exit = None;
+        for _ in 0..=n - head {
+            let mut exits = std::collections::BTreeSet::new();
+            for (i, b) in blocks.iter().enumerate() {
+                let inside = (head..=last).contains(&i);
+                if inside && matches!(b.end, End::Done) {
+                    exits.insert(n);
+                }
+                for to in targets(&b.end) {
+                    if !inside {
+                        if head < to && to <= last {
+                            return None;
+                        }
+                    } else if to < head || to > n {
+                        return None;
+                    } else if to > last {
                         exits.insert(to);
                     } else if to != head && to <= i {
                         return None;
                     }
-                } else if head < to && to <= last {
-                    return None;
+                }
+            }
+            match exits.len() {
+                // A loop with no normal successor may still leave via a
+                // handler. Require a multi-block body. A throwing opcode
+                // splitting its empty jump into a separate block does not
+                // establish a second executable block.
+                0 if last + 1 == n
+                    && blocks[head..=last]
+                        .iter()
+                        .filter(|b| !b.statements.is_empty() || matches!(b.end, End::Branch(..)))
+                        .nth(1)
+                        .is_some() =>
+                {
+                    exit = Some(n);
+                    break;
+                }
+                1 => {
+                    exit = exits.first().copied();
+                    break;
+                }
+                _ => {
+                    // O2 places the result moves of individual exit arms
+                    // immediately after the last backedge. Grow the loop
+                    // through those blocks, then repeat all entry and edge
+                    // checks. Never absorb an unrelated following arm.
+                    if exits.first().copied() != Some(last + 1)
+                        || !matches!(blocks.get(last + 1)?.end, End::Goto(to) if to > last + 1)
+                    {
+                        return None;
+                    }
+                    last += 1;
                 }
             }
         }
-        let exit = *exits.first()?;
-        if exits.len() != 1 || exit <= last || exit > n {
+        let exit = exit?;
+        if exit <= last {
             return None;
         }
+        let size = last + 1 - head;
         let local = |to| {
             if to == head {
                 size + 1
@@ -261,9 +298,22 @@ mod tests {
     }
 
     #[test]
-    fn loops_require_one_entry_and_one_normal_exit() {
+    fn loops_require_one_entry_and_a_unique_normal_continuation() {
         let branch = |a, b| End::Branch(Expr::name("flag"), a, b);
         assert!(check(vec![End::Goto(0)]).is_none());
+        assert!(check(vec![End::Goto(1), End::Goto(0)]).is_none());
+        // A result move cannot be pulled into a loop when another arm
+        // reaches that same move from outside.
+        assert!(
+            check(vec![
+                branch(1, 3),
+                branch(2, 3),
+                branch(1, 4),
+                End::Goto(4),
+                End::Return(None)
+            ])
+            .is_none()
+        );
         assert!(
             check(vec![
                 branch(1, 2),

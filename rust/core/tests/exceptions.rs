@@ -479,3 +479,79 @@ for(const stop of [1,270,271,540,541]){
 }"#,
     );
 }
+
+#[test]
+fn a_protected_cycle_with_an_exception_only_exit_has_no_normal_fallthrough() {
+    // Initial prefix, then two calls per iteration. The exception is the
+    // only exit and must retain its identity at either call.
+    let result = recover(
+        &[0, 96, 3, 41, 0, 96, 3, 41, 0, 77, 248, 100],
+        0,
+        1,
+        &[],
+        &[(0, 9, 0, 11, 0)],
+    )
+    .unwrap();
+    execute(
+        &result,
+        r#"
+for (const limit of [1,2,5,6]) {
+    const marker={};let n=0;
+    assert.equal($FN(()=>{if (++n===limit)throw marker}),marker);
+    assert.equal(n,limit);
+}"#,
+    );
+    assert_eq!(
+        result.lowered.exception_origins[0].throw_offsets,
+        vec![3, 7]
+    );
+}
+
+#[test]
+fn individual_loop_exits_apply_only_their_own_copies() {
+    use abcde::{
+        analysis::Index,
+        module::{self, ModuleFormat},
+    };
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/protected-loop-exits/o0.abc").as_slice(),
+        include_bytes!("fixtures/protected-loop-exits/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&protected_loop_exits&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for src in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js = r#"
+const assert=require('node:assert/strict'),vm=require('node:vm');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);
+    await m.link(()=>assert.fail());await m.evaluate();
+    const {select,consume}=m.namespace;
+    const marker={},fallback={};let n=0;
+    const [count,error]=consume({next(){if(++n===7)throw marker;return {ok:n%2}}});
+    assert.equal(count,3);assert.equal(error,marker);
+    function items(){let i=0;return {more(){return i<4},read(){return ++i}}}
+    assert.deepEqual(select(items(),i=>i===3,fallback),[3,fallback]);
+    assert.deepEqual(select(items(),()=>false,fallback),[fallback,fallback]);
+    assert.equal(select(items(),()=>{throw marker},fallback),marker);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#
+            .replace("$SRC", &serde_json::to_string(&src).unwrap());
+            let out = std::process::Command::new(
+                std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
+            )
+            .args(["--experimental-vm-modules", "-e", &js])
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{src}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
