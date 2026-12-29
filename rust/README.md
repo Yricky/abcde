@@ -46,7 +46,7 @@ HAP / ABC
 
 `method-ir`、`module-ir` 和 `context-ir` 可以直接导出分析结果。单方法和模块恢复都不需要预先建立全包索引。只有使用 `context-ir` 时需要选定创建路径。控制流图和分析表从当前快照派生，变更 IR 后重新分析。完整与简化两条输出路径都从 IR 直接构造 Oxc AST，生成后才重新解析以校验语法和作用域。Ark 特有语法另用本地 es2abc 回编译检查。
 
-最近一次全量验证见 [P0 模块恢复结果](#p0-模块恢复结果)和[双包回归结果](#2026-12-29-batch-8-共享类方法与静态字段)。[源码 IR 与数据流分析](#源码-ir-与数据流分析)介绍独立查询接口。
+最近一次全量验证见 [P0 模块恢复结果](#p0-模块恢复结果)和[双包回归结果](#2026-12-29-batch-9-懒加载方法和转导出)。[源码 IR 与数据流分析](#源码-ir-与数据流分析)介绍独立查询接口。
 
 ## 使用
 
@@ -75,6 +75,11 @@ rust/target/release/abcde decompile sample.hap --entry ets/modules.abc \
 # 含恢复出的 import 时使用模块文件；需原始依赖或提供对应 loader
 rust/target/release/abcde decompile sample.hap --entry ets/modules.abc \
   --method 0x39bb79 --out method.mjs --ir method-with-imports.ir.json
+
+# 单方法保留 import lazy，输出 ArkTS 片段
+rust/target/release/abcde decompile rust/server-app/tests/fixtures/lazy-import.abc \
+  --method 0x130 --format arkts --view simplified --out change.ts
+rust/target/release/abcde scan sample.hap --format arkts --out /tmp/ark-method-report
 
 # 按完整 record 名恢复模块初始化、共享绑定与导出
 rust/target/release/abcde module sample.hap --entry ets/modules.abc \
@@ -180,7 +185,7 @@ CommonJS 恢复会核验入口的标记、参数个数、\`Reflect.apply\` 调�
 
 普通 `callruntime.ldlazymodulevar` / `callruntime.wideldlazymodulevar` 按 regular import 槽位恢复为显式 `LazyImportRead`，保留活绑定、重复读取及结果未使用的读取；操作属于 `MayThrow`，异常状态使用原始指令前状态。读取和 Hole 检查之间只允许无副作用的复制。若 catch 读取了中间写入的寄存器，必须证明该复制在每条到达路径上都保持原值，且异常分派相同。子函数、类方法和已支持的 async 函数共用同一导入绑定。
 
-`--format esm` 是默认格式，继续输出普通 `.mjs` 并拒绝模块自身的 lazy 请求。`--format arkts` 使用 `decompile_with_format(..., ModuleFormat::ArkTs)`，输出 `recovered_arkts_module` / `.ts`，按请求顺序生成 `import lazy`，保留未读取的 lazy 绑定且不为 lazy 请求生成 eager bare import。导入声明由 AST 按语句装配。Oxc 验证普通导入投影，sidecar 明确标记 `oxc_projection_ark_imports_unchecked`，完整 Ark 语法另外由 es2abc 验证。服务端为包含 lazy 请求、并发函数或已解析 Sendable 类的模块选择 Ark 输出。页面显示对应扩展名和请求阶段。验证过的 Sendable 类成员可读取 eager 和 lazy 外部绑定。lazy namespace、lazy 间接导出、lazy star export、Sendable async 和类型恢复仍未支持。
+`--format esm` 是默认格式，继续输出普通 `.mjs` 并拒绝模块自身的 lazy 请求。`--format arkts` 使用 `decompile_with_format(..., ModuleFormat::ArkTs)`，输出 `recovered_arkts_module` / `.ts`，按请求顺序生成 `import lazy`，保留未读取的 lazy 绑定且不为 lazy 请求生成 eager bare import。导入声明由 AST 按语句装配。Oxc 验证普通导入投影，sidecar 明确标记 `oxc_projection_ark_imports_unchecked`，完整 Ark 语法另外由 es2abc 验证。服务端为包含 lazy 请求、并发函数或已解析 Sendable 类的模块选择 Ark 输出。页面显示对应扩展名和请求阶段。验证过的 Sendable 类成员可读取 eager 和 lazy 外部绑定。懒加载间接导出只复用同一请求索引下同名的导入绑定。直接生成 `export ... from` 会新增立即加载的请求。仍拒绝懒加载命名空间、缺少对应绑定的间接导出和懒加载星号导出。
 
 属性定义覆盖 `definepropertybyname`、`definefieldbyname`、`callruntime.definefieldbyvalue/index`，保留 own data property 的属性、ACC 和异常行为。`stownbyname/value/index` 及已有 wide 形式跟踪未逃逸的新对象和数组。当别名、捕获和隐式参数区间均能证明分配对象保持私有时，可跨越无关调用、构造、强制转换和前向分支合流。支持 `[{ routeName, builder }]` 等嵌套初始化。对象逃逸时撤销其全部别名的证明。未知 receiver、访问器、计算键和不明确的合流继续保守处理。新建类及 prototype 作为同一身份族跟踪，接受可证明兼容的数据属性写入，保留不可枚举属性。特殊键、已有 accessor 和未知 receiver 继续拒绝。
 
@@ -648,6 +653,24 @@ cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli \
 `module_roundtrip` 对成功恢复的每个模块分别生成完整和简化 ArkTS 或 CommonJS，使用本地编译器的 API 18、O2 设置，逐个编译并重新解析。它比较请求顺序和阶段、导入集合、导出别名分组、间接与星号导出、并发函数的同步或异步类型与依赖集合、Sendable 成员及共享读取来源。只改变静态读取指令次数的记录单独计数。每个任务使用独立临时目录，输出仅包含记录摘要、模式、差异类别及汇总统计。此检查不执行产物。
 
 ### P0 模块恢复结果
+
+#### 2026-12-29 Batch 9 懒加载方法和转导出
+
+单方法的 `decompile` 和 `scan` 命令默认保留 ESM 校验。指定 `--format arkts` 后，方法片段按原始请求顺序输出所引用的依赖。前端按方法实际使用的导入阶段选择格式。带懒加载的片段使用 `.ts` 和 ArkTS 标记，可切换完整、简化视图。方法片段缺少完整模块的初始化和仅有副作用的依赖，不能用于替代模块覆盖率。
+
+| 样本 | ESM 方法 | ArkTS 方法 / 总方法 | 懒加载方法增量 | 模块 / 总记录 | 模块增量 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原样本 | 182,816 | 233,136 / 431,549 | 50,320 | 23,765 / 24,039（98.86%） | 11 |
+| 第二份样本 | 216,760 | 264,445 / 541,169 | 47,685 | 29,197 / 29,874（97.73%） | 16 |
+
+逐方法核对，原先成功项均保留，新增项全部来自 `unsupported_lazy_module_requests`。所有新增方法都通过数据流分析，196,010 份双视图源码都经 es2abc 编译和重新解析。依赖、加载阶段和懒加载读取目标集合保持一致。仅静态读取次数有变化的方法数，在完整和简化视图中分别为原样本 1,688 和 102，第二份样本 1,447 和 135。静态次数不能直接推断运行时读取次数。
+
+```sh
+cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli \
+  --example lazy_method_roundtrip -- sample.hap /path/to/es2abc
+```
+
+`8b9e081` 相对 `2de9e16` 新增的 27 个模块均完成双视图回编译和结构核对。保留模块两种视图的源码哈希均未变化。工作区 663 项测试、每份样本各 5 项附加检查和浏览器回归通过。使用前端打开第二份 HAP，校验 ABC 并抽查同一模块及其懒加载方法，双视图复制内容与 CLI 一致。未执行包内代码。
 
 #### 2026-12-29 Batch 8 共享类方法与静态字段
 
