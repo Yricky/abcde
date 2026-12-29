@@ -16,6 +16,8 @@ OpenHarmony 方舟字节码（ABC / HAP）解析、反汇编与源码恢复工�
 | `packages/abcdecoder`（npm 包 `abcdecoder`） | 同构 TypeScript/WASM SDK。只导出核心接口 **`Abcdecoder`**（WASM 解析与查询本身 + JS/TS 层包装）和 `createAbcdecoder` 工厂，不含文件选择/路径打开等平台能力。Node 下跑在 `worker_threads`，浏览器下经 `"browser"` 条件导出跑在 Web Worker；支持双格式（ESM/CJS）与自包含 `.d.ts`/`.d.cts`。 |
 | `web/` | Vue 3 + Monaco 纯前端 WASM 项目（唯一构建 `web/dist`）。通过 `link:../packages/abcdecoder` 依赖 `abcdecoder` 库；启动时在页面模块执行前把核心实例挂到 **`window._abcde`**，平台能力（`<input type="file">` 选文件、Blob URL 预览）放在独立平台模块中，不挂在 `window._abcde` 上。 |
 
+前端 HAP 工作台同时提供：Config JSON 的 Monaco 语法高亮与左右面板分隔条拖动调宽，以及「签名信息」页的 **HAP 包完整性 + CMS 签名 + X.509 证书链 + Profile 离线密码学验签与绑定一致性**（核心逻辑在 `rust/core/src/hap/verify.rs`，纯 Rust 实现，同时运行于浏览器 WASM 与 Node Worker WASM；离线信任边界在页面中如实标注）。
+
 详细使用与验证边界见：
 - [Rust 核心与 CLI 文档](rust/README.md)
 - [`abcdecoder` npm 包文档](packages/abcdecoder/README.md)

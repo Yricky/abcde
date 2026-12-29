@@ -2,6 +2,7 @@
 mod ber;
 mod config;
 mod sign;
+mod verify;
 use crate::source::{ReadError, Source, check_range};
 pub use config::*;
 use serde::Serialize;
@@ -10,6 +11,7 @@ use std::{
     fmt,
     io::{Read, Write},
 };
+pub use verify::*;
 
 pub const ENTRY_RES_INDEX: &str = "resources.index";
 pub const ENTRY_MODULE_JSON: &str = "module.json";

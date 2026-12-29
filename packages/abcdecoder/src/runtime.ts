@@ -429,8 +429,12 @@ export class SessionRuntime {
     const sessionValue = args.session;
     const session =
       typeof sessionValue === "string" && sessionValue ? sessionValue : undefined;
+    const request: Record<string, unknown> = { operation, ...args };
+    if (operation === "hap" && request.now_unix === undefined) {
+      request.now_unix = Math.floor(Date.now() / 1000);
+    }
     return this.runJob<T>(
-      { kind: "call", request: { operation, ...args }, session },
+      { kind: "call", request, session },
       options,
     );
   }

@@ -19,9 +19,11 @@ cargo build --release --locked --manifest-path rust/Cargo.toml -p abcde-cli
 rust/target/release/abcde --help
 ```
 
-会话查询 JSON 接口（`session`/`wasm-app`）与 CLI 共享同一核心恢复引擎；字符串搜索对无法解码的方法/引用保留有界诊断并明确标注结果不完整，继续返回可读取的匹配项；不将无效 UTF-16 静默替换成源码。`check_code_sign` 仍明确未实现。
+会话查询 JSON 接口（`session`/`wasm-app`）与 CLI 共享同一核心恢复引擎；字符串搜索对无法解码的方法/引用保留有界诊断并明确标注结果不完整，继续返回可读取的匹配项；不将无效 UTF-16 静默替换成源码。
 
-RestoolV2 当前明确支持 `6.1.0.003`，其他 V2 版本明确拒绝。V2 元数据索引采用 128 MiB 保守分配预算，单项及变体/name 查询采用 64 MiB 结果预算；超限返回明确错误。它与 Kotlin 旧布局使用不同解码器，名称和值按范围读取；真实样本全部 17,613 个 ID、203,249 个变体与独立布局读取程序逐项摘要一致。新增 ABC 结构查询位于 `core/src/browse/`，包括 header/index/foreign、注解/proto、literal/debug/LNP、反汇编展示、范围遍历和流式 Adler-32 校验。接口与验证边界见 API 对齐清单。
+HAP 离线密码学验签在 `rust/core/src/hap/verify.rs` 实现（纯 Rust ECDSA P-256/P-384 与基于 `num-bigint` 模幂的 RSA PKCS#1 v1.5 / RSA-PSS，不依赖 OpenSSL / WASI / `getrandom`，可编译到 `wasm32-unknown-unknown`）。`session` 的 `hap` 查询返回 `verification` 结构，包含：
+
+- **HAP 包完整性摘要**：按 OpenHarmony 官方 `security_appverify` 规则计算 1 MiB 分块摘要（二级块前缀 `0xA5` + LE32 长度，一级块前缀 `0x5A` + LE32 总块数；三段区间分别为条目数据区 `内部回归记录。
 
 ```text
 HAP / ABC

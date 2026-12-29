@@ -115,13 +115,112 @@ export type MethodDetail = {
   diagnostic: string | null;
   metadata: unknown;
 };
+export type CheckStatus =
+  | "verified"
+  | "failed"
+  | "partial"
+  | "unsigned"
+  | "unsupported"
+  | "not_applicable";
+
+export type CertChainNode = {
+  subject: string;
+  issuer: string;
+  serial_number_hex: string;
+  not_before_unix: number;
+  not_after_unix: number;
+  valid_at_reference_time: boolean;
+  is_ca: boolean;
+  signature_verified_by_issuer: boolean | null;
+};
+
+export type SignerVerification = {
+  status: CheckStatus;
+  subject: string;
+  serial_number_hex: string;
+  key_type: string;
+  digest_algorithm: string;
+  signature_oid: string;
+  signature_valid: boolean;
+  message_digest_matched: boolean | null;
+  content_type_matched: boolean | null;
+  detail: string | null;
+  chain: CertChainNode[];
+  chain_links_valid: boolean;
+  chain_valid_at_reference_time: boolean;
+  chain_ends_at_self_signed_root: boolean;
+  top_issuer: string;
+  top_fingerprint_sha256: string;
+  root_trust: string;
+  signing_time_unix: number | null;
+  reference_time_unix: number;
+};
+
+export type CmsVerification = {
+  status: CheckStatus;
+  signer_count: number;
+  signers: SignerVerification[];
+  detail: string | null;
+};
+
+export type PackageIntegrity = {
+  status: CheckStatus;
+  digest_algorithm: string;
+  expected_digest_hex: string;
+  computed_digest_hex: string | null;
+  chunk_count: number;
+  digest_format: string;
+  detail: string | null;
+};
+
+export type ProfileFields = {
+  profile_type: string;
+  distribution_type: string | null;
+  bundle_name: string | null;
+  /** Profile JSON `version-code` is the Profile format schema version (1 or 2). */
+  profile_spec_version: number | null;
+  version_name: string | null;
+  apl: string | null;
+  not_before_unix: number | null;
+  not_after_unix: number | null;
+  valid_at_reference_time: boolean | null;
+};
+
+export type ProfileConsistency = {
+  bundle_name_matches_hap: boolean | null;
+  wildcard_bundle_name: boolean;
+  certificate_matches_signer: boolean | null;
+  public_key_matches_signer: boolean | null;
+};
+
+export type ProfileVerification = {
+  status: CheckStatus;
+  encoding: string;
+  cms_signature: CmsVerification | null;
+  fields: ProfileFields | null;
+  consistency: ProfileConsistency | null;
+  detail: string | null;
+};
+
+export type HapVerification = {
+  status: CheckStatus;
+  checked_at_unix: number;
+  package_integrity: PackageIntegrity | null;
+  hap_signature: CmsVerification | null;
+  profile: ProfileVerification | null;
+  summary_text: string;
+  trust_scope_notes: string[];
+};
+
 export type HapDetail = {
   entry_count: number;
   config: unknown | null;
-  profile: unknown | null;
+  profile: { encoding: string; text: string } | null;
   certificates: unknown[];
   sign_blocks: unknown | null;
-  code_sign: "unimplemented";
+  /** fs-verity 代码页签名块占位；HAP/Profile/证书离线验签结论见 verification。 */
+  code_sign: string;
+  verification: HapVerification;
 };
 export type AbcDetail = {
   version: number[];

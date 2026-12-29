@@ -1,4 +1,4 @@
-//! HAP signing metadata inspection. These functions do not verify signatures or trust.
+//! HAP signing metadata parsing. Cryptographic verification lives in `super::verify`.
 use super::{
     ByteRange, EndOfCentralDirectory, HapError, MAX_METADATA_BYTES, invalid, u32le, u64le,
 };
@@ -146,6 +146,8 @@ impl HapSignBlocks {
         self.block(PROFILE_BLOCK_ID)
     }
     pub fn check_code_sign(&self) -> CodeSignStatus {
+        // fs-verity code-sign page Merkle block (HAP-08) remains a separate capability.
+        // HAP package integrity, CMS signatures and Profile verification use `verify_hap`.
         CodeSignStatus::Unimplemented
     }
     pub fn profile_content(&self, source: &Source) -> Result<Option<ProfileContent>, HapError> {
@@ -177,7 +179,7 @@ fn signed_data_der(bytes: &[u8]) -> Result<SignedData, HapError> {
         .decode_as::<SignedData>()
         .map_err(|e| HapError::Cms(format!("SignedData DER: {e}")))
 }
-fn signed_data(bytes: &[u8]) -> Result<(SignedData, ProfileEncoding), HapError> {
+pub(crate) fn signed_data(bytes: &[u8]) -> Result<(SignedData, ProfileEncoding), HapError> {
     if bytes.len() as u64 > MAX_METADATA_BYTES {
         return Err(HapError::Limit("CMS payload exceeds 64 MiB".into()));
     }

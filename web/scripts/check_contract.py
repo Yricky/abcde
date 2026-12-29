@@ -114,7 +114,20 @@ def main():
             closed.append(request['session'])
             return None
         if op == 'hap':
-            return dict(entry_count=len(entries), config={'app': {'bundleName': 'contract.test'}}, profile=None, certificates=[], sign_blocks=None, code_sign='unimplemented')
+            verification = dict(
+                status='verified', checked_at_unix=1800000000,
+                summary_text='HAP 包完整性、CMS 签名、证书链签名/有效期以及 Profile 验签与一致性均通过（mock）',
+                trust_scope_notes=['mock 离线验签范围说明'],
+                package_integrity=dict(status='verified', digest_algorithm='SHA-256', expected_digest_hex='ab'*32, computed_digest_hex='ab'*32, chunk_count=3, digest_format='hap_digest_block', detail=None),
+                hap_signature=dict(status='verified', signer_count=1, detail=None, signers=[dict(
+                    status='verified', subject='CN=Mock Signer', serial_number_hex='01', key_type='ECDSA', digest_algorithm='SHA-256',
+                    signature_oid='1.2.840.10045.4.3.2', signature_valid=True, message_digest_matched=True, content_type_matched=True, detail=None,
+                    chain=[dict(subject='CN=Mock Signer', issuer='CN=Mock Root', serial_number_hex='01', not_before_unix=1, not_after_unix=9999999999, valid_at_reference_time=True, is_ca=False, signature_verified_by_issuer=True)],
+                    chain_links_valid=True, chain_valid_at_reference_time=True, chain_ends_at_self_signed_root=False, top_issuer='CN=Mock Root', top_fingerprint_sha256='cd'*32, root_trust='external_root_issuer_not_in_package', signing_time_unix=1800000000, reference_time_unix=1800000000
+                )]),
+                profile=dict(status='verified', encoding='cms_der', cms_signature=None, fields=dict(profile_type='release', distribution_type='enterprise', bundle_name='contract.test', version_name='1.0', apl='normal', profile_spec_version=2, not_before_unix=1, not_after_unix=9999999999, valid_at_reference_time=True), consistency=dict(bundle_name_matches_hap=True, wildcard_bundle_name=False, certificate_matches_signer=True, public_key_matches_signer=True), detail=None),
+            )
+            return dict(entry_count=len(entries), config={'app': {'bundleName': 'contract.test'}}, profile=None, certificates=[], sign_blocks=None, code_sign='unimplemented', verification=verification)
         if op == 'entries':
             return listing([item for item in entries if request.get('query', '') in item['name']])
         if op == 'modules':
@@ -200,33 +213,35 @@ def main():
         def button(name):return view.get_by_role('button',name=name,exact=True)
         def tab(name):return view.get_by_role('tab',name=name,exact=True)
         def open_local(name):
-            button('首页').click();button('打开文件').click()
-            view.locator('input[type="file"][aria-label="本地文件"]').set_input_files(
-                {'name': name, 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'}
-            )
-            button('打开本地文件').click()
+            button('首页').click()
+            with view.expect_file_chooser() as fc_info:
+                button('打开文件').click()
+            fc_info.value.set_files({'name': name, 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'})
         try:
             view.goto(args.url)
             expect(button('打开文件')).to_be_visible()
             # Bootstrap must have reused the pre-injected mock instance without replacing it.
             assert view.evaluate('window._abcde === window.__injectedMock && window._abcde.__isContractMock === true')
             expect(view.locator('.app-header,.activity-rail,.navigator,.app-status')).to_have_count(0)
-            button('打开文件').click()
-            expect(view.get_by_role('dialog')).to_be_visible()
-            expect(view.locator('input[type="file"][aria-label="本地文件"]')).to_be_visible()
+            with view.expect_file_chooser() as fc_info:
+                button('打开文件').click()
+            expect(view.get_by_role('dialog')).to_have_count(0)
             expect(view.get_by_role('textbox',name='文件路径')).to_have_count(0)
             expect(button('系统文件选择')).to_have_count(0)
             assert not requests
-            view.keyboard.press('Escape')
-            open_local('bad.abc')
-            expect(view.get_by_role('alert')).to_contain_text('unsupported_version')
-            view.keyboard.press('Escape')
+            fc_info.value.set_files({'name': 'bad.abc', 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'})
+            expect(view.locator('.home-view').get_by_role('alert')).to_contain_text('unsupported_version')
+            expect(view.get_by_role('dialog')).to_have_count(0)
             open_local('package.hap')
             expect(view.get_by_role('tree',name='HAP 包文件')).to_be_visible()
             expect(view.get_by_text(re.compile(r'101 / 101 个文件'))).to_be_visible()
             view.get_by_role('treeitem',name='assets',exact=True).click()
             expect(view.get_by_text(re.compile(r'101 / 101 个文件'))).to_be_visible()
-            button('签名信息').click();expect(view.get_by_text('验签未实现',exact=True)).to_be_visible();button('包文件').click()
+            button('签名信息').click()
+            expect(view.locator('.signature-page .overall-status')).to_contain_text('验签通过')
+            expect(view.locator('.signature-page')).to_contain_text('HAP 包完整性摘要')
+            expect(view.get_by_text('验签未实现',exact=True)).to_have_count(0)
+            button('包文件').click()
             view.get_by_role('textbox',name='筛选包文件').fill('modules')
             view.locator('.hap-file-tree .tree-row-leaf').filter(has_text='modules.abc').first.click()
             expect(view.get_by_role('tree',name='ABC 模块树')).to_be_visible()
@@ -235,6 +250,10 @@ def main():
             pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record0$')).first.click()
             expect(pane.locator('.view-lines')).to_contain_text('actual = 42')
             mode=pane.get_by_role('combobox',name='源码显示')
+            expect(pane.locator('.view-tabs').get_by_role('combobox',name='源码显示')).to_be_visible()
+            expect(pane.locator('details.source-diagnostic')).to_have_count(0)
+            expect(pane.locator('.module-source-mode')).to_have_count(0)
+            expect(pane.locator('.view-tabs + .source-layout')).to_have_count(1)
             expect(mode).to_have_value('full')
             expect(mode.locator('option')).to_have_text(['完整源码','简化源码'])
             expect(pane.locator('.view-lines')).to_contain_text('__temporary')
@@ -260,7 +279,12 @@ def main():
             expect(pane.locator('.view-lines')).to_contain_text('actual = 42')
             assert pane.locator('.monaco-editor').bounding_box()['width']>0
             assert len(requests)==before,(before,len(requests),requests[before:])
-            view.get_by_text('恢复诊断',exact=True).click();expect(pane.locator('.source-diagnostic')).to_contain_text('intrinsic assumptions')
+            pane.get_by_role('button',name='恢复诊断',exact=True).click()
+            popup=pane.get_by_role('dialog',name='恢复诊断详情')
+            expect(popup).to_be_visible();expect(popup).to_contain_text('intrinsic assumptions')
+            view.screenshot(path=str(out/'module-diagnostic-popup.png'))
+            view.keyboard.press('Escape')
+            expect(pane.get_by_role('dialog',name='恢复诊断详情')).to_have_count(0)
             expect(view.locator('.document-tab.active')).to_have_css('height','28px')
             tab('结构信息').click()
             shared=pane.locator('.shared-class')
@@ -328,8 +352,11 @@ def main():
             expect(mode.locator('option[value=simplified]')).to_have_js_property('disabled',True)
             expect(pane.locator('.view-lines')).to_contain_text('__temporary')
             expect(pane.locator('.status-label')).to_have_text('恢复完成')
-            view.get_by_text('简化诊断',exact=True).click()
-            expect(pane.locator('.source-diagnostic').filter(has_text='简化诊断')).to_contain_text('simplification failed')
+            pane.get_by_role('button',name='恢复诊断',exact=True).click()
+            popup2=pane.get_by_role('dialog',name='恢复诊断详情')
+            expect(popup2).to_contain_text('simplification failed')
+            popup2.get_by_role('button',name='关闭诊断弹窗').click()
+            expect(pane.get_by_role('dialog',name='恢复诊断详情')).to_have_count(0)
             tab('ets/modules.abc').click();view.get_by_role('textbox',name='筛选模块').fill('Record3')
             pane.locator('.tree-row-leaf').filter(has_text=re.compile(r'^Record3$')).click()
             expect(tab('Record3.ts')).to_have_attribute('aria-selected','true')
@@ -366,12 +393,10 @@ def main():
             changed=True
             tab('结构信息').click();pane.locator('.table-link').filter(has_text='render').click();expect(view.get_by_text('文件已经发生变化',exact=True)).to_be_visible();expect(pane.locator('.monaco-editor')).to_have_count(0)
             changed=False
-            button('重新打开文件').click()
-            expect(view.get_by_role('dialog')).to_be_visible()
-            view.locator('input[type="file"][aria-label="本地文件"]').set_input_files(
-                {'name': 'package.hap', 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'}
-            )
-            button('打开本地文件').click()
+            with view.expect_file_chooser() as reopen_fc:
+                button('重新打开文件').click()
+            expect(view.get_by_role('dialog')).to_have_count(0)
+            reopen_fc.value.set_files({'name': 'package.hap', 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'})
             expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
             open_local('one.abc');open_local('two.index')
             expect(view.locator('.document-tab')).to_have_count(2)
@@ -387,7 +412,7 @@ def main():
             assert not errors,errors
             assert not api_requests,api_requests
             assert len(closed)>=3,closed
-            report={'passed':True,'scope':'Mock window._abcde UI contract regression; does not establish WASM parsing correctness (covered by check_wasm_frontend.py).','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','external pre-injected window._abcde reused; browser file picker open and invalid file error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','sendable structure and method navigation','on-demand import calls, filter, cache, disassembly offset navigation and errors','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
+            report={'passed':True,'scope':'Mock window._abcde UI contract regression; does not establish WASM parsing correctness (covered by check_wasm_frontend.py).','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','external pre-injected window._abcde reused; direct native file chooser without modal + inline open error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','sendable structure and method navigation','on-demand import calls, filter, cache, disassembly offset navigation and errors','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and reopens via direct file chooser','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
             (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
             print(json.dumps(report,ensure_ascii=False,indent=2))
         except Exception:

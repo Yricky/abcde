@@ -28,6 +28,8 @@ import zlib
 
 from playwright.sync_api import expect, sync_playwright
 
+from signed_hap_fixture import build_signed_hap
+
 ROOT = Path(__file__).resolve().parents[2]
 ABC_FLOW = ROOT / "rust/core/tests/fixtures/array-flow/o2.abc"
 ABC_SENDABLE = ROOT / "rust/core/tests/fixtures/sendable/fieldless-o2.abc"
@@ -275,13 +277,11 @@ def run_checks(directory, cli):
 
             def open_local(path):
                 button("首页").click()
-                button("打开文件").click()
-                dialog = page.get_by_role("dialog")
-                expect(dialog).to_be_visible()
-                expect(page.get_by_role("textbox", name="文件路径")).to_have_count(0)
-                dialog.locator('input[type="file"][aria-label="本地文件"]').set_input_files(str(path))
-                dialog.get_by_role("button", name="打开本地文件", exact=True).click()
-                expect(dialog).to_have_count(0, timeout=15000)
+                with page.expect_file_chooser() as fc_info:
+                    button("打开文件").click()
+                fc_info.value.set_files(str(path))
+                expect(page.locator(".home-view")).to_have_count(0, timeout=15000)
+                expect(page.get_by_role("dialog")).to_have_count(0)
 
             # 1. Open standalone ABC via browser file picker.
             open_local(ABC_FLOW)
@@ -353,7 +353,31 @@ def run_checks(directory, cli):
             open_local(hap)
             files = page.get_by_role("navigation", name="HAP 包文件")
             expect(files.locator(".filter-input")).to_contain_text("6 / 6")
-            expect(page.locator(".hap-metadata .json-block")).to_contain_text("example.wasm")
+            config_lines = page.locator(".hap-metadata .config-fieldset .view-lines")
+            expect(config_lines).to_contain_text("example.wasm")
+            token_spans = page.locator(".hap-metadata .config-fieldset .view-lines span[class*='mtk']")
+            assert token_spans.count() > 5, "expected Monaco syntax-highlight token spans"
+            meta_box = page.locator(".hap-metadata").bounding_box()
+            assert meta_box["height"] > 300, f"Config panel height too small: {meta_box}"
+            page.screenshot(path="/tmp/abcdecoder-contract/config-highlight.png")
+
+            # Drag splitter left by 100px widens Config panel and persists width; double-click resets.
+            splitter = page.get_by_role("separator", name="调整配置面板宽度")
+            sb = splitter.bounding_box()
+            w0 = meta_box["width"]
+            page.mouse.move(sb["x"] + sb["width"] / 2, sb["y"] + 160)
+            page.mouse.down()
+            page.mouse.move(sb["x"] + sb["width"] / 2 - 100, sb["y"] + 160, steps=10)
+            page.mouse.up()
+            w1 = page.locator(".hap-metadata").bounding_box()["width"]
+            assert w1 > w0 + 70, f"expected width to grow by ~100px: {w0} -> {w1}"
+            saved_w = page.evaluate("Number(localStorage.getItem('abcdecoder.hapMetaWidth'))")
+            assert abs(saved_w - w1) < 2, (saved_w, w1)
+            splitter.dblclick()
+            page.wait_for_timeout(120)
+            w_reset = page.locator(".hap-metadata").bounding_box()["width"]
+            assert abs(w_reset - 360) < 2, w_reset
+            print("PASS Config Monaco JSON highlight and draggable width splitter (resize/persist/reset)")
 
             file_filter = files.get_by_role("textbox", name="筛选包文件")
 
@@ -438,15 +462,45 @@ def run_checks(directory, cli):
             expect(pane.locator(".resource-types button").filter(has_text="STRING(1)")).to_be_visible(timeout=15000)
             print("PASS standalone resources.index upload")
 
-            # 5. Invalid file surfaces a structured error and keeps modal open.
+            # 4.6 Real OpenSSL-signed HAP end-to-end offline signature verification in browser WASM.
+            signed_ok = build_signed_hap(
+                tmp_path / "signed-ok.hap", tmp_path / "sign-ok", ABC_SENDABLE.read_bytes(),
+                bundle_name="com.e2e.signed", version=3, tamper=False,
+            )
+            signed_tamper = build_signed_hap(
+                tmp_path / "signed-tamper.hap", tmp_path / "sign-bad", ABC_SENDABLE.read_bytes(),
+                bundle_name="com.e2e.signed", version=2, tamper=True,
+            )
+            open_local(signed_ok["path"])
+            page.get_by_role("button", name="签名信息", exact=True).click()
+            expect(page.locator(".signature-page .overall-status")).to_contain_text("验签通过", timeout=20000)
+            integrity_card = page.locator(".verify-card").filter(has_text="HAP 包完整性摘要")
+            expect(integrity_card.locator(".verify-pill").first).to_contain_text("通过")
+            cms_card = page.locator(".verify-card").filter(has_text="HAP CMS 签名与证书链")
+            expect(cms_card.locator(".verify-pill").first).to_contain_text("通过")
+            expect(page.locator(".signature-page .check-list li.check-ok").first).to_be_visible()
+            assert page.locator(".signature-page .check-list li.check-ok").count() >= 5
+            page.screenshot(path="/tmp/abcdecoder-contract/signature-verified.png")
+            print("PASS real signed HAP (V3) verifies in browser WASM: integrity + CMS + chain + Profile all pass")
+
+            open_local(signed_tamper["path"])
+            page.get_by_role("button", name="签名信息", exact=True).click()
+            expect(page.locator(".signature-page .overall-status")).to_contain_text("验签失败", timeout=20000)
+            integrity_bad = page.locator(".verify-card").filter(has_text="HAP 包完整性摘要")
+            expect(integrity_bad.locator(".verify-pill").first).to_contain_text("失败")
+            cms_ok = page.locator(".verify-card").filter(has_text="HAP CMS 签名与证书链")
+            expect(cms_ok.locator(".verify-pill").first).to_contain_text("通过")
+            page.screenshot(path="/tmp/abcdecoder-contract/signature-failed.png")
+            print("PASS tampered entry in signed HAP (V2) fails integrity while CMS signature stays valid")
+
+            # 5. Invalid file surfaces a structured inline error without opening any modal.
             button("首页").click()
-            button("打开文件").click()
-            dialog = page.get_by_role("dialog")
-            dialog.locator('input[type="file"][aria-label="本地文件"]').set_input_files(str(bad_file))
-            dialog.get_by_role("button", name="打开本地文件", exact=True).click()
-            expect(dialog.get_by_role("alert")).to_contain_text("unsupported", timeout=15000)
-            button("关闭对话框").click()
-            print("PASS invalid file error reporting")
+            with page.expect_file_chooser() as fc_info:
+                button("打开文件").click()
+            fc_info.value.set_files(str(bad_file))
+            expect(page.locator(".home-view").get_by_role("alert")).to_contain_text("unsupported", timeout=15000)
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            print("PASS invalid file inline error reporting without modal")
 
             api_requests = [p for p in requests_seen if p.startswith("/api/")]
             assert not api_requests, f"unexpected backend API requests: {api_requests}"
@@ -462,10 +516,9 @@ def run_checks(directory, cli):
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(url)
-            page.get_by_role("button", name="打开文件").click()
-            dialog = page.get_by_role("dialog")
-            dialog.locator('input[type="file"][aria-label="本地文件"]').set_input_files(str(ABC_FLOW))
-            dialog.get_by_role("button", name="打开本地文件", exact=True).click()
+            with page.expect_file_chooser() as fc_info:
+                page.get_by_role("button", name="打开文件", exact=True).click()
+            fc_info.value.set_files(str(ABC_FLOW))
             expect(page.locator(".tab-pane:visible .tree-row-leaf").first).to_be_visible(timeout=15000)
             assert not [p for p in requests_seen if p.startswith("/api/")]
         finally:

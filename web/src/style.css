@@ -475,8 +475,34 @@ dd {
   padding: 0 8px 8px 0;
 }
 .hap-file-tree {
-  min-width: 0;
-  flex: 1;
+  min-width: 200px;
+  flex: 1 1 auto;
+}
+.panel-splitter {
+  width: 6px;
+  flex: 0 0 6px;
+  cursor: col-resize;
+  position: relative;
+  align-self: stretch;
+  z-index: 6;
+  outline: none;
+}
+.panel-splitter::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: var(--line-soft);
+  transition: background-color 0.12s ease;
+}
+.panel-splitter:hover::after,
+.panel-splitter:focus-visible::after,
+.panel-splitter.active::after {
+  left: 1px;
+  width: 4px;
+  background: var(--accent);
 }
 .hap-file-tree .tree-file {
   padding-left: 16px;
@@ -489,6 +515,19 @@ dd {
   flex-shrink: 0;
   overflow: auto;
   padding: 8px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.hap-metadata .config-fieldset {
+  flex: 1 0 380px;
+  min-height: 340px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.hap-metadata .entry-fieldset {
+  flex-shrink: 0;
 }
 .hap-metadata fieldset {
   border: 1px solid var(--line);
@@ -1767,6 +1806,21 @@ kbd {
 }
 .notice-inline {
   overflow-wrap: anywhere;
+}
+.native-file-input {
+  position: fixed;
+  left: -20px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.home-open-status {
+  margin-top: 16px;
+  max-width: min(560px, 86vw);
+  color: var(--secondary);
+  font-size: 12px;
 }
 button:disabled {
   opacity: 0.45;

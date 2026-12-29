@@ -85,6 +85,23 @@ with zipfile.ZipFile(hap, "w", zipfile.ZIP_DEFLATED) as z:
   sendableAbcSrc,
 ]);
 
+// Also generate real OpenSSL-signed HAPs for Node WASM signature verification tests.
+execFileSync("python3", [
+  path.join(repoRoot, "web/scripts/signed_hap_fixture.py"),
+  "--out", path.join(fixturesDir, "signed-node.hap"),
+  "--work", path.join(fixturesDir, "work-signed"),
+  "--abc", sendableAbcSrc,
+  "--bundle", "com.node.signed",
+], { stdio: "inherit" });
+execFileSync("python3", [
+  path.join(repoRoot, "web/scripts/signed_hap_fixture.py"),
+  "--out", path.join(fixturesDir, "tampered-node.hap"),
+  "--work", path.join(fixturesDir, "work-tampered"),
+  "--abc", sendableAbcSrc,
+  "--bundle", "com.node.signed",
+  "--tamper",
+], { stdio: "inherit" });
+
 // 3. Install tarball with npm in an isolated consumer project (offline).
 const consumerDir = path.join(tmpRoot, "consumer");
 mkdirSync(consumerDir, { recursive: true });
@@ -219,6 +236,25 @@ export async function runSuite(createAbcdecoder, AbcdecoderError, label) {
     abc.openSession(new Uint8Array(128), { name: "bad.bin" }),
     (err) => err instanceof AbcdecoderError && typeof err.code === "string" && err.code.length > 0,
   );
+
+  // Signature verification via getHap in Node Worker WASM (now_unix auto-injected by SDK runtime).
+  const signedBytes = readFileSync(path.join(root, "signed-node.hap"));
+  const ss = await abc.openSession(signedBytes, { name: "signed-node.hap" });
+  const sh = await abc.getHap({ session: ss.id });
+  assert.equal(sh.verification.status, "verified", "signed HAP in Node WASM should verify: " + JSON.stringify(sh.verification.summary_text));
+  assert.equal(sh.verification.package_integrity.status, "verified");
+  assert.equal(sh.verification.hap_signature.status, "verified");
+  assert.equal(sh.verification.profile.status, "verified");
+  await abc.closeSession(ss.id);
+
+  const tamperedBytes = readFileSync(path.join(root, "tampered-node.hap"));
+  const ts2 = await abc.openSession(tamperedBytes, { name: "tampered-node.hap" });
+  const th = await abc.getHap({ session: ts2.id });
+  assert.equal(th.verification.status, "failed");
+  assert.equal(th.verification.package_integrity.status, "failed");
+  assert.equal(th.verification.hap_signature.status, "verified");
+  await abc.closeSession(ts2.id);
+  console.log("PASS Node Worker WASM HAP/Profile signature verification (valid + tampered)");
 
   await abc.closeSession(s.id);
   await abc.dispose();

@@ -53,12 +53,12 @@ const {
   theme,
   fontSize,
 } = workspace;
-const modal = ref<"open" | "settings" | null>(null);
+const modal = ref<"settings" | null>(null);
+const fileInputRef = ref<HTMLInputElement>();
 const markUrl = `${import.meta.env.BASE_URL}mark.svg`;
 const workspaceMenu = ref(false);
 const documentTabs = ref<HTMLElement>();
 const closeError = ref("");
-const selectedFile = ref<File>();
 const openState = ref<TaskState>("idle");
 const openError = ref<AbcdecoderError>();
 const opening = ref(false);
@@ -166,17 +166,19 @@ function openEntryFrom(
 ) {
   ensureTabData(workspace.openTab(kind, "", tab.workspace, entry, name));
 }
-function onFilePicked(event: Event) {
-  const input = event.target as HTMLInputElement;
-  selectedFile.value = input.files?.[0];
-}
 function cancelOpen() {
   openAbort?.abort();
   openState.value = "cancelled";
 }
-async function openLocalFile() {
-  const file = selectedFile.value;
-  if (!file || opening.value) return;
+function triggerFilePick() {
+  fileInputRef.value?.click();
+}
+async function onFilePicked(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  // Last picked file wins: abort any previous in-flight open and start now.
   openAbort?.abort();
   const controller = new AbortController();
   openAbort = controller;
@@ -184,7 +186,7 @@ async function openLocalFile() {
   openState.value = "queued";
   openError.value = undefined;
   try {
-    const result = await platform.openFile(file, {
+      const result = await platform.openFile(file, {
       signal: controller.signal,
       onProgress: (state) => {
         if (controller.signal.aborted) return;
@@ -194,11 +196,9 @@ async function openLocalFile() {
     if (controller.signal.aborted) return;
     openState.value = "complete";
     delete invalidSessions[result.id];
-    const tab = workspace.openFile(result);
-    if (tab) ensureTabData(tab);
-    else if (result.kind === "hap") ensureHapData(result.id, result.name);
-    modal.value = null;
-    selectedFile.value = undefined;
+      const tab = workspace.openFile(result);
+      if (tab) ensureTabData(tab);
+      else if (result.kind === "hap") ensureHapData(result.id, result.name);
   } catch (error) {
     if (controller.signal.aborted) {
       openState.value = "cancelled";
@@ -209,11 +209,6 @@ async function openLocalFile() {
   } finally {
     if (openAbort === controller) opening.value = false;
   }
-}
-function dismissOpen() {
-  cancelOpen();
-  selectedFile.value = undefined;
-  modal.value = null;
 }
 async function release(id: string) {
   try {
@@ -248,7 +243,7 @@ function closeTab(id: string) {
 function reopen() {
   const file = current.value;
   if (file) closeWorkspace(file.id);
-  modal.value = "open";
+  triggerFilePick();
 }
 function scrollTabs(event: WheelEvent) {
   if (event.deltaX || !event.deltaY || !documentTabs.value) return;
@@ -430,6 +425,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <input
+      ref="fileInputRef"
+      type="file"
+      accept=".hap,.abc,.index"
+      aria-label="本地文件"
+      class="native-file-input"
+      @change="onFilePicked"
+    />
     <main class="main-workspace">
       <!--
         `tabData` (created below) owns each tab's remote tasks and key view
@@ -483,10 +486,26 @@ onBeforeUnmount(() => {
           <button
             class="welcome-open"
             aria-label="打开文件"
-            @click="modal = 'open'"
+            @click="triggerFilePick"
           >
             点击此处选择文件<span>HAP · ABC · RESOURCES.INDEX</span>
           </button>
+          <div
+            v-if="
+              openState === 'queued' ||
+              openState === 'running' ||
+              openState === 'cancelled' ||
+              openError
+            "
+            class="home-open-status"
+          >
+            <TaskStatus
+              :state="openState"
+              :error="openError"
+              @cancel="cancelOpen"
+              @retry="triggerFilePick"
+            />
+          </div>
         </div>
         <div class="welcome-footer">
           <button
@@ -523,37 +542,6 @@ onBeforeUnmount(() => {
       关闭文件失败：{{ closeError
       }}<button class="text-button" @click="closeError = ''">关闭提示</button>
     </div>
-    <Modal v-if="modal === 'open'" title="打开文件" @close="dismissOpen"
-      ><p class="modal-description">
-        从浏览器选择本地 HAP、ABC 或资源索引文件，解析完全在本机 WebAssembly 中完成。
-      </p>
-      <form @submit.prevent="openLocalFile">
-        <label class="wasm-file-box">
-          <Icon name="file" :size="18" /><input
-            type="file"
-            accept=".hap,.abc,.index"
-            aria-label="本地文件"
-            :disabled="opening"
-            @change="onFilePicked"
-        /></label>
-        <p v-if="selectedFile" class="muted">已选择：{{ selectedFile.name }}</p>
-        <TaskStatus
-          :state="openState"
-          :error="openError"
-          @cancel="cancelOpen"
-          @retry="openLocalFile"
-        />
-        <div class="modal-actions">
-          <button
-            type="submit"
-            class="primary-button"
-            :disabled="opening || !selectedFile"
-          >
-            打开本地文件
-          </button>
-        </div>
-      </form></Modal
-    >
     <Modal v-if="modal === 'settings'" title="设置" @close="modal = null"
       ><span class="eyebrow">外观</span>
       <div class="setting-row">

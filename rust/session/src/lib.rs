@@ -309,8 +309,13 @@ impl<S: SessionSource> Session<S> {
                     .map(|s| s.certificates(hap.source()))
                     .transpose()?
                     .unwrap_or_default();
+                let now_unix = request
+                    .get("now_unix")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(host_now_unix);
+                let verification = abcde::hap::verify_hap(hap, now_unix);
                 Ok(
-                    json!({"entry_count":hap.entries().len(),"config":config,"profile":profile,"certificates":certificates,"sign_blocks":sign,"code_sign":"unimplemented"}),
+                    json!({"entry_count":hap.entries().len(),"config":config,"profile":profile,"certificates":certificates,"sign_blocks":sign,"code_sign":"unimplemented","verification":verification}),
                 )
             }
             "entries" => {
@@ -862,6 +867,19 @@ impl ByteSource for CancellableSource {
         self.source.read_exact_at(offset, output)
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+fn host_now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+#[cfg(target_arch = "wasm32")]
+fn host_now_unix() -> i64 {
+    // Browser/Node Worker callers pass now_unix in the hap request via SessionRuntime.
+    0
+}
+
 pub fn image_mime(name: &str) -> Option<&'static str> {
     match Path::new(name)
         .extension()?

@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ImportCallsView from "./ImportCallsView.vue";
 import CodeEditor from "../editor/CodeEditor.vue";
-import SourceModeSelect from "../components/SourceModeSelect.vue";
 import Icon from "../components/Icon.vue";
 import TaskStatus from "../components/TaskStatus.vue";
 import type { ModuleSection, ModuleTabData } from "../app/tabData";
@@ -42,6 +41,38 @@ const sourceMode = computed(() =>
   tab.sourceMode === "simplified" && module.value?.simplified_source != null
     ? "simplified"
     : "full",
+);
+const hasDiagnostic = computed(
+  () =>
+    module.value != null &&
+    (Boolean(module.value.diagnostic) ||
+      Boolean(module.value.simplification_diagnostic)),
+);
+const diagOpen = ref(false);
+const diagAnchor = ref<HTMLElement>();
+function onDocumentPointerDown(event: PointerEvent) {
+  if (!diagOpen.value) return;
+  const el = diagAnchor.value;
+  if (el && event.target instanceof Node && !el.contains(event.target)) {
+    diagOpen.value = false;
+  }
+}
+function onDocumentKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && diagOpen.value) diagOpen.value = false;
+}
+onMounted(() => {
+  document.addEventListener("pointerdown", onDocumentPointerDown);
+  document.addEventListener("keydown", onDocumentKeydown);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", onDocumentPointerDown);
+  document.removeEventListener("keydown", onDocumentKeydown);
+});
+watch(
+  () => tab.section,
+  () => {
+    diagOpen.value = false;
+  },
 );
 const displayedSource = computed(() =>
   sourceMode.value === "simplified"
@@ -87,12 +118,60 @@ const methods = computed(() => {
         @click="tab.section = item.id as ModuleSection"
       >
         <Icon :name="item.icon" :size="16" />{{ item.name }}</button
-      ><span class="spacer" /><span
+      ><span class="spacer" /><select
+        v-if="tab.section === 'source' && module"
+        v-model="tab.sourceMode"
+        class="source-mode-select"
+        aria-label="源码显示"
+        title="源码显示"
+      >
+        <option value="full">完整源码</option>
+        <option value="simplified" :disabled="module.simplified_source == null">
+          简化源码
+        </option></select
+      ><span
         v-if="module"
         class="status-label"
         :class="{ warning: module.source === null }"
         >{{ sourceStatus }}</span
-      >
+      ><div v-if="module && hasDiagnostic" ref="diagAnchor" class="diagnostic-anchor">
+        <button
+          type="button"
+          class="icon-button diagnostic-trigger"
+          aria-label="恢复诊断"
+          title="查看恢复诊断"
+          :aria-expanded="diagOpen"
+          @click.stop="diagOpen = !diagOpen"
+        >
+          <Icon name="warning" :size="15" />
+        </button>
+        <div
+          v-if="diagOpen"
+          class="diagnostic-popup"
+          role="dialog"
+          aria-label="恢复诊断详情"
+        >
+          <div class="diagnostic-popup-head">
+            <strong>诊断详情</strong>
+            <button
+              type="button"
+              class="icon-button"
+              aria-label="关闭诊断弹窗"
+              @click="diagOpen = false"
+            >
+              <Icon name="close" :size="14" />
+            </button>
+          </div>
+          <template v-if="module.diagnostic">
+            <div class="eyebrow">恢复诊断</div>
+            <pre class="json-block">{{ module.diagnostic }}</pre>
+          </template>
+          <template v-if="module.simplification_diagnostic">
+            <div class="eyebrow">简化诊断</div>
+            <pre class="json-block">{{ module.simplification_diagnostic }}</pre>
+          </template>
+        </div>
+      </div>
     </div>
     <TaskStatus
       :state="state"
@@ -101,23 +180,6 @@ const methods = computed(() => {
       @retry="load(true)"
     />
     <template v-if="module">
-      <SourceModeSelect
-        v-if="tab.section === 'source'"
-        v-model="tab.sourceMode"
-        :available="module.simplified_source != null"
-        :diagnostic="module.simplification_diagnostic"
-      />
-      <details
-        v-if="
-          tab.section === 'source' &&
-          module.source !== null &&
-          module.diagnostic
-        "
-        class="source-diagnostic"
-      >
-        <summary>恢复诊断</summary>
-        <pre class="json-block">{{ module.diagnostic }}</pre>
-      </details>
       <div v-if="tab.section === 'source'" class="source-layout">
         <CodeEditor
           v-if="displayedSource != null"
@@ -295,6 +357,61 @@ const methods = computed(() => {
 </template>
 
 <style scoped>
+.source-mode-select {
+  align-self: center;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.diagnostic-anchor {
+  position: relative;
+  align-self: center;
+  display: flex;
+  align-items: center;
+}
+.diagnostic-trigger {
+  width: 24px;
+  height: 24px;
+  color: var(--warning);
+}
+.diagnostic-trigger:hover {
+  color: var(--warning);
+}
+.diagnostic-popup {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: min(420px, 75vw);
+  max-height: 55vh;
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--surface-high);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+}
+.diagnostic-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.diagnostic-popup .eyebrow {
+  margin: 6px 0 4px;
+  color: var(--warning);
+  font-size: 11px;
+}
+.diagnostic-popup .json-block {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .shared-class summary {
   cursor: pointer;
   padding: 8px 0;
