@@ -613,11 +613,22 @@ fn lower_inner(
                 }
                 let class = Expr::Class {
                     sendable_name: shared.as_ref().map(|class| class.name.clone()),
+                    sendable_fields: shared
+                        .as_ref()
+                        .map(|c| c.fields.clone())
+                        .unwrap_or_default(),
                     heritage,
                     constructor,
                     methods,
                 };
-                let value = if shared.is_some() {
+                let value = if let Some(layout) = &shared {
+                    if layout
+                        .fields
+                        .iter()
+                        .any(|f| f.type_mask & crate::sendable::GENERIC != 0)
+                    {
+                        diagnostics.insert("Shared generic field types use the synthetic __abc_SharedType parameter. Only the runtime type category is known.".into());
+                    }
                     diagnostics.insert("Sendable classes require the Ark compiler and runtime with support for the constructor's use sendable directive and shared imports.".into());
                     class
                 } else {

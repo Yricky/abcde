@@ -299,6 +299,7 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
         "C",
         Expr::Class {
             sendable_name: None,
+            sendable_fields: vec![],
             heritage: None,
             constructor: ClassFunction {
                 flavor: FunctionFlavor::Sync,
@@ -335,6 +336,7 @@ fn intrinsic_realm_object_and_named_class_scope_block_import_shadowing() {
             "item",
             Expr::Class {
                 sendable_name: Some("Shared".into()),
+                sendable_fields: vec![],
                 heritage: None,
                 constructor: ClassFunction {
                     flavor: FunctionFlavor::Sync,

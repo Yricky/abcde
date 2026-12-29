@@ -301,9 +301,14 @@ fn emit_module_style(
             .into(),
         );
     }
+    let source_type = if emitter.arkts {
+        SourceType::ts()
+    } else {
+        SourceType::mjs()
+    };
     let program = a.program(
         SPAN,
-        SourceType::mjs(),
+        source_type,
         "",
         a.vec(),
         None,
@@ -311,7 +316,8 @@ fn emit_module_style(
         statements,
     );
     let source = Codegen::new().build(&program).code;
-    validate(&source).context("generated module projection failed Oxc validation")?;
+    validate_with_type(&source, source_type)
+        .context("generated module projection failed Oxc validation")?;
     if lazy_declarations.is_empty() {
         return Ok(source);
     }
@@ -320,15 +326,7 @@ fn emit_module_style(
     // keyword. The body and all export nodes remain direct Oxc AST output.
     // The validated ordinary-import projection is not Ark semantic validation.
     let mut source = if metadata.shared {
-        let prologue = a.program(
-            SPAN,
-            SourceType::mjs(),
-            "",
-            a.vec(),
-            None,
-            directives(),
-            a.vec(),
-        );
+        let prologue = a.program(SPAN, source_type, "", a.vec(), None, directives(), a.vec());
         Codegen::new().build(&prologue).code
     } else {
         String::new()
@@ -336,7 +334,7 @@ fn emit_module_style(
     for (index, statement) in program.body.into_iter().enumerate() {
         let single = a.program(
             SPAN,
-            SourceType::mjs(),
+            source_type,
             "",
             a.vec(),
             None,
@@ -361,8 +359,12 @@ fn emit_module_style(
 /// Syntax validation includes Oxc's semantic early-error checks (e.g. duplicate
 /// lexical declarations and invalid break/continue), beyond the parser alone.
 pub fn validate(source: &str) -> Result<()> {
+    validate_with_type(source, SourceType::mjs())
+}
+
+fn validate_with_type(source: &str, source_type: SourceType) -> Result<()> {
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
     ensure!(
         !parsed.panicked && parsed.diagnostics.is_empty(),
         "JavaScript parse error: {:?}",
@@ -1015,6 +1017,51 @@ impl<'a> Emitter<'a> {
         Ok(arguments)
     }
 
+    fn shared_field(&self, field: &crate::sendable::Field) -> ClassElement<'a> {
+        let a = self.ast;
+        let mut types = a.vec();
+        for bit in [1, 2, 4, 16, crate::sendable::GENERIC, 64, 128] {
+            if field.type_mask & bit == 0 {
+                continue;
+            }
+            types.push(match bit {
+                1 => a.ts_type_number_keyword(SPAN),
+                2 => a.ts_type_string_keyword(SPAN),
+                4 => a.ts_type_boolean_keyword(SPAN),
+                16 => a.ts_type_big_int_keyword(SPAN),
+                crate::sendable::GENERIC => a.ts_type_type_reference(
+                    SPAN,
+                    a.ts_type_name_identifier_reference(SPAN, crate::sendable::GENERIC_NAME),
+                    NONE,
+                ),
+                64 => a.ts_type_null_keyword(SPAN),
+                128 => a.ts_type_undefined_keyword(SPAN),
+                _ => unreachable!(),
+            });
+        }
+        let ty = if types.len() == 1 {
+            types.pop().unwrap()
+        } else {
+            a.ts_type_union_type(SPAN, types)
+        };
+        a.class_element_property_definition(
+            SPAN,
+            PropertyDefinitionType::PropertyDefinition,
+            a.vec(),
+            a.property_key_static_identifier(SPAN, a.str(&field.name)),
+            Some(a.alloc_ts_type_annotation(SPAN, ty)),
+            None,
+            false,
+            field.is_static,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+        )
+    }
+
     fn class_method(
         &self,
         key: &str,
@@ -1541,6 +1588,7 @@ impl<'a> Emitter<'a> {
             }
             Expr::Class {
                 sendable_name,
+                sendable_fields,
                 heritage,
                 constructor,
                 methods,
@@ -1556,7 +1604,32 @@ impl<'a> Emitter<'a> {
                 } else {
                     None
                 };
-                let mut elements = a.vec_with_capacity(methods.len() + 1);
+                ensure!(
+                    sendable || sendable_fields.is_empty(),
+                    "unexpected shared fields on an ordinary class"
+                );
+                crate::sendable::validate_fields(sendable_fields)?;
+                let generic = sendable_fields
+                    .iter()
+                    .any(|f| f.type_mask & crate::sendable::GENERIC != 0);
+                let type_params = generic.then(|| {
+                    a.alloc_ts_type_parameter_declaration(
+                        SPAN,
+                        a.vec1(a.ts_type_parameter(
+                            SPAN,
+                            a.binding_identifier(SPAN, crate::sendable::GENERIC_NAME),
+                            None,
+                            None,
+                            false,
+                            false,
+                            false,
+                        )),
+                    )
+                });
+                let mut elements = a.vec_with_capacity(methods.len() + sendable_fields.len() + 1);
+                for field in sendable_fields {
+                    elements.push(self.shared_field(field));
+                }
                 elements.push(self.class_method(
                     "constructor",
                     false,
@@ -1578,7 +1651,7 @@ impl<'a> Emitter<'a> {
                     ClassType::ClassExpression,
                     a.vec(),
                     id,
-                    NONE,
+                    type_params,
                     heritage
                         .as_ref()
                         .map(|value| self.expr(value))
@@ -1764,6 +1837,7 @@ mod tests {
         assert!(source.contains("async"), "{source}");
         let expr = Expr::Class {
             sendable_name: None,
+            sendable_fields: vec![],
             heritage: None,
             constructor: ir::ClassFunction {
                 flavor: ir::FunctionFlavor::Async,

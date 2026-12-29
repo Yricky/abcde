@@ -599,6 +599,7 @@ fn named_class_inner_scope_never_resolves_to_an_import_of_the_same_name() {
     };
     let f = function(vec![stmt(Stmt::Return(Some(Expr::Class {
         sendable_name: Some("Packet".into()),
+        sendable_fields: vec![],
         heritage: None,
         constructor: ClassFunction {
             flavor: FunctionFlavor::Sync,

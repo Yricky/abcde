@@ -30,7 +30,7 @@ use abcde::{
 };
 
 #[test]
-fn shared_metadata_survives_unsupported_field_declarations_and_indexes_ownership() {
+fn shared_field_declarations_keep_masks_and_index_ownership() {
     let abc = Abc::parse(include_bytes!("fixtures/sendable/o2.abc").to_vec()).unwrap();
     let isa = Isa::load().unwrap();
     let index = ContextIndex::build(&abc, &isa).unwrap();
@@ -54,13 +54,18 @@ fn shared_metadata_survives_unsupported_field_declarations_and_indexes_ownership
             .iter()
             .any(|c| c.method == class.constructor || c.method == class.members[0].method)
     );
-    let error = module::recover_module(&abc, "&sendable&1", &isa)
-        .err()
-        .unwrap();
-    assert!(
-        format!("{error:#}").contains("shared field layout"),
-        "{error:#}"
-    );
+    let module = module::recover_module(&abc, "&sendable&1", &isa).unwrap();
+    assert!(module.emit(ModuleFormat::EcmaScript).is_err());
+    assert!(module.simplified_source(ModuleFormat::EcmaScript).is_err());
+    for source in [
+        module.emit(ModuleFormat::ArkTs).unwrap(),
+        module.simplified_source(ModuleFormat::ArkTs).unwrap(),
+    ] {
+        assert_eq!(source.matches("value: number;").count(), 1);
+        assert_eq!(source.matches("use sendable").count(), 1);
+        assert!(source.find("value: number;") < source.find("constructor("));
+        assert!(!source.contains("value: number ="));
+    }
 }
 
 #[test]
@@ -199,4 +204,87 @@ fn shared_bases_must_be_hole_and_name_must_be_safe() {
         .err()
         .unwrap();
     assert!(format!("{err:#}").contains("shared class name"), "{err:#}");
+}
+
+#[test]
+fn primitive_and_generic_unions_preserve_order_without_inventing_initializers() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/sendable-fields/o0.abc").as_slice(),
+        include_bytes!("fixtures/sendable-fields/o2.abc"),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&sendable_fields&1", &isa).unwrap();
+        let index = abcde::analysis::Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        let fields = index
+            .expressions
+            .iter()
+            .find_map(|e| {
+                if let abcde::ir::Expr::Class {
+                    sendable_fields, ..
+                } = e.node
+                {
+                    Some(sendable_fields)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            fields,
+            &m.lowered.classes[0].sendable.as_ref().unwrap().fields
+        );
+        assert_eq!(
+            fields.iter().map(|f| f.type_mask).collect::<Vec<_>>(),
+            [1, 130, 68, 16, 3, 32, 160]
+        );
+        assert!(
+            m.lowered
+                .diagnostics
+                .iter()
+                .any(|s| s.contains("synthetic __abc_SharedType"))
+        );
+        for source in [
+            m.emit(ModuleFormat::ArkTs).unwrap(),
+            m.simplified_source(ModuleFormat::ArkTs).unwrap(),
+        ] {
+            let mut rest = source.as_str();
+            for text in [
+                "class Packet<__abc_SharedType>",
+                "count: number;",
+                "text: string | undefined;",
+                "flag: boolean | null;",
+                "stamp: bigint;",
+                "mixed: number | string;",
+                "payload: __abc_SharedType;",
+                "other: __abc_SharedType | undefined;",
+                "constructor(arg0)",
+                "\"use sendable\";",
+            ] {
+                rest = rest
+                    .split_once(text)
+                    .unwrap_or_else(|| panic!("missing {text} in {source}"))
+                    .1;
+            }
+            assert!(!rest.contains("count:"));
+        }
+    }
+}
+
+#[test]
+fn lost_reference_names_retain_metadata_without_guessing_the_original_type() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/sendable-reference/o0.abc").as_slice(),
+        include_bytes!("fixtures/sendable-reference/o2.abc"),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let index = ContextIndex::build(&abc, &isa).unwrap();
+        assert_eq!(index.sendable_classes[0].fields[0].type_mask, 136);
+        let err = module::recover_module(&abc, "&sendable_reference&1", &isa)
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("unsupported shared field type mask 0x88"));
+    }
 }

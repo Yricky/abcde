@@ -155,6 +155,7 @@ def check(directory):
                 ("commonjs", "legacy", "require", "commonjs"),
                 ("bigint", "bigint", "18446744073709551615n", "esm"),
                 ("concurrent", "concurrent", '"use concurrent";', "arkts"),
+                ("sendable-fields", "sendable_fields", "payload: __abc_SharedType;", "arkts"),
                 ("shared-module", "entry", 'from "&ledger&1"', "arkts"),
                 ("shared-module", "shared", '"use shared";', "arkts"),
             ]:

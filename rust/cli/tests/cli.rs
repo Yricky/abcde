@@ -557,7 +557,7 @@ fn module_ir_is_independent_of_source_format_and_preserves_existing_output() {
 }
 
 #[test]
-fn context_index_exports_shared_layout_even_when_source_is_unsupported() {
+fn context_index_exports_the_same_shared_layout_as_ark_source() {
     let temp = Workspace::new();
     let abc = temp.path("shared.abc");
     fs::write(

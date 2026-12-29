@@ -12,12 +12,41 @@ use serde::Serialize;
 
 pub const DEFINE: &str = "callruntime.definesendableclass";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Field {
     pub name: String,
     /// Preserve the serialized type bits. Interpretation depends on the Ark ABI.
     pub type_mask: u32,
     pub is_static: bool,
+}
+
+// es2panda/ir/base/classDefinition.h and the runtime SharedFieldType
+// agree on these mask bits. A generic type parameter keeps the generic
+// category when recompiled. The original type name is absent from ABC.
+pub(crate) const GENERIC: u32 = 32;
+pub(crate) const GENERIC_NAME: &str = "__abc_SharedType";
+pub(crate) const SUPPORTED_TYPES: u32 = 1 | 2 | 4 | 16 | GENERIC | 64 | 128;
+
+pub(crate) fn validate_fields(fields: &[Field]) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for field in fields {
+        ensure!(
+            !field.is_static,
+            "shared static field requires verified initialization"
+        );
+        ensure!(
+            field.type_mask != 0 && field.type_mask & !SUPPORTED_TYPES == 0,
+            "unsupported shared field type mask {:#x}",
+            field.type_mask
+        );
+        ensure!(
+            is_identifier_name(&field.name)
+                && field.name != "constructor"
+                && names.insert((field.is_static, &field.name)),
+            "duplicate or unsupported shared field key"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -122,10 +151,7 @@ impl SendableClass {
     }
 
     pub(crate) fn source_definition(&self) -> Result<classes::Definition> {
-        ensure!(
-            self.fields.is_empty(),
-            "shared field layout requires typed field declarations"
-        );
+        validate_fields(&self.fields)?;
         let name = &self.name;
         ensure!(
             is_identifier_name(name)
@@ -251,5 +277,26 @@ mod tests {
         ] {
             assert!(decode_fields(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn source_requires_proven_field_masks_and_unambiguous_keys() {
+        let field = |name: &str, type_mask| Field {
+            name: name.into(),
+            type_mask,
+            is_static: false,
+        };
+        assert!(validate_fields(&[field("a", 1), field("b", 160)]).is_ok());
+        for invalid in [
+            field("x", 0),
+            field("x", 256),
+            field("x", 8),
+            field("constructor", 2),
+            field("a.b", 4),
+            field("bad;name", 16),
+        ] {
+            assert!(validate_fields(&[invalid]).is_err());
+        }
+        assert!(validate_fields(&[field("a", 1), field("a", 2)]).is_err());
     }
 }

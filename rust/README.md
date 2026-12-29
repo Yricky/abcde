@@ -212,7 +212,7 @@ CommonJS 恢复会核验入口的标记、参数个数、\`Reflect.apply\` 调�
 
 `tonumeric` 使用两次原生一元负号。内层只做一次 ToNumeric，外层恢复数值，保留 BigInt、负零、异常身份及失败时不提交累加器的行为。导入 TDZ 的异常时机检查覆盖已知 call/new 的隐式参数范围和后续异常边。无法证明寄存器值的等价性或不可见性时拒绝移动检查。
 
-`callruntime.definesendableclass` 的 Hole 父类参数表示没有父类。`sendable::decode` 单独解析构造器、成员、共享字段名、类型掩码及静态标记，保留原始偏移。满足无父类、无共享字段、无特殊环境、名称和形参长度可验证等条件时，ArkTS 模块生成带 `"use sendable"` 构造器指令的具名类。普通 ESM 不支持这种运行时语义。需要字段布局、共享继承或未验证协议时保留诊断，结构索引仍可使用。
+`callruntime.definesendableclass` 的 Hole 父类参数表示没有父类。`sendable::decode` 单独解析构造器、成员、共享字段名、类型掩码及静态标记，保留原始偏移。满足父类、共享字段、环境、名称和形参长度的验证条件时，ArkTS 模块生成带 `"use sendable"` 构造器指令的具名类。普通 ESM 不支持这种运行时语义。实例字段由类型掩码按顺序生成声明，写入留在构造器中。数值、字符串、布尔值、BigInt、null 和 undefined 可组成联合类型。泛型掩码只证明运行时类别，使用合成类型参数 `__abc_SharedType` 并保留诊断。缺少原始引用类型名称时不会猜测具体的类。未支持的字段和共享继承仍保留结构索引与诊断。
 
 `dynamicimport` 恢复为原生 `import(...)`，支持受保护区域、then 链和 await，保留请求字符串、原始 PC 与 Promise 拒绝行为。当前只接受同一基本块中经常量和纯复制证明的字符串：Ark 在异步任务中转换 specifier，而原生 JS import 在表达式求值时转换，未知对象不能直接等价替换。加载仍依赖原始模块上下文和兼容的加载器。空 catch 与正常出口共用纯 `returnundefined` 尾块的编译器模式也已支持。
 

@@ -605,6 +605,11 @@ fn module_keeps_shared_layout_without_source_and_selects_ark_for_eager_shared_cl
         (
             include_bytes!("../../../core/tests/fixtures/sendable/o2.abc").as_slice(),
             "&sendable&1",
+            true,
+        ),
+        (
+            include_bytes!("../../../core/tests/fixtures/sendable-reference/o2.abc").as_slice(),
+            "&sendable_reference&1",
             false,
         ),
     ] {
@@ -632,8 +637,8 @@ fn module_keeps_shared_layout_without_source_and_selects_ark_for_eager_shared_cl
                 assert!(module[key].as_str().unwrap().contains("\"use sendable\";"));
             }
         } else {
-            assert_eq!(class["name"], "Message");
-            assert_eq!(class["fields"][0]["type_mask"], 1);
+            assert_eq!(class["name"], "NodeRef");
+            assert_eq!(class["fields"][0]["type_mask"], 136);
             assert!(module["source"].is_null() && module["simplified_source"].is_null());
             assert!(
                 module["diagnostic"]

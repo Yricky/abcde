@@ -140,6 +140,7 @@ impl Names {
                 heritage,
                 constructor,
                 methods,
+                ..
             } => {
                 self.class_names.extend(sendable_name.iter().cloned());
                 self.shared_depth += usize::from(sendable_name.is_some());
