@@ -41,6 +41,7 @@ jobs:
       - name: Python probe unit tests and ISA schema check
         run: |
           python3 -B rust/validation/probes/test_compare_modules.py
+          python3 -B rust/validation/probes/test_compare_methods.py
           python3 -B rust/tools/update_isa.py --check
       - name: Browser contract tests (mocked API)
         run: |

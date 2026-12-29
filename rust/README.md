@@ -639,6 +639,18 @@ python3 rust/validation/probes/compare_modules.py \
 python3 -B rust/validation/probes/test_compare_modules.py
 ```
 
+单方法扫描用 `compare_methods.py`。脚本按输入摘要、包内 ABC 条目和摘要、方法偏移对齐，逐个 ABC 统计保留、新增、丢失和失败诊断变化。不会把方法名、源码或错误原文写到报告里。相同方法仍可生成源码时计入保留，源码是否变化要另做比较。
+
+```sh
+python3 -B rust/validation/probes/compare_methods.py before/methods after/methods --require-no-loss
+rust/target/release/abcde scan sample.hap --format esm --out methods-esm
+rust/target/release/abcde scan sample.hap --format arkts --out methods-arkts
+python3 -B rust/validation/probes/compare_methods.py methods-esm methods-arkts --require-lazy-only
+python3 -B rust/validation/probes/test_compare_methods.py
+```
+
+`--require-lazy-only` 用于比较同一版本的两种格式。它要求 ESM 下所有懒加载导入错误在 ArkTS 下均可生成源码，新增数与各 ABC 的懒加载方法数一致，其他方法的成功状态和失败诊断不变。
+
 可在仓库根目录使用自己的 ABC 或 HAP 和本地 es2abc 复现。报告目录和 IR 文件需要使用新路径。扫描默认会保存源码样本，逐条结果可能包含原始名称，应保存在本地。
 
 ```sh
