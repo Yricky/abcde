@@ -1305,6 +1305,11 @@ pub(crate) fn discover(
     });
     let mut queue = VecDeque::from([0]);
     let mut queued = BTreeSet::from([0]);
+    let guarded_slots = if method.offset == module.entry || module.slots.is_empty() {
+        BTreeMap::new()
+    } else {
+        crate::module::guarded_slots(instructions, layout)?
+    };
     let transfer = |state: &mut DiscoveryState, pos: usize, start: usize| -> Result<()> {
         let i = &instructions[pos];
         ensure!(
@@ -1346,6 +1351,9 @@ pub(crate) fn discover(
             name,
             "throw.undefinedifhole" | "throw.undefinedifholewithname"
         ) {
+            if let Some(&slot) = guarded_slots.get(&i.offset) {
+                state.initialized.insert(slot);
+            }
             if name == "throw.undefinedifhole" {
                 let reg = u32::try_from(i.operand(0)?)?;
                 let value = state.lexical.register(reg);

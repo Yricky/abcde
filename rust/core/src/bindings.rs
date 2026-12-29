@@ -389,11 +389,20 @@ impl<'a> GuardTiming<'a> {
 /// import read throws immediately, so permit moving that throw only across
 /// effect-free register copies, never across calls, branches, stores or returns.
 pub(crate) fn checked_before_effect(instructions: &[Instruction], index: usize) -> Result<bool> {
+    Ok(guard_before_effect(instructions, index)?.is_some())
+}
+
+pub(crate) fn guard_before_effect(
+    instructions: &[Instruction],
+    index: usize,
+) -> Result<Option<u32>> {
     let mut aliases = std::collections::BTreeSet::new();
     for next in &instructions[index + 1..] {
         match next.name.as_str() {
-            "throw.undefinedifholewithname" => return Ok(true),
-            "throw.undefinedifhole" => return Ok(aliases.contains(&next.operand(0)?)),
+            "throw.undefinedifholewithname" => return Ok(Some(next.offset)),
+            "throw.undefinedifhole" => {
+                return Ok(aliases.contains(&next.operand(0)?).then_some(next.offset));
+            }
             "nop" => {}
             "sta" => {
                 aliases.insert(next.operand(0)?);
@@ -405,10 +414,10 @@ pub(crate) fn checked_before_effect(instructions: &[Instruction], index: usize) 
                     aliases.remove(&next.operand(0)?);
                 }
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn scalar(value: &Literal, object: bool) -> Result<Expr> {

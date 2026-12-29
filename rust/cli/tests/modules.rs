@@ -593,6 +593,100 @@ fn conditional_initializer_is_rejected() {
     );
 }
 #[test]
+fn a_checked_write_keeps_the_native_tdz_before_module_initialization() {
+    let meta = Metadata {
+        requests: vec!["&dep&1"],
+        imports: vec![("invoke", "invoke", 0)],
+        locals: vec![("value", "value"), ("value", "alias")],
+        ..Default::default()
+    };
+    // Create the writer, publish it through a dependency and only then
+    // initialize the export. The same function must work after evaluation.
+    let result = recover(
+        &[
+            root(&[
+                51, 0, 1, 0, 1, 97, 0, 126, 0, 254, 9, 2, 0, 42, 0, 0, 98, 8, 0, 0, 0, 124, 0, 101,
+            ]),
+            method(
+                "writer",
+                0,
+                1,
+                &[125, 0, 254, 9, 2, 0, 96, 3, 124, 0, 125, 0, 100],
+            ),
+        ],
+        &["value"],
+        &meta,
+    )
+    .unwrap();
+    let origin = result
+        .lowered
+        .module_origins
+        .iter()
+        .find(|o| {
+            o.owner_method != result.entry_method
+                && o.operation == "read"
+                && o.instruction_offset == 0
+        })
+        .unwrap();
+    assert_eq!(origin.guard_offset, Some(2));
+    execute(
+        &result,
+        &[(
+            "&dep&1",
+            "export function invoke(f) { assert.throws(()=>f(1),{name:'ReferenceError'}); globalThis.saved=f; }",
+        )],
+        "await subject.evaluate({timeout:2000}); assert.equal(ns.value,8); assert.equal(context.saved(33),33); assert.equal(ns.alias,33); context.saved(undefined); assert.equal(ns.value,undefined);",
+    );
+}
+
+#[test]
+fn checked_module_write_requires_the_same_slot_on_every_normal_path() {
+    let entry = || root(&[51, 0, 1, 0, 1, 124, 0, 0, 124, 1, 0, 124, 2, 101]);
+    let exports = exports(&["set", "first", "second"]);
+    let good = method(
+        "set",
+        1,
+        1,
+        &[125, 1, 97, 0, 254, 6, 0, 4, 96, 4, 124, 1, 101],
+    );
+    let result = recover(&[entry(), good], &["first"], &exports).unwrap();
+    execute(
+        &result,
+        &[],
+        "await subject.evaluate();ns.set(19);assert.equal(ns.first,19);assert.equal(ns.second,undefined);",
+    );
+    for code in [
+        // Guard a different export.
+        vec![125, 1, 254, 9, 2, 0, 96, 4, 124, 2, 101],
+        // A direct edge to the guard supplies an unrelated accumulator.
+        vec![96, 4, 79, 4, 125, 1, 254, 9, 2, 0, 96, 4, 124, 1, 101],
+        // The taken path bypasses the check and joins before the store.
+        vec![96, 4, 79, 8, 125, 1, 254, 9, 2, 0, 96, 4, 124, 1, 101],
+    ] {
+        rejects(
+            &[entry(), method("set", 1, 1, &code)],
+            &["first"],
+            &exports,
+            "unsupported_module_early_write",
+        );
+    }
+    // The exceptional successor of the guard knows nothing about readiness.
+    let mut caught = method(
+        "set",
+        1,
+        1,
+        &[125, 1, 254, 9, 2, 0, 101, 96, 4, 124, 1, 101],
+    );
+    caught.tries = vec![(0, 6, 0, 7, 0)];
+    rejects(
+        &[entry(), caught],
+        &["first"],
+        &exports,
+        "unsupported_module_early_write",
+    );
+}
+
+#[test]
 fn child_write_before_root_initialization_is_rejected() {
     rejects(
         &[

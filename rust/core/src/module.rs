@@ -63,6 +63,9 @@ pub struct SlotOrigin {
     pub slot: u32,
     pub binding: String,
     pub operation: &'static str,
+    /// Explicit guard PC that proves this read successful on its normal edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_offset: Option<u32>,
 }
 #[derive(Default)]
 pub(crate) struct Recovery {
@@ -94,6 +97,48 @@ impl Initialization {
     }
 }
 
+/// A guarded read can refine a descendant's knowledge of a live export.
+/// A branch or handler entering the copy/guard suffix could supply another
+/// value. Reject that proof even if the instruction sequence is identical.
+pub(crate) fn guarded_slots(
+    instructions: &[Instruction],
+    layout: &crate::exception::ExceptionLayout,
+) -> Result<BTreeMap<u32, u32>> {
+    let mut guards = BTreeMap::new();
+    if !instructions
+        .iter()
+        .any(|op| op.name.strip_prefix("wide.").unwrap_or(&op.name) == "ldlocalmodulevar")
+    {
+        return Ok(guards);
+    }
+    let mut entries = layout
+        .regions
+        .iter()
+        .map(|r| r.handler)
+        .collect::<BTreeSet<_>>();
+    for op in instructions
+        .iter()
+        .filter(|op| crate::cfg::is_jump(&op.name))
+    {
+        entries.insert(crate::cfg::jump_target(op)?);
+    }
+    for (n, load) in instructions.iter().enumerate() {
+        if load.name.strip_prefix("wide.").unwrap_or(&load.name) == "ldlocalmodulevar"
+            && let Some(pc) = crate::bindings::guard_before_effect(instructions, n)?
+            && entries
+                .range((
+                    std::ops::Bound::Excluded(load.offset),
+                    std::ops::Bound::Included(pc),
+                ))
+                .next()
+                .is_none()
+        {
+            guards.insert(pc, u32::try_from(load.operand(0)?)?);
+        }
+    }
+    Ok(guards)
+}
+
 pub(crate) fn recover(
     method: &Method,
     instructions: &[Instruction],
@@ -104,6 +149,13 @@ pub(crate) fn recover(
 ) -> Result<Recovery> {
     let timing = crate::bindings::GuardTiming::for_method(method, layout, instructions);
     let root = method.offset == incoming.entry;
+    // Only the entry may declare a binding. Descendants can refine their
+    // existing bindings after the guard, never on its exceptional edge.
+    let guards = if root || incoming.slots.is_empty() {
+        BTreeMap::new()
+    } else {
+        guarded_slots(instructions, layout)?
+    };
     ensure!(
         graph
             .blocks
@@ -156,6 +208,9 @@ pub(crate) fn recover(
                     &state,
                 );
             }
+            if let Some(&slot) = guards.get(&i.offset) {
+                state.store(slot);
+            }
             if root && i.name.strip_prefix("wide.").unwrap_or(&i.name) == "stmodulevar" {
                 let slot = u32::try_from(i.operand(0)?)?;
                 ensure!(
@@ -195,6 +250,9 @@ pub(crate) fn recover(
         for index in block.instructions.clone() {
             let i = &instructions[index];
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
+            if let Some(&slot) = guards.get(&i.offset) {
+                state.store(slot);
+            }
             if matches!(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer" | crate::sendable::DEFINE
@@ -233,13 +291,15 @@ pub(crate) fn recover(
                 "invalid_local_module_slot: slot {slot} has no local export binding"
             );
             let binding = slot_name(slot);
+            let mut guard_offset = None;
             let (statement, operation) = if name == "ldlocalmodulevar" {
-                ensure!(
-                    state.definite.contains(&slot)
-                        || (crate::bindings::checked_before_effect(instructions, index)?
-                            && timing.equivalent(index)),
-                    "unproven_local_module_tdz: slot {slot} may be Hole without an immediate effect-free guard"
-                );
+                if !state.definite.contains(&slot) {
+                    guard_offset = crate::bindings::guard_before_effect(instructions, index)?;
+                    ensure!(
+                        guard_offset.is_some() && timing.equivalent(index),
+                        "unproven_local_module_tdz: slot {slot} may be Hole without an immediate effect-free guard"
+                    );
+                }
                 (
                     Stmt::Assign {
                         target: Expr::name("__abc_acc"),
@@ -286,6 +346,7 @@ pub(crate) fn recover(
                 slot,
                 binding,
                 operation,
+                guard_offset,
             });
         }
     }

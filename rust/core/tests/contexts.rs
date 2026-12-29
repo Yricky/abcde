@@ -493,6 +493,42 @@ fn module_initialization_is_at_creation_and_intersects_branches() {
     assert!(child.module_initialized.is_empty());
 }
 #[test]
+fn descendants_inherit_a_checked_export_only_after_the_guard_returns() {
+    let mut parent = method(
+        "parent",
+        0,
+        0,
+        &[
+            125, 0, 254, 9, 3, 0, 51, 0, 2, 0, 0, 100, 51, 0, 2, 0, 0, 100,
+        ],
+    );
+    parent.tries = vec![(0, 6, 0, 12, 0)];
+    let abc = fixture(
+        &[
+            root(&[51, 0, 1, 0, 0, 0, 124, 0, 101]),
+            parent,
+            method("child", 0, 0, &[125, 0, 100]),
+        ],
+        &["value"],
+        &exports(&["value"]),
+    );
+    let isa = Isa::load().unwrap();
+    let index = ContextIndex::build(&abc, &isa).unwrap();
+    let children = index
+        .contexts
+        .iter()
+        .filter(|c| c.method == abc.methods[2].offset)
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    let normal = children[0];
+    let caught = children[1];
+    assert_eq!(normal.module_initialized, [0]);
+    assert!(caught.module_initialized.is_empty());
+    assert!(index.lower_template(&abc, &isa, &normal.id).is_ok());
+    assert!(index.lower_template(&abc, &isa, &caught.id).is_err());
+}
+
+#[test]
 fn missing_dependency_and_bad_edge_do_not_erase_good_child_or_metadata() {
     let meta = Metadata {
         requests: vec!["&missing&1"],
