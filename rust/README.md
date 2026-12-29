@@ -84,6 +84,10 @@ rust/target/release/abcde module sample.hap --entry ets/modules.abc \
 rust/target/release/abcde module rust/core/tests/fixtures/array-flow/o2.abc \
   --record '&arrayflow&1' --view simplified --out array.mjs --ir array.ir.json
 
+# 单独导出已验证的 CommonJS 包装函数体
+rust/target/release/abcde module rust/core/tests/fixtures/commonjs/o2.abc \
+  --record '&legacy&1' --format commonjs --view simplified --out legacy.cjs --ir legacy.ir.json
+
 # 按 record 扫描模块恢复，默认保存前 20 个成功模块
 rust/target/release/abcde scan-modules sample.hap --out /tmp/abc-module-report
 
@@ -119,6 +123,14 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 ```
 
 库接口为 `abcde::decompile(&abc, &method, &isa)`，返回 `source`、typed IR、CFG、状态机标记、诊断和被消除的指令偏移。新增 imports、导入槽位及原始名称、局部词法槽位及调试名称提示、词法环境/常量缓冲区计数。`decompile_decoded` 可复用已解码指令；批量调用优先使用 `decompile_decoded_with_isa` 复用 ISA。`closures` 记录父/子方法、创建指令、`creation_opcode`（definefunc、definemethod 或 createobjectwithbuffer）、FunctionKind、name/length 和捕获环境身份；词法槽位携带 owner_method，区分不同函数的同偏移分配。CFG、`state_machine`、隐藏参数/词法指令的消除偏移仅描述根方法；closures、带 owner 的绑定来源和特性计数包含已展开的子函数。`emit_with_imports` 直接构造包含 import 的 Oxc Program。
+
+### 混合模块包与 CommonJS
+
+单条 \`module\` 命令按指定格式严格校验。默认 \`esm\` 生成 \`.mjs\`，\`arkts\` 生成 \`.ts\`，\`commonjs\` 生成由加载器调用的 \`.cjs\` 函数体。批量命令 \`scan-modules --format arkts\` 按记录保留两类加载方式，在同一份报告里区分 \`recovered_arkts_module\` 和 \`recovered_commonjs_module\`。后者计入 \`emitted\` 和 \`emitted_commonjs\`。前端自动选择格式，源码标签页和复制操作均支持完整、简化两个视图。
+
+CommonJS 恢复会核验入口的标记、参数个数、\`Reflect.apply\` 调用、接收者、参数数组写入顺序和目标函数归属。生成的函数体依赖原有加载器提供 \`exports\`、\`require\`、\`module\`、\`__filename\`、\`__dirname\` 五个参数，\`this\` 指向初始 \`exports\`。运行时的 \`require\` 保留为普通调用，静态导入统计不包含这些调用。丢失包装参数、替换接收者或添加未识别的入口副作用都会阻止生成。
+
+\`module-ir\` 的 \`entry_method\` 指向字节码入口，\`metadata.commonjs\` 保存入口方法、函数创建和调用位置、形参及接收者。主体 IR、CFG 和初始化统计对应 \`body_method\`。CommonJS 没有 ESM 模块字面量，序列化时省略 \`offset\`。库调用可通过 \`recover_module\` 获取 IR 并用 \`archive_format()\` 选择输出格式。Oxc 在五参数函数作用域内校验这两种视图。SDK 回编译探针对这些记录使用 \`--commonjs\` 并重新核验入口。
 
 ## 上下文发现与函数生成
 

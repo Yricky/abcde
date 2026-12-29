@@ -152,6 +152,7 @@ def check(directory):
                 ("counted-capture", "counted_capture", "while (true)", "esm"),
                 ("iterator-finally", "iterator_finally", "finally {", "esm"),
                 ("enumeration", "enumeration", " in arg0)", "esm"),
+                ("commonjs", "legacy", "require", "commonjs"),
                 ("bigint", "bigint", "18446744073709551615n", "esm"),
                 ("concurrent", "concurrent", '"use concurrent";', "arkts"),
                 ("shared-module", "entry", 'from "&ledger&1"', "arkts"),
@@ -167,7 +168,7 @@ def check(directory):
                 page.get_by_role("textbox", name="文件路径").fill(str(path))
                 button("打开路径").click()
                 pane.locator(".tree-row-leaf").filter(has_text=re.compile(re.escape(record))).first.click()
-                suffix = ".ts" if dialect == "arkts" else ".mjs"
+                suffix = {"arkts": ".ts", "commonjs": ".cjs", "esm": ".mjs"}[dialect]
                 # Two sessions can expose the same record name.
                 expect(page.get_by_role("tab", name=name + suffix, exact=True, selected=True)).to_have_count(1)
                 expect(mode).to_have_value("full")

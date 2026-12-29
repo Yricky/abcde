@@ -3,6 +3,7 @@ mod ir_report;
 use abcde::{
     abc::{Abc, Method},
     isa::Isa,
+    module::ModuleFormat,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -23,8 +24,8 @@ const USAGE: &str = "abcde — Ark ABC → CFG → source IR → Oxc AST → Jav
   abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json] [--view full|simplified]
   abcde method-ir <input> --method 0xOFFSET [--entry name] --out method.ir.json
   abcde module-ir <input> --record <exact-record-name> [--entry name] --out module.ir.json
-  abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts] [--view full|simplified]
-  abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts]
+  abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts|commonjs] [--view full|simplified]
+  abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts|commonjs]
   abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all]
   abcde index-contexts <input> --out <new-report-directory>
   abcde context-ir <input> --context <explicit-context-id> [--entry name] --out <new-ir-file>
@@ -34,9 +35,10 @@ method-ir and module-ir export source IR, control flow, def-use and call origins
 context-ir produces IR with explicit external binding requirements, not standalone JavaScript.
 index-contexts discovers relationships independently of whole-function generation.
 scan processes every ABC entry and every method by default. It records failures explicitly.
-Method output is reconstructed fragments. module/scan-modules recover the supported ESM subset; original TypeScript is not recovered.
---emit-all writes each supported method/module; otherwise scans retain 20 source/IR samples per ABC.
---format defaults to esm (.mjs). arkts emits Ark import lazy syntax in .ts files; it requires an Ark compiler/runtime.
+Method output consists of reconstructed fragments. Module output preserves the verified record loader.
+--emit-all writes each supported method/module. Scans normally retain 20 source/IR samples per ABC.
+--format defaults to esm (.mjs). commonjs emits a verified loader body (.cjs).
+arkts requires the Ark compiler/runtime. scan-modules --format arkts keeps CommonJS records as .cjs alongside .ts files.
 ";
 
 struct Args {
@@ -137,8 +139,8 @@ impl Args {
         }
         if let Some(format) = options.get("--format") {
             ensure!(
-                matches!(format.as_str(), "esm" | "arkts"),
-                "invalid --format: expected esm or arkts"
+                matches!(format.as_str(), "esm" | "arkts" | "commonjs"),
+                "invalid --format: expected esm, arkts or commonjs"
             );
         }
         Ok(Some(Self {
@@ -175,11 +177,21 @@ impl Args {
             Ok(std::borrow::Cow::Borrowed(full))
         }
     }
-    fn module_format(&self) -> abcde::module::ModuleFormat {
-        if self.get("--format") == Some("arkts") {
-            abcde::module::ModuleFormat::ArkTs
-        } else {
-            abcde::module::ModuleFormat::EcmaScript
+    fn module_format(&self) -> ModuleFormat {
+        match self.get("--format") {
+            Some("arkts") => ModuleFormat::ArkTs,
+            Some("commonjs") => ModuleFormat::CommonJs,
+            _ => ModuleFormat::EcmaScript,
+        }
+    }
+    fn scan_kind(&self) -> &'static str {
+        if self.command != "scan-modules" {
+            return "method_fragments";
+        }
+        match self.module_format() {
+            ModuleFormat::ArkTs => "recovered_arkts_modules",
+            ModuleFormat::CommonJs => "recovered_commonjs_modules",
+            ModuleFormat::EcmaScript => "recovered_es_modules",
         }
     }
     fn get(&self, key: &str) -> Option<&str> {
@@ -475,6 +487,7 @@ fn index_contexts(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                 "decoded_methods":index.methods.iter().filter(|m|m.decoded).count(),
                 "ownership_proven_relationships":index.creations.iter().filter(|edge|edge.ownership_proven).count(),
                 "parsed_module_records":index.records.iter().filter(|record|record.metadata.is_some()).count(),
+                "verified_commonjs_roots":index.records.iter().filter(|record|record.commonjs.is_some()).count(),
                 "verified_module_roots":index.records.iter().filter(|record|record.verified_root).count()},
             "method_records":format!("{directory}/methods.jsonl"),
             "record_records":format!("{directory}/records.jsonl"),
@@ -760,10 +773,10 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
             } else {
                 "Every emitted module passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program."
             },
-            "Counts cover ABC records, including rejected non-ESM records; they are separate from method coverage. Unsupported records have no generated stubs.",
-            "emitted counts complete validated module sources; module_files_written counts actual files (.mjs for esm, .ts for arkts). Use --emit-all to materialize every success. Context-index records and method fragments are not module files.",
-            "Supported initializers preserve proven first-store top-level lexical declarations across control flow, shared local slots, live exports and ordered eager requests. Serialized requests require a compatible dependency loader.",
-            "Dependencies not verified as same-ABC ESM produce warnings and retain their requests. Independent namespace checks still apply. Shared/top-level-await modules, ambiguous initialization/captures and unsupported class/exception semantics are rejected. The esm format also rejects lazy requests; arkts preserves supported ordinary lazy imports. Dependencies are checked independently of their own output format.",
+            "Counts cover all ABC records. Unsupported records retain diagnostics. Method coverage is reported separately.",
+            "emitted counts validated module sources and module_files_written counts actual files. Use --emit-all to materialize every success. Ark scans keep verified CommonJS bodies as .cjs alongside .ts files.",
+            "Ark output preserves verified shared and lazy bindings. Namespace imports require same-ABC ESM. Unverified named dependencies keep their original requests and produce warnings. Top-level await and ambiguous initialization or captures are rejected.",
+            "CommonJS sources validate in the five-parameter loader scope. CFG and initializer metrics describe the wrapper body. Dynamic require calls are excluded from the static dependency counts.",
             "Async recovery covers proven FunctionKind 4 compiler wrappers and ordinary await/resume sequences, including supported branches and user catches. recovered_async_instances counts expanded function instances; recovered_async_awaits counts verified await sites. Other async/generator protocols and original TypeScript types remain unsupported.",
         ]
     } else {
@@ -778,7 +791,7 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
         "isa_schema_version":isa.version,"input":args.input,"input_sha256":input_sha,
         "elapsed_seconds":started.elapsed().as_secs_f64(),"method_limit_per_abc":if args.command=="scan" {args.get("--limit")} else {None},
         "record_limit_per_abc":if args.command=="scan-modules" {args.get("--limit")} else {None},
-        "output_kind":if args.command == "scan-modules" {if args.module_format() == abcde::module::ModuleFormat::ArkTs {"recovered_arkts_modules"} else {"recovered_es_modules"}} else {"method_fragments"},
+        "output_kind":args.scan_kind(),
         "module_format":if args.command == "scan-modules" {Some(args.get("--format").unwrap_or("esm"))} else {None},"original_source_recovered":false,"complete":reports.iter().all(|e|e["complete"]==true),
         "notes":notes,"entries":reports});
     write_json(&out.join("summary.json"), &report)?;
@@ -811,6 +824,7 @@ struct ModuleCounts {
     records_scanned: usize,
     emitted: usize,
     module_files_written: usize,
+    emitted_commonjs: usize,
     emitted_with_initializer_control_flow: usize,
     emitted_with_initializer_exception_regions: usize,
     recovery_failed: usize,
@@ -851,9 +865,23 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
     for (index, class) in abc.classes.iter().take(args.limit(usize::MAX)?).enumerate() {
         counts.records_scanned += 1;
         let mut record = json!({"record":class.name});
-        match abcde::module::decompile_with_format(abc, &class.name, isa, args.module_format()) {
+        let result = (|| {
+            let mut format = args.module_format();
+            if format == ModuleFormat::ArkTs && abc.is_commonjs(&class.name)? {
+                format = ModuleFormat::CommonJs;
+            }
+            abcde::module::decompile_with_format(abc, &class.name, isa, format)
+        })();
+        match result {
             Ok(result) => {
                 counts.emitted += 1;
+                let body = if let Some(origin) = &result.metadata.commonjs {
+                    counts.emitted_commonjs += 1;
+                    record["commonjs"] = json!(origin);
+                    origin.body_method
+                } else {
+                    result.entry_method
+                };
                 counts.emitted_with_lazy_requests +=
                     usize::from(result.metadata.has_lazy_requests());
                 counts.recovered_lazy_requests += result
@@ -871,7 +899,7 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
                         .lowered
                         .exception_origins
                         .iter()
-                        .any(|origin| origin.owner_method == result.entry_method),
+                        .any(|origin| origin.owner_method == body),
                 );
                 counts.emitted_with_exception_regions +=
                     usize::from(!result.lowered.exception_origins.is_empty());

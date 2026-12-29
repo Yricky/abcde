@@ -74,6 +74,33 @@ fn async_module_source_is_returned_through_workspace() {
     workspace.shutdown();
 }
 #[test]
+fn commonjs_module_selects_its_loader_scope_in_both_views() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!(
+        "../../../core/tests/fixtures/commonjs/o0.abc"
+    ))
+    .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let module = success(
+        &workspace,
+        json!({"operation":"module","session":opened["id"],"record":"&legacy&1"}),
+    );
+    assert_eq!(module["source_format"], "commonjs");
+    assert_eq!(module["source_extension"], "cjs");
+    assert_eq!(module["source_validation"], "oxc_commonjs_wrapper");
+    assert!(module["imports"].as_array().unwrap().is_empty());
+    assert!(module["exports"].is_null());
+    assert_ne!(module["source"], module["simplified_source"]);
+    for key in ["source", "simplified_source"] {
+        let src = module[key].as_str().unwrap();
+        assert!(src.contains("require") && src.contains("exports"));
+        assert!(!src.contains("import "));
+    }
+    workspace.shutdown();
+}
+
+#[test]
 fn concurrent_module_selects_arkts_for_both_views_without_lazy_imports() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(include_bytes!(

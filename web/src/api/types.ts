@@ -56,8 +56,8 @@ export type ModuleDetail = ModuleBrief & {
   source: string | null;
   simplified_source: string | null;
   simplification_diagnostic: string | null;
-  source_format: "esm" | "arkts" | null;
-  source_extension: "mjs" | "ts" | null;
+  source_format: "esm" | "arkts" | "commonjs" | null;
+  source_extension: "mjs" | "ts" | "cjs" | null;
   source_validation: string | null;
   request_phases: ("eager" | "lazy")[] | null;
   phase_table_offset: number | null;

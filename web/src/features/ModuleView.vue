@@ -32,6 +32,12 @@ watch(module, (value) => {
     tab.tab.label = `${value.name}.${value.source_extension}`;
   }
 }, { immediate: true });
+const sourceStatus = computed(() => {
+  if (module.value?.source == null) return "无法完整恢复";
+  if (module.value.source_format === "commonjs") return "CommonJS 源码已恢复";
+  if (module.value.source_format === "arkts") return "Ark 源码已恢复";
+  return "恢复完成";
+});
 const sourceMode = computed(() =>
   tab.sourceMode === "simplified" && module.value?.simplified_source != null
     ? "simplified"
@@ -85,7 +91,7 @@ const methods = computed(() => {
         v-if="module"
         class="status-label"
         :class="{ warning: module.source === null }"
-        >{{ module.source === null ? "无法完整恢复" : module.source_format === "arkts" ? "Ark 源码已恢复" : "恢复完成" }}</span
+        >{{ sourceStatus }}</span
       >
     </div>
     <TaskStatus

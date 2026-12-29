@@ -94,7 +94,7 @@ export function useWorkspace() {
     if (!tab) {
       tabs.value.push({ id, workspace: file.id, entry, kind, object, label });
       // Return the same reactive object used by the document strip. Module
-      // metadata can change the provisional .mjs suffix to .ts after loading.
+      // metadata can change the provisional .mjs suffix to .ts or .cjs after loading.
       tab = tabs.value[tabs.value.length - 1];
     }
     activeId.value = id;

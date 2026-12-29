@@ -587,13 +587,16 @@ impl State {
                 let recovered = if let Some(error) = metadata_error {
                     Err(error)
                 } else {
-                    let format = if has_concurrent
+                    let format = if abc.is_commonjs(record).unwrap_or(false) {
+                        abcde::module::ModuleFormat::CommonJs
+                    } else if has_concurrent
                         || !sendable_classes.is_empty()
                         || metadata.as_ref().is_some_and(|m| {
                             m.has_lazy_requests()
                                 || m.shared
                                 || abc.has_shared_request(m).unwrap_or(false)
-                        }) {
+                        })
+                    {
                         abcde::module::ModuleFormat::ArkTs
                     } else {
                         abcde::module::ModuleFormat::EcmaScript
@@ -618,10 +621,10 @@ impl State {
                             };
                         (
                             Some(value.source),
-                            Some(if value.format == abcde::module::ModuleFormat::ArkTs {
-                                "arkts"
-                            } else {
-                                "esm"
+                            Some(match value.format {
+                                abcde::module::ModuleFormat::CommonJs => "commonjs",
+                                abcde::module::ModuleFormat::ArkTs => "arkts",
+                                abcde::module::ModuleFormat::EcmaScript => "esm",
                             }),
                             Some(value.format.extension()),
                             Some(value.format.validation()),
