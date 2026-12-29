@@ -195,16 +195,21 @@ pub(super) fn verify_refreshes(
     let locals = i64::from(code.num_vregs);
     let limit = locals + i64::from(code.num_args);
     let mut refreshes = BTreeSet::new();
-    for i in span
-        .iter()
-        .filter(|i| i.name == "mov" && !private_copies.contains(&i.offset))
-    {
+    let mode = scratch[2];
+    let mut mode_overwritten = false;
+    for i in span {
+        // O2 can refresh a handler snapshot from the old local up
+        // to the mode store. Require the same entry equality below.
+        mode_overwritten |= writes_register(i, mode);
+        if i.name != "mov" || private_copies.contains(&i.offset) {
+            continue;
+        }
         let pair = (i.operand(0)?, i.operand(1)?);
         ensure!(
             (0..locals).contains(&pair.0)
                 && ((0..locals).contains(&pair.1) || (locals + 2..limit).contains(&pair.1))
                 && !scratch.contains(&pair.0)
-                && !scratch.contains(&pair.1),
+                && (!scratch.contains(&pair.1) || (pair.1 == mode && !mode_overwritten)),
             "pc 0x{:x}: refresh aliases resume scratch",
             i.offset
         );

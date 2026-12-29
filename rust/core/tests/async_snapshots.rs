@@ -137,3 +137,90 @@ fn prior_equalities_must_hold_before_the_await_on_every_path() {
     i.operands = isa.decode(&[0x44, 0x76]).unwrap().remove(0).operands;
     assert!(async_recovery::recover(method, &bad).is_err());
 }
+
+#[test]
+fn the_pre_suspend_snapshot_can_be_refreshed_only_before_the_mode_store() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/async-mode-reuse/o0.abc").as_slice(),
+        include_bytes!("fixtures/async-mode-reuse/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&async_mode_reuse&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script = r#"
+const vm=require('node:vm'),assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);await m.link(()=>assert.fail());await m.evaluate();
+    const query=m.namespace.query.bind({convert:x=>x+1}),err={},second={};
+    for(const fail of ['none','open','read','report','close']){
+        let calls=0,reports=0;
+        const file={
+            async read(){if(fail!=='none')throw err;return {value:3}},
+            async close(){assert.equal(this,file);if(++calls===1 && fail==='close')throw second}
+        };
+        const outcome=query({open(){if(fail==='open')throw err;return file}},e=>{
+            reports++;assert.equal(e,err);if(fail==='report')throw second;
+        });
+        if(fail==='close'||fail==='report')await assert.rejects(outcome,e=>e===second);
+        else if(fail==='none')assert.equal(await outcome,4);
+        else assert.deepEqual(await outcome,{ok:true});
+        // es2abc protects the inlined cleanup on the catch's return.
+        assert.equal(calls,fail==='open'?0:fail==='close'?2:1);
+        assert.equal(reports,fail==='none'?0:1);
+    }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#
+            .replace("$SRC", &serde_json::to_string(&source).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let abc = Abc::parse(include_bytes!("fixtures/async-mode-reuse/o2.abc").to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#query"))
+        .unwrap();
+    let instructions = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let at = |pc| instructions.iter().position(|i| i.offset == pc).unwrap();
+    let refresh = at(0xc5);
+    assert!(
+        async_recovery::recover(method, &instructions)
+            .unwrap()
+            .origin
+            .removed_offsets
+            .contains(&0xc5)
+    );
+    // A later copy sees the numeric mode. An earlier copy of another
+    // register gives no equality on the direct rejection edge.
+    let mut late = instructions.clone();
+    let mut order = late[refresh..=at(0xca)].to_vec();
+    order.rotate_left(1);
+    for (target, src) in late[refresh..].iter_mut().zip(order) {
+        target.name = src.name;
+        target.operands = src.operands;
+        target.acc = src.acc;
+    }
+    let mut stale = instructions;
+    stale
+        .iter_mut()
+        .find(|i| i.offset == 0x9f)
+        .unwrap()
+        .operands[1]
+        .value = 3;
+    for changed in [late, stale] {
+        assert!(async_recovery::recover(method, &changed).is_err());
+    }
+}

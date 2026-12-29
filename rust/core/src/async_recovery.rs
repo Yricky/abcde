@@ -370,7 +370,7 @@ fn recover_inner(
         );
         // Extra local copies are admissible only if the very same
         // snapshots were already committed on every entry to the await.
-        // Neither the source nor the destination can be a resume scratch.
+        // The old mode slot may be read only before its protocol store.
         if span.len() != tail.len() {
             carrier::verify_refreshes(
                 instructions,
