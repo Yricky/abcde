@@ -603,6 +603,19 @@ fn verify_loop(
         let mut pos = end_of_close;
         let mut positions = [0; CLOSE.len()];
         for slot in (1..positions.len()).rev() {
+            // Some optimizers remove every store of the debug completion
+            // record but retain its three constant loads. The next LDA
+            // overwrites ACC before any read. No other opcode is skipped.
+            if slot == 4
+                && let Some(start) = pos.checked_sub(3)
+                && ins[start..pos].iter().map(|i| i.name.as_str()).eq([
+                    "ldtrue",
+                    "ldundefined",
+                    "ldhole",
+                ])
+            {
+                pos = start;
+            }
             loop {
                 pos = pos.checked_sub(1).context("truncated IteratorClose")?;
                 if slot == 12 && ins[pos].name == "jmp" && ins[positions[13]].name == "jmp" {
@@ -686,7 +699,6 @@ fn verify_loop(
             && h[7].operand(1)? == iterator
             && h[9].operand(0)? == step
             && h[13].operand(0)? == step
-            && (debug || item == step)
             && (!aliases || !debug)
             && (debug || f[9].operand(1)? == close)
             && f[11].operand(0)? == close
@@ -740,6 +752,9 @@ fn verify_loop(
         (&footer[29], &footer[22])
     } else {
         close_start = back + close_indices[4] + 1;
+        if ins[close_start].name == "ldtrue" {
+            close_start += 3;
+        }
         let spill = verify_spills(footer, &close_indices, error, saved_iterator, close, code)?;
         let split = footer[close_indices[13] + 1..close_indices[14]]
             .iter()
@@ -754,7 +769,10 @@ fn verify_loop(
         } else {
             first_nop(footer, close_indices[14])
         };
-        let latch = if detached_backedge {
+        // A return at the end of the body can share the detached
+        // continue target with earlier branches. Keep that terminal arm
+        // inside the body so the inline completion is still mandatory.
+        let latch = if detached_backedge && !is_exit(&f[0].name) {
             ensure!(
                 f[0].name == "jmp" && jump_target(f[0])? == ins[end - 1].offset,
                 "unverified iterator latch"
@@ -928,7 +946,10 @@ fn verify_loop(
                 && saved_iterator != saved_done
                 && [saved_iterator, saved_done]
                     .iter()
-                    .all(|r| !scratch.contains(r) && *r != item),
+                    // After step.value the result object is dead. O2 can
+                    // reuse that slot for an exception snapshot when the
+                    // item lives in a separate loop-carried register.
+                    .all(|r| ![iterator, next, done, item].contains(r)),
             "invalid iterator handler snapshot registers"
         );
         let mut saved = BTreeSet::new();

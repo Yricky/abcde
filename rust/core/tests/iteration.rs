@@ -194,3 +194,44 @@ fn only_an_isolated_empty_catch_all_may_be_ignored() {
     wrong[i + 3].name = "return".into();
     assert!(layout(&wrong).is_err());
 }
+
+#[test]
+fn unused_close_record_loads_must_be_overwritten_before_observation() {
+    let mut abc = Abc::parse(include_bytes!("fixtures/iteration/o2.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    let idx = abc
+        .methods
+        .iter()
+        .position(|m| m.name.ends_with("#run"))
+        .unwrap();
+    let code = abc.methods[idx].code.as_mut().unwrap();
+    let mut bytes = code.bytes.read().unwrap();
+    // Replay the older optimizer's exceptional-close tail. Only the done
+    // branches cross these three otherwise dead, single-byte constant loads.
+    let insert = 0x48;
+    for jump in [0x29, 0x46] {
+        bytes[jump + 1] += 3;
+    }
+    bytes.splice(insert..insert, [2, 0, 112]); // ldtrue, ldundefined, ldhole
+    code.bytes = bytes.into();
+    for t in &mut code.tries {
+        if t.start >= insert as u32 {
+            t.start += 3;
+        }
+        for c in &mut t.catches {
+            if c.handler_pc >= insert as u32 {
+                c.handler_pc += 3;
+            }
+        }
+    }
+    let mut ins = code.decode(&isa).unwrap();
+    let method = &abc.methods[idx];
+    let valid = abcde::decompile_decoded(&abc, method, &ins).unwrap();
+    assert!(valid.source.contains(" of "));
+    let mut observed = isa.decode(&[97, 3]).unwrap().remove(0);
+    let slot = ins.iter_mut().find(|i| i.offset == 0x49).unwrap();
+    observed.offset = slot.offset;
+    observed.size = slot.size;
+    *slot = observed;
+    assert!(abcde::decompile_decoded(&abc, method, &ins).is_err());
+}

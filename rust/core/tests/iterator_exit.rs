@@ -13,10 +13,34 @@ const O2: &[u8] = include_bytes!("fixtures/iterator-exit/o2.abc");
 
 #[test]
 fn native_iteration_preserves_completion_order_and_error_priority() {
+    compare_exits(
+        [O0, O2],
+        "&iterator_exit&1",
+        include_str!("fixtures/iterator-exit/source.js"),
+        5,
+    );
+}
+
+const EARLY: [&[u8]; 2] = [
+    include_bytes!("fixtures/iterator-early/o0.abc"),
+    include_bytes!("fixtures/iterator-early/o2.abc"),
+];
+
+#[test]
+fn split_item_and_detached_continue_keep_the_return_and_last_result() {
+    compare_exits(
+        EARLY,
+        "&iterator_early&1",
+        include_str!("fixtures/iterator-early/source.js"),
+        2,
+    );
+}
+
+fn compare_exits(fixtures: [&[u8]; 2], record: &str, original: &str, loops: usize) {
     let isa = Isa::load().unwrap();
-    for bytes in [O0, O2] {
+    for bytes in fixtures {
         let abc = Abc::parse(bytes.to_vec()).unwrap();
-        let m = module::recover_module(&abc, "&iterator_exit&1", &isa).unwrap();
+        let m = module::recover_module(&abc, record, &isa).unwrap();
         let index = Index::module(&m).unwrap();
         index.dataflow().unwrap();
         assert_eq!(
@@ -25,7 +49,7 @@ fn native_iteration_preserves_completion_order_and_error_priority() {
                 .iter()
                 .filter(|s| matches!(s.node.kind, Stmt::ForOf { .. }))
                 .count(),
-            5
+            loops
         );
         assert!(
             index
@@ -86,7 +110,8 @@ function observe(fn, event, close) {{
     }}
     try {{
         const value = fn(items,test,after);
-        return [log,'ok',value===item?'item':value===result?'result':value];
+        return [log,'ok',value===item?'item':value===result?'result':value===bodyError?'caught-body':
+            value===closeError?'caught-close':value instanceof TypeError?'caught-type':value];
     }} catch(e) {{
         if(e===item) return [log,'item'];
         if(e===bodyError) return [log,'body'];
@@ -103,7 +128,7 @@ function observe(fn, event, close) {{
             assert.deepEqual(observe(b[name],event,close),observe(a[name],event,close),[name,event,close].join('/'));
 }})().catch(e=>{{console.error(e);process.exitCode=1}});
 "#,
-                serde_json::to_string(include_str!("fixtures/iterator-exit/source.js")).unwrap(),
+                serde_json::to_string(original).unwrap(),
                 serde_json::to_string(&source).unwrap()
             );
             let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
@@ -298,5 +323,31 @@ fn context_discovery_keeps_real_captures_and_private_completion_state_separate()
             children += 1;
         }
         assert_eq!(children, 2, "{:?}", index.diagnostics);
+    }
+}
+
+#[test]
+fn split_step_and_continue_targets_must_remain_private() {
+    let abc = Abc::parse(EARLY[1].to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    for (name, pc, operand, value) in [
+        ("run", 0x35, 0, 1),            // item clobbers the iterator
+        ("run", 0x37, 1, 2),            // snapshot copies next instead of iterator
+        ("run", 0x3d, 1, 4),            // callback reads private step
+        ("run", 0xb9, 0, 4),            // final step is live after exhaustion
+        ("scan", 0xcd, 0, 0x1a - 0xcd), // detached jump into the middle of the test
+        ("scan", 0x40, 0, 0xa6 - 0x40), // continue bypasses the inline close
+    ] {
+        let method = abc
+            .methods
+            .iter()
+            .find(|m| m.name.ends_with(&format!("#{name}")))
+            .unwrap();
+        let mut code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+        code.iter_mut().find(|i| i.offset == pc).unwrap().operands[operand].value = value;
+        assert!(
+            abcde::decompile_decoded(&abc, method, &code).is_err(),
+            "accepted {name} at {pc:#x}"
+        );
     }
 }
