@@ -60,7 +60,7 @@ impl Loop {
     fn owns(&self, r: &crate::exception::Region, ins: &[Instruction]) -> bool {
         (r.start == ins[self.body].offset && r.handler == ins[self.handler].offset)
             || (r.start == ins[self.close].offset && r.handler == self.close_handler)
-            || self.completions.iter().any(|c| r.start == c.close_pc)
+            || self.completions.iter().any(|c| c.owns(r))
             || self
                 .protected
                 .regions
@@ -96,7 +96,17 @@ impl Loop {
                     || (i.offset < ins[self.test].offset && i.name == "mov"))
                     && matches!(i.name.as_str(), "sta" | "mov")
                 {
-                    scratch.insert(i.operand(0)?);
+                    let register = i.operand(0)?;
+                    // A nested return marks the enclosing frame closed.
+                    // Its handler inputs were checked for each possible
+                    // failing close, including failures in the inner frame.
+                    if !self
+                        .completions
+                        .iter()
+                        .any(|c| c.proves_handler_input(i.offset, register, handler, ins))
+                    {
+                        scratch.insert(register);
+                    }
                 }
             }
             let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
@@ -320,8 +330,15 @@ impl Iterations {
                 shapes.push(Shape::discover(ins, layout, at).with_context(|| core(at))?);
             }
         }
-        for shape in shapes {
+        let mut shapes = shapes.into_iter();
+        while let Some(shape) = shapes.next() {
             let at = shape.at;
+            let parents = shapes
+                .as_slice()
+                .iter()
+                .filter(|parent| parent.body <= at && shape.end <= parent.back + 1)
+                .map(|parent| parent.frame(ins))
+                .collect::<Result<Vec<_>>>()?;
             let info = verify_loop(
                 abc,
                 method,
@@ -329,6 +346,7 @@ impl Iterations {
                 ins,
                 layout,
                 shape,
+                &parents,
                 &result.loops,
                 &result.patterns,
             )
@@ -395,6 +413,25 @@ impl Iterations {
                     ensure!(info.exit >= info.end, "orphaned backward iterator exit");
                     result.outer.dispatch(head)
                 };
+                // A user catch between any two loops would intercept a
+                // close failure before it reached the next verified frame.
+                for c in &info.completions {
+                    let mut child = info;
+                    for frame in &c.parents {
+                        let outer = result
+                            .loops
+                            .iter()
+                            .find(|l| (l.body..l.back).contains(&child.head))
+                            .context("orphaned nested return")?;
+                        ensure!(
+                            outer.handler == frame.handler
+                                && outer.protected.dispatch(ins[child.head].offset)
+                                    == Dispatch::Propagate,
+                            "intervening catch on nested return"
+                        );
+                        child = outer;
+                    }
+                }
                 info.check_dispatch(code, ins, layout, expected)?;
             }
         }
@@ -468,6 +505,7 @@ fn verify_loop(
     ins: &[Instruction],
     layout: &ExceptionLayout,
     shape: Shape,
+    parents: &[Frame],
     later: &[Loop],
     patterns: &[Pattern],
 ) -> Result<Loop> {
@@ -678,7 +716,6 @@ fn verify_loop(
     for child in &children {
         ensure!(
             child.end <= body_end
-                && child.completions.iter().all(|c| c.exit == Exit::Break)
                 && (continue_pcs.contains(&ins[child.exit].offset)
                     || (child.end..=body_end).contains(&child.exit) && child.exit != handler),
             "overlapping iterator or nonlocal nested exit"
@@ -729,6 +766,7 @@ fn verify_loop(
         ins,
         layout,
         frame,
+        parents,
         exit,
     }
     .verify(body, body_end, &key, &child_owns, &children)?;
@@ -749,7 +787,7 @@ fn verify_loop(
                     && ins[body].offset <= r.handler
                     && r.handler <= ins[body_end].offset
                     && r.handler != f[1].offset
-                    && !completions.iter().any(|c| c.close_pc == r.start)
+                    && !completions.iter().any(|c| c.owns(r))
                     && !child_owns(r)
             })
             .cloned()
@@ -923,8 +961,22 @@ fn verify_loop(
         );
         hidden.extend(c.start..c.end);
     }
+    // A descendant's proven return unwinds every enclosing frame.
+    // All of its paths terminate, so those stores cannot reach a new test.
+    let mut unwinds = BTreeSet::new();
+    for child in later.iter().filter(|l| (body..body_end).contains(&l.head)) {
+        for c in &child.completions {
+            if let Exit::Return(result) = c.exit {
+                ensure!(
+                    c.parents.contains(&frame) && result.is_none_or(|r| !private.contains(&r)),
+                    "nested return bypasses enclosing iterator or exposes its state"
+                );
+                unwinds.extend(c.start..c.end);
+            }
+        }
+    }
     for (index, i) in ins.iter().enumerate() {
-        if hidden.contains(&index) {
+        if hidden.contains(&index) || unwinds.contains(&index) {
             continue;
         }
         if (user_start..user_end).contains(&index) {

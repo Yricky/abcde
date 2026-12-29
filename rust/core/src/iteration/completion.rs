@@ -18,8 +18,34 @@ pub(crate) struct Completion {
     pub start: usize,
     pub end: usize,
     pub close_pc: u32,
+    additional_closes: Vec<u32>,
+    pub(super) parents: Vec<Frame>,
     pub exit: Exit,
     pub copies: Vec<ResultCopy>,
+}
+
+impl Completion {
+    pub(super) fn owns(&self, region: &crate::exception::Region) -> bool {
+        self.close_pc == region.start || self.additional_closes.contains(&region.start)
+    }
+
+    pub(super) fn proves_handler_input(
+        &self,
+        pc: u32,
+        reg: i64,
+        handler: u32,
+        ins: &[Instruction],
+    ) -> bool {
+        (ins[self.start].offset..ins[self.end].offset).contains(&pc)
+            && self
+                .parents
+                .first()
+                .is_some_and(|f| ins[f.handler].offset == handler)
+            && self
+                .parents
+                .iter()
+                .any(|f| reg == f.saved_done || reg == f.saved_iterator)
+    }
 }
 
 /// A live value selected identically on every successful close path.
@@ -33,13 +59,13 @@ pub(crate) struct ResultCopy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Value {
     Input(i64),
-    Iterator,
+    Iterator(usize),
     Bool(bool),
     Undefined,
     Hole,
-    Method,
-    Object,
-    Primitive,
+    Method(usize),
+    Object(usize),
+    Primitive(usize),
     Error,
     TypeError,
 }
@@ -65,6 +91,7 @@ pub(super) struct Protocol<'a> {
     pub ins: &'a [Instruction],
     pub layout: &'a ExceptionLayout,
     pub frame: Frame,
+    pub parents: &'a [Frame],
     pub exit: usize,
 }
 
@@ -104,21 +131,33 @@ impl Protocol<'_> {
     fn run(
         &self,
         range: std::ops::Range<usize>,
-        scenario: Scenario,
+        scenarios: &[Scenario],
         visited: &mut BTreeSet<usize>,
         writes: &mut BTreeSet<i64>,
     ) -> Result<(Outcome, State)> {
         use Value::*;
         let mut state = State {
-            registers: BTreeMap::from([
-                (self.frame.iterator, Iterator),
-                (self.frame.saved_iterator, Iterator),
-                (self.frame.done, Bool(false)),
-                (self.frame.saved_done, Bool(false)),
-            ]),
+            registers: BTreeMap::new(),
             acc: None,
             last_store: BTreeMap::new(),
         };
+        let frames = || std::iter::once(&self.frame).chain(self.parents);
+        for (n, frame) in frames().enumerate() {
+            for (register, value) in [
+                (frame.iterator, Iterator(n)),
+                (frame.saved_iterator, Iterator(n)),
+                (frame.done, Bool(false)),
+                (frame.saved_done, Bool(false)),
+            ] {
+                ensure!(
+                    state
+                        .registers
+                        .insert(register, value)
+                        .is_none_or(|v| v == value),
+                    "conflicting nested iterator bindings"
+                );
+            }
+        }
         // A folded done test can free the original register. Its value
         // cannot drive a private branch or be assumed false at this point.
         if self.frame.done != self.frame.saved_done
@@ -129,9 +168,10 @@ impl Protocol<'_> {
         {
             state.registers.remove(&self.frame.done);
         }
+        let mut depth = 0;
         let mut lookup = false;
         let mut called = false;
-        let mut checked = false;
+        let mut failed = false;
         let mut pos = range.start;
         let mut budget = range.len();
         let result = loop {
@@ -182,35 +222,54 @@ impl Protocol<'_> {
                     ensure!(matches!(state.acc()?, Bool(_)), "invalid done flag")
                 }
                 "ldobjbyname" => {
-                    ensure!(!lookup && state.acc()? == Iterator, "invalid close lookup");
+                    ensure!(
+                        !failed && !lookup && state.acc()? == Iterator(depth),
+                        "invalid close lookup"
+                    );
                     lookup = true;
-                    match scenario {
+                    match scenarios.get(depth).context("unexpected close lookup")? {
                         Scenario::GetterThrows => thrown = Some(Error),
                         Scenario::Absent => state.acc = Some(Undefined),
-                        _ => state.acc = Some(Method),
+                        _ => state.acc = Some(Method(depth)),
                     }
                 }
                 "eq" => {
                     // The compiler compares the looked-up method loosely to
                     // undefined, so null and undefined both take this edge.
+                    let value = state.get(r(1)?);
                     ensure!(
                         lookup
+                            && !failed
+                            && !called
                             && state.acc()? == Undefined
-                            && matches!(state.get(r(1)?), Method | Undefined),
+                            && (value == Method(depth) || value == Undefined),
                         "invalid close nullish check"
                     );
-                    state.acc = Some(Bool(state.get(r(1)?) == Undefined));
+                    let absent = value == Undefined;
+                    ensure!(
+                        absent == (scenarios.get(depth) == Some(&Scenario::Absent)),
+                        "wrong close method"
+                    );
+                    state.acc = Some(Bool(absent));
+                    if absent {
+                        depth += 1;
+                        lookup = false;
+                    }
                 }
                 "callthis0" => {
                     ensure!(
-                        !called && state.acc()? == Method && state.get(r(1)?) == Iterator,
+                        lookup
+                            && !failed
+                            && !called
+                            && state.acc()? == Method(depth)
+                            && state.get(r(1)?) == Iterator(depth),
                         "invalid close receiver"
                     );
                     called = true;
-                    match scenario {
+                    match scenarios.get(depth).context("unexpected close call")? {
                         Scenario::CallThrows => thrown = Some(Error),
-                        Scenario::ReturnsPrimitive => state.acc = Some(Primitive),
-                        Scenario::ReturnsObject => state.acc = Some(Object),
+                        Scenario::ReturnsPrimitive => state.acc = Some(Primitive(depth)),
+                        Scenario::ReturnsObject => state.acc = Some(Object(depth)),
                         _ => bail!("unexpected close call"),
                     }
                 }
@@ -223,11 +282,14 @@ impl Protocol<'_> {
                     state.acc = Some(Bool(a != b));
                 }
                 "throw.ifnotobject" => {
-                    ensure!(!checked, "multiple close result checks");
-                    checked = true;
+                    ensure!(called && !failed, "unexpected close result check");
                     match state.get(r(0)?) {
-                        Object => {}
-                        Primitive => thrown = Some(TypeError),
+                        Object(n) if n == depth => {
+                            depth += 1;
+                            called = false;
+                            lookup = false;
+                        }
+                        Primitive(n) if n == depth => thrown = Some(TypeError),
                         _ => bail!("invalid close result check"),
                     }
                 }
@@ -247,16 +309,20 @@ impl Protocol<'_> {
                 _ => bail!("unexpected instruction in IteratorClose"),
             }
             if let Some(error) = thrown {
+                failed = true;
                 let Dispatch::Handler(pc) = self.layout.dispatch(i.offset) else {
-                    break Outcome::Throw(error);
+                    bail!("close bypassed the iterator handler")
                 };
                 if pc == self.ins[self.frame.handler].offset {
                     // The exceptional close sees done=true, so it must
                     // rethrow this completion without a second lookup.
-                    ensure!(
-                        state.get(self.frame.saved_done) == Bool(true),
-                        "close would run twice"
-                    );
+                    for (n, frame) in frames().enumerate() {
+                        ensure!(
+                            state.get(frame.saved_done) == Bool(n <= depth)
+                                && (n <= depth || state.get(frame.saved_iterator) == Iterator(n)),
+                            "incorrect exceptional close order"
+                        );
+                    }
                     break Outcome::Throw(error);
                 }
                 state.acc = Some(error);
@@ -278,17 +344,8 @@ impl Protocol<'_> {
             }
         };
         ensure!(
-            lookup
-                && called
-                    == matches!(
-                        scenario,
-                        Scenario::CallThrows | Scenario::ReturnsPrimitive | Scenario::ReturnsObject
-                    )
-                && checked
-                    == matches!(
-                        scenario,
-                        Scenario::ReturnsPrimitive | Scenario::ReturnsObject
-                    ),
+            depth + usize::from(failed) == scenarios.len()
+                && failed == matches!(result, Outcome::Throw(_)),
             "incorrect close lookup, call or validation count"
         );
         Ok((result, state))
@@ -457,6 +514,41 @@ impl Protocol<'_> {
         );
         let range = start..end;
         let tail = &ins[range.clone()];
+        // Exhaust both successful paths at each level and fail the next
+        // close in each possible way. Limit exponential work to three loops.
+        let nested = !self.parents.is_empty()
+            && matches!(ins[end - 1].name.as_str(), "return" | "returnundefined");
+        let levels = if nested { 1 + self.parents.len() } else { 1 };
+        ensure!(levels <= 3, "nested close depth budget");
+        let mut closes = vec![close];
+        for _ in 1..levels {
+            let after = closes.last().unwrap().end;
+            let next = self
+                .layout
+                .regions
+                .iter()
+                .filter(|r| {
+                    after <= r.start
+                        && r.end < end_ins.offset
+                        && r.end <= r.handler
+                        && r.handler < end_ins.offset
+                })
+                .min_by_key(|r| r.start)
+                .context("missing outer close handler")?;
+            closes.push(next);
+        }
+        for r in &closes {
+            let mut ops = tail.iter().filter(|i| {
+                (r.start..r.end).contains(&i.offset)
+                    && matches!(i.name.as_str(), "ldobjbyname" | "callthis0")
+            });
+            ensure!(
+                ops.next().is_some_and(|i| i.name == "ldobjbyname")
+                    && ops.next().is_some_and(|i| i.name == "callthis0")
+                    && ops.next().is_none(),
+                "invalid protected close operations"
+            );
+        }
         for i in tail {
             if i.name == "ldobjbyname" {
                 ensure!(key(i)? == "return", "invalid close property");
@@ -479,11 +571,12 @@ impl Protocol<'_> {
             {
                 continue;
             }
-            let expected = if (close.start..close.end).contains(&i.offset) {
-                Dispatch::Handler(close.handler)
-            } else {
-                Dispatch::Handler(ins[self.frame.handler].offset)
-            };
+            let expected =
+                if let Some(r) = closes.iter().find(|r| (r.start..r.end).contains(&i.offset)) {
+                    Dispatch::Handler(r.handler)
+                } else {
+                    Dispatch::Handler(ins[self.frame.handler].offset)
+                };
             ensure!(
                 self.layout.dispatch(i.offset) == expected,
                 "incorrect inline close dispatch"
@@ -491,22 +584,61 @@ impl Protocol<'_> {
         }
         let mut visited = BTreeSet::new();
         let mut writes = BTreeSet::new();
-        let mut run = |scenario| self.run(range.clone(), scenario, &mut visited, &mut writes);
-        let (normal, completed) = run(Scenario::ReturnsObject)?;
-        let (missing, absent) = run(Scenario::Absent)?;
+        let mut run = |path: &[Scenario]| self.run(range.clone(), path, &mut visited, &mut writes);
+        let (normal, completed) = run(&[Scenario::ReturnsObject; 3][..levels])?;
+        let (missing, absent) = run(&[Scenario::Absent; 3][..levels])?;
+        ensure!(
+            matches!(normal, Outcome::Return(_) | Outcome::Break)
+                && missing == normal
+                && (!nested || matches!(normal, Outcome::Return(_))),
+            "inconsistent close outcome"
+        );
+        let successful_path = |length: usize, mask: usize| {
+            (0..length)
+                .map(|n| {
+                    if mask & (1 << n) == 0 {
+                        Scenario::ReturnsObject
+                    } else {
+                        Scenario::Absent
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for level in 0..levels {
+            for mask in 0..(1 << level) {
+                let mut path = successful_path(level, mask);
+                for (scenario, error) in [
+                    (Scenario::GetterThrows, Value::Error),
+                    (Scenario::CallThrows, Value::Error),
+                    (Scenario::ReturnsPrimitive, Value::TypeError),
+                ] {
+                    path.push(scenario);
+                    ensure!(
+                        run(&path)?.0 == Outcome::Throw(error),
+                        "incorrect iterator close error"
+                    );
+                    path.pop();
+                }
+            }
+        }
+        // All-object and all-absent paths were checked above.
+        for mask in 1..(1 << levels) - 1 {
+            let path = successful_path(levels, mask);
+            ensure!(run(&path)?.0 == normal, "inconsistent nested return");
+        }
         let locals = i64::from(self.code.num_vregs);
         let limit = locals + i64::from(self.code.num_args);
         let ordinary = |r| (0..locals).contains(&r) || (locals + 3..limit).contains(&r);
         ensure!(
-            missing == normal
-                && run(Scenario::GetterThrows)?.0 == Outcome::Throw(Value::Error)
-                && run(Scenario::CallThrows)?.0 == Outcome::Throw(Value::Error)
-                && run(Scenario::ReturnsPrimitive)?.0 == Outcome::Throw(Value::TypeError)
-                // O2 leaves copies behind the statically false done test.
-                // Async normalization and verified snapshot projection may
-                // have already replaced some of those copies with NOPs.
-                && range.clone().all(|p| visited.contains(&p) || ins[p].name=="nop" || (ins[p].name == "mov"
-                    && [0,1].iter().all(|&n| ins[p].operand(n).is_ok_and(ordinary)))),
+            // O2 leaves copies behind the statically false done test.
+            // Async normalization and verified snapshot projection may
+            // have already replaced some of those copies with NOPs.
+            range.clone().all(|p| visited.contains(&p)
+                || ins[p].name == "nop"
+                || (ins[p].name == "mov"
+                    && [0, 1]
+                        .iter()
+                        .all(|&n| ins[p].operand(n).is_ok_and(ordinary)))),
             "incorrect IteratorClose completion"
         );
         let mut copies = Vec::new();
@@ -561,6 +693,12 @@ impl Protocol<'_> {
             start,
             end,
             close_pc: close.start,
+            additional_closes: closes.iter().skip(1).map(|r| r.start).collect(),
+            parents: if nested {
+                self.parents.to_vec()
+            } else {
+                vec![]
+            },
             exit,
             copies,
         })
@@ -716,6 +854,7 @@ mod tests {
             code,
             ins,
             layout,
+            parents: &[],
             frame: Frame {
                 iterator: p.iterator,
                 done: p.done,
@@ -966,7 +1105,7 @@ mod tests {
         let err = protocol
             .run(
                 0..6,
-                Scenario::GetterThrows,
+                &[Scenario::GetterThrows],
                 &mut BTreeSet::new(),
                 &mut BTreeSet::new(),
             )
@@ -987,7 +1126,7 @@ mod tests {
         let err = other
             .run(
                 0..3,
-                Scenario::GetterThrows,
+                &[Scenario::GetterThrows],
                 &mut BTreeSet::new(),
                 &mut BTreeSet::new(),
             )

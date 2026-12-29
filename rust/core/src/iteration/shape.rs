@@ -4,7 +4,7 @@
 use super::{ExceptionLayout, Instruction, is_exit, jump_target};
 use anyhow::{Context, Result, ensure};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
     pub iterator: i64,
     pub done: i64,
