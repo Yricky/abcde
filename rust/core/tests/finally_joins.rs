@@ -96,3 +96,95 @@ fn neither_a_sibling_nor_a_nested_catch_can_observe_the_private_marker() {
         );
     }
 }
+
+const COPIES: &[u8] = include_bytes!("fixtures/finally-copies/o2.abc");
+
+#[test]
+fn finally_keeps_reused_result_registers_and_handles_continue() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/finally-copies/o0.abc").as_slice(),
+        COPIES,
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&finally_copies&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js=r#"
+const assert=require('node:assert/strict'),vm=require('node:vm');
+async function run(src){
+    const module=new vm.SourceTextModule(src);await module.link(()=>assert.fail());await module.evaluate();
+    const {read,collect,nested}=module.namespace;
+    const log=[];
+    for(const marker of [undefined, null, false, Symbol(), {valueOf(){assert.fail()}}]){
+        for(let flags=0;flags<4;++flags) {
+            const failure={},value={};
+            const service={read(){log.push('read');if(flags&1)throw marker;return value},
+                done(x){assert.equal(x,value);log.push('done');return x}};
+            const finish=()=>{log.push('finish');if(flags&2)throw failure};
+            const expected=flags&2?failure:marker;
+            const result=nested(service,finish,(e,current)=>{
+                assert.equal(e,expected);assert.equal(current,flags&1?null:value);log.push('caught');return 1;
+            });
+            assert.equal(result,flags?1:value);
+            const work=read(service,async()=>finish());
+            if(flags)await assert.rejects(work,e=>e===expected);else assert.equal(await work,value);
+        }
+    }
+    const input=[{active:true,n:0},{active:false,n:1},{active:true,n:2}];
+    const visit=x=>{log.push(['visit',x.n]);if(!x.n)throw null};
+    log.push(collect(input,visit,x=>{log.push(['apply',x.n]);return x.n}));
+    const final={};
+    assert.throws(()=>collect(input,visit,()=>{throw final}),e=>e===final);
+    return log;
+}
+(async()=>assert.deepEqual(await run($SRC),await run($ORIGINAL)))().catch(e=>{console.error(e);process.exitCode=1});
+"#.replace("$SRC",&serde_json::to_string(&source).unwrap())
+                .replace("$ORIGINAL",&serde_json::to_string(include_str!("fixtures/finally-copies/source.js")).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &js])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn the_old_temporary_must_be_copied_before_reuse_and_never_exposed() {
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(COPIES.to_vec()).unwrap();
+    let m = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#nested"))
+        .unwrap();
+    let raw = m.code.as_ref().unwrap().decode(&isa).unwrap();
+    abcde::decompile_decoded(&abc, m, &raw).unwrap();
+    for (pc, operand, value) in [
+        (0x23, 0, 0),           // no pending assignment before the overwrite
+        (0x25, 1, 0),           // still reading the private temporary
+        (0x25, 1, 5),           // copy exposes the pending marker
+        (0x25, 0, 5),           // overwrite the pending exception register
+        (0x41, 0, 0x3c - 0x41), // reenter the private comparison
+    ] {
+        let mut changed = raw.clone();
+        changed
+            .iter_mut()
+            .find(|i| i.offset == pc)
+            .unwrap()
+            .operands[operand]
+            .value = value;
+        assert!(
+            abcde::decompile_decoded(&abc, m, &changed).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+}

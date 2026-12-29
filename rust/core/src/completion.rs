@@ -108,8 +108,12 @@ impl Path {
         let reg = |p: usize| ins.get(p)?.operand(0).ok();
         let op = |p: usize| ins.get(p).map(|i| i.name.as_str());
         let target = |p: usize| at(jump_target(ins.get(p)?).ok()?);
+        // O2 spills the enclosing handler's snapshots between the
+        // operations of the sentinel test. Keep those moves in place
+        // and check their operands against all private registers below.
+        let is_copy = |pos| matches!(op(pos), Some("nop" | "mov"));
         let skip = |mut p: usize| {
-            while op(p) == Some("nop") {
+            while is_copy(p) {
                 p += 1;
             }
             p
@@ -156,6 +160,7 @@ impl Path {
             }
             let temp = reg(store)?;
             let mut saved = temp == pending;
+            let mut holds_marker = true;
             if !local(temp) {
                 return None;
             }
@@ -166,12 +171,20 @@ impl Path {
                 let (dst, src) = (i.operand(0).ok()?, i.operand(1).ok()?);
                 if !saved && dst == pending && src == temp {
                     saved = true;
-                } else if [dst, src].iter().any(|&v| v == temp || v == pending) {
+                } else if dst == pending || src == pending || (holds_marker && src == temp) {
                     return None;
+                } else if dst == temp {
+                    // After the marker is copied, its temporary can
+                    // receive a live result on the very same edge.
+                    if !saved || !(0..limit).contains(&src) {
+                        return None;
+                    }
+                    holds_marker = false;
                 }
             }
             if !saved
-                || (temp != pending
+                || (holds_marker
+                    && temp != pending
                     && !dead_before_read(ins, layout, ins[target(jump)?].offset, temp, None, limit)
                         .ok()?)
             {
@@ -199,7 +212,7 @@ impl Path {
         } else {
             // Async carrier refreshes become PC-preserving nops.
             let mut before = test;
-            while before > join && op(before - 1)? == "nop" {
+            while before > join && is_copy(before - 1) {
                 before -= 1;
             }
             (
@@ -228,6 +241,17 @@ impl Path {
         let branch = skip(comparison + 1);
         let reload = skip(branch + 1);
         let after = reload + 2;
+        for i in ins.get(sentinel + 2..reload)? {
+            if i.name == "mov" {
+                let (dst, src) = (i.operand(0).ok()?, i.operand(1).ok()?);
+                if [pending, source, temp]
+                    .iter()
+                    .any(|&v| v == dst || v == src)
+                {
+                    return None;
+                }
+            }
+        }
         let continuation = target(branch)?;
         if op(branch)? != "jeqz"
             || continuation < after
@@ -258,6 +282,17 @@ impl Path {
                 escapes.insert(other.handler);
             }
         }
+        // A user break/continue in cleanup can replace the pending
+        // completion. Its target must leave the entire test and cannot
+        // observe any of the scratch values or bypass their next seed.
+        for i in &ins[join..tail] {
+            if is_jump(&i.name) {
+                let to = jump_target(i).ok()?;
+                if to >= ins.get(after)?.offset {
+                    escapes.insert(to);
+                }
+            }
+        }
         if escapes.len() > 16 {
             return None;
         }
@@ -273,7 +308,7 @@ impl Path {
         for (pos, i) in ins.iter().enumerate() {
             let enters = |to| {
                 if (join..tail).contains(&pos) {
-                    return to < join || to > tail;
+                    return to < join || (to > tail && to < after);
                 }
                 if (start..after).contains(&pos) {
                     return false;
