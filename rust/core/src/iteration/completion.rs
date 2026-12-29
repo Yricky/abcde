@@ -3,7 +3,7 @@
 //! the initial done flag as a constant. Interpret only private copies, tests,
 //! the return lookup/call and the completion checks. All other operations
 //! remain user instructions and cannot be swallowed by the protocol.
-use super::{Code, Dispatch, ExceptionLayout, Instruction, is_jump, jump_target};
+use super::{Code, Dispatch, ExceptionLayout, Frame, Instruction, is_jump, jump_target};
 use crate::flow::dead_before_read;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,11 +64,7 @@ pub(super) struct Protocol<'a> {
     pub code: &'a Code,
     pub ins: &'a [Instruction],
     pub layout: &'a ExceptionLayout,
-    pub iterator: i64,
-    pub done: i64,
-    pub saved_iterator: i64,
-    pub saved_done: i64,
-    pub handler: usize,
+    pub frame: Frame,
     pub exit: usize,
 }
 
@@ -115,23 +111,23 @@ impl Protocol<'_> {
         use Value::*;
         let mut state = State {
             registers: BTreeMap::from([
-                (self.iterator, Iterator),
-                (self.saved_iterator, Iterator),
-                (self.done, Bool(false)),
-                (self.saved_done, Bool(false)),
+                (self.frame.iterator, Iterator),
+                (self.frame.saved_iterator, Iterator),
+                (self.frame.done, Bool(false)),
+                (self.frame.saved_done, Bool(false)),
             ]),
             acc: None,
             last_store: BTreeMap::new(),
         };
         // A folded done test can free the original register. Its value
         // cannot drive a private branch or be assumed false at this point.
-        if self.done != self.saved_done
+        if self.frame.done != self.frame.saved_done
             && self
                 .ins
                 .get(range.start)
                 .is_some_and(|i| i.name == "ldfalse")
         {
-            state.registers.remove(&self.done);
+            state.registers.remove(&self.frame.done);
         }
         let mut lookup = false;
         let mut called = false;
@@ -254,11 +250,11 @@ impl Protocol<'_> {
                 let Dispatch::Handler(pc) = self.layout.dispatch(i.offset) else {
                     break Outcome::Throw(error);
                 };
-                if pc == self.ins[self.handler].offset {
+                if pc == self.ins[self.frame.handler].offset {
                     // The exceptional close sees done=true, so it must
                     // rethrow this completion without a second lookup.
                     ensure!(
-                        state.get(self.saved_done) == Bool(true),
+                        state.get(self.frame.saved_done) == Bool(true),
                         "close would run twice"
                     );
                     break Outcome::Throw(error);
@@ -406,8 +402,8 @@ impl Protocol<'_> {
                 if i.name == "nop"
                     || (i.name == "mov"
                         && [
-                            (self.saved_iterator, self.iterator),
-                            (self.saved_done, self.done),
+                            (self.frame.saved_iterator, self.frame.iterator),
+                            (self.frame.saved_done, self.frame.done),
                         ]
                         .contains(&(i.operand(0)?, i.operand(1)?)))
                 {
@@ -425,7 +421,7 @@ impl Protocol<'_> {
             "callruntime.istrue" => {
                 let load = previous(test)?;
                 ensure!(
-                    ins[load].name == "lda" && ins[load].operand(0)? == self.done,
+                    ins[load].name == "lda" && ins[load].operand(0)? == self.frame.done,
                     "unverified inline done flag"
                 );
                 load
@@ -477,13 +473,16 @@ impl Protocol<'_> {
             }
             // The final break transfer itself cannot throw. It often
             // falls outside the loop body but inside an enclosing user try.
-            if i.name == "jmp" && jump_target(i)? == ins[self.exit].offset && self.handler == end {
+            if i.name == "jmp"
+                && jump_target(i)? == ins[self.exit].offset
+                && self.frame.handler == end
+            {
                 continue;
             }
             let expected = if (close.start..close.end).contains(&i.offset) {
                 Dispatch::Handler(close.handler)
             } else {
-                Dispatch::Handler(ins[self.handler].offset)
+                Dispatch::Handler(ins[self.frame.handler].offset)
             };
             ensure!(
                 self.layout.dispatch(i.offset) == expected,
@@ -717,11 +716,13 @@ mod tests {
             code,
             ins,
             layout,
-            iterator: p.iterator,
-            done: p.done,
-            saved_iterator: p.saved_iterator,
-            saved_done: p.saved_done,
-            handler: p.handler,
+            frame: Frame {
+                iterator: p.iterator,
+                done: p.done,
+                saved_iterator: p.saved_iterator,
+                saved_done: p.saved_done,
+                handler: p.handler,
+            },
             exit: p.exit,
         }
     }

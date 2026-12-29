@@ -3,6 +3,7 @@
 mod completion;
 mod lifetime;
 mod pattern;
+mod shape;
 use crate::{
     abc::{Abc, Code, Method},
     cfg::{is_exit, is_jump, jump_target},
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 pub(crate) use completion::Exit;
 use completion::{Completion, Protocol};
 use pattern::Pattern;
+use shape::{Frame, Shape};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -306,27 +308,31 @@ impl Iterations {
         let layout = projected.as_ref();
         // Prove inner loops first. A verified child has one ordinary
         // continuation and an exceptional exit to its enclosing handler.
+        let mut shapes = Vec::new();
+        let core = |at: usize| {
+            format!(
+                "unsupported_instruction: getiterator at 0x{:x}",
+                ins[at].offset
+            )
+        };
         for &at in sites.iter().rev() {
-            if result.contains(ins[at].offset) {
-                continue;
+            if !result.contains(ins[at].offset) {
+                shapes.push(Shape::discover(ins, layout, at).with_context(|| core(at))?);
             }
-            let core = || {
-                format!(
-                    "unsupported_instruction: getiterator at 0x{:x}",
-                    ins[at].offset
-                )
-            };
+        }
+        for shape in shapes {
+            let at = shape.at;
             let info = verify_loop(
                 abc,
                 method,
                 code,
                 ins,
                 layout,
-                at,
+                shape,
                 &result.loops,
                 &result.patterns,
             )
-            .with_context(core)?;
+            .with_context(|| core(at))?;
             result.protocol.extend(info.offsets.iter().copied());
             result.loops.push(info);
         }
@@ -454,50 +460,6 @@ fn snapshots(
     Some(projected)
 }
 
-fn physical_end(
-    ins: &[Instruction],
-    layout: &ExceptionLayout,
-    body: usize,
-    test: usize,
-    debug: bool,
-) -> Option<usize> {
-    let start = ins.get(body)?.offset;
-    layout
-        .regions
-        .iter()
-        .filter(|r| r.start == start)
-        .find_map(|r| {
-            let mut at = ins.binary_search_by_key(&r.handler, |i| i.offset).ok()?;
-            let mut consume = |name: &str| {
-                while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
-                    at += 1;
-                }
-                let op = ins.get(at)?;
-                at += 1;
-                (op.name == name).then_some(op)
-            };
-            consume("sta")?;
-            consume("lda")?;
-            consume("callruntime.istrue")?;
-            let last = jump_target(consume("jnez")?).ok()?;
-            at = ins.binary_search_by_key(&last, |i| i.offset).ok()?;
-            while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
-                at += 1;
-            }
-            if ins.get(at)?.name != "lda" || ins.get(at + 1)?.name != "throw" {
-                return None;
-            }
-            at += 2;
-            let latch = ins.get(at)?;
-            if latch.name == "jmp" && jump_target(latch).ok() == Some(ins[test].offset) {
-                at += 1;
-            } else if debug {
-                return None;
-            }
-            Some(at)
-        })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn verify_loop(
     abc: &Abc,
@@ -505,130 +467,30 @@ fn verify_loop(
     code: &Code,
     ins: &[Instruction],
     layout: &ExceptionLayout,
-    at: usize,
+    shape: Shape,
     later: &[Loop],
     patterns: &[Pattern],
 ) -> Result<Loop> {
-    const HEAD: [&str; 16] = [
-        "getiterator",
-        "sta",
-        "ldobjbyname",
-        "sta",
-        "ldfalse",
-        "sta",
-        "lda",
-        "callthis0",
-        "sta",
-        "throw.ifnotobject",
-        "ldobjbyname",
-        "callruntime.istrue",
-        "jnez",
-        "lda",
-        "ldobjbyname",
-        "sta",
-    ];
-    const CLOSE: [&str; 18] = [
-        "jmp",
-        "sta",
-        "lda",
-        "callruntime.istrue",
-        "jnez",
-        "lda",
-        "ldobjbyname",
-        "sta",
-        "ldundefined",
-        "eq",
-        "jnez",
-        "lda",
-        "callthis0",
-        "jmp",
-        "lda",
-        "throw",
-        "lda",
-        "throw",
-    ];
-    // O0 reloads the two object references and keeps the completion record
-    // (including dead checks after rethrow). Project only after validating
-    // every additional operation and its exact destination.
-    let debug = ins.get(at + 2).is_some_and(|i| i.name == "lda");
-    // O2 can put loop-carried copies between acquisition and the
-    // per-iteration test. It also schedules some update blocks between
-    // the done branch and the load of step.value, bypassed by a jump.
-    let mut idx = at;
-    let mut setup = at..at;
-    let mut latches = Vec::new();
-    let mut head_indices = [0usize; HEAD.len()];
-    let mut test = at;
-    for (n, &op) in HEAD.iter().enumerate() {
-        if debug && matches!(n, 2 | 10) {
-            idx += 1;
-        }
-        if !debug && n == 6 {
-            let start = idx;
-            while ins.get(idx).is_some_and(|i| i.name == "mov") {
-                idx += 1;
-            }
-            setup = start..idx;
-        }
-        if n == 6 {
-            test = idx;
-        }
-        if !debug {
-            while ins.get(idx).is_some_and(|i| i.name == "nop") {
-                idx += 1;
-            }
-        }
-        if !debug && n == 13 && ins.get(idx).is_some_and(|i| i.name == "jmp") {
-            let pc = jump_target(&ins[idx])?;
-            let limit = ins
-                .binary_search_by_key(&pc, |i| i.offset)
-                .ok()
-                .context("iterator value boundary")?;
-            ensure!(limit > idx + 1, "invalid update bypass");
-            idx += 1;
-            while idx < limit {
-                let start = idx;
-                while idx < limit && matches!(ins[idx].name.as_str(), "mov" | "nop") {
-                    idx += 1;
-                }
-                ensure!(
-                    idx > start
-                        && idx < limit
-                        && ins[idx].name == "jmp"
-                        && jump_target(&ins[idx])? == ins[test].offset,
-                    "invalid iterator update edge"
-                );
-                latches.push(start);
-                idx += 1;
-            }
-            // The value block can start with a verified snapshot refresh.
-            while ins.get(idx).is_some_and(|i| i.name == "nop") {
-                idx += 1;
-            }
-        }
-        ensure!(
-            ins.get(idx).is_some_and(|i| i.name == op),
-            "unverified iterator header"
-        );
-        head_indices[n] = idx - at;
-        idx += 1;
-    }
-    let body = idx;
+    let frame = shape.frame(ins)?;
+    let Shape {
+        at,
+        body,
+        back,
+        test,
+        end,
+        exit,
+        debug,
+        detached_backedge,
+        setup,
+        latches,
+        head_indices,
+        close_indices,
+    } = shape;
     let header = &ins[at..body];
     let h = head_indices.map(|i| &header[i]);
-    let exit_pc = jump_target(h[12])?;
-    let exit = ins
-        .binary_search_by_key(&exit_pc, |i| i.offset)
-        .ok()
-        .context("invalid loop exit")?;
-    // The done branch can skip a sibling arm after the footer, or it
-    // can go directly to an outer test. Locate the two rethrows using
-    // the body handler. The complete protocol is still verified below.
-    let end = physical_end(ins, layout, body, test, debug).unwrap_or(exit);
-    ensure!(
-        end > body && end < ins.len(),
-        "missing physical iterator end"
-    );
+    let exit_pc = ins[exit].offset;
+    let footer = &ins[back..end];
+    let f = close_indices.map(|i| &footer[i]);
     // Collect immediate children only. Grandchildren have already been
     // verified and contracted by their own parent.
     let mut children = Vec::new();
@@ -643,75 +505,6 @@ fn verify_loop(
             after = child.end;
         }
     }
-    // Async normalization preserves PCs with nops. O2 may also spill
-    // the pending exception into a second local around the close call.
-    let detached_backedge = !debug
-        && ins
-            .get(end.wrapping_sub(1))
-            .is_some_and(|i| i.name == "jmp" && jump_target(i).ok() == Some(ins[test].offset));
-    let end_of_close = end - usize::from(detached_backedge);
-    let (back, close_indices) = if debug {
-        (
-            end.checked_sub(30).context("invalid loop length")?,
-            [
-                0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 17, 18, 19, 21, 23, 24, 27, 28,
-            ],
-        )
-    } else {
-        let mut pos = end_of_close;
-        let mut positions = [0; CLOSE.len()];
-        for slot in (1..positions.len()).rev() {
-            // Some optimizers remove every store of the debug completion
-            // record but retain its three constant loads. The next LDA
-            // overwrites ACC before any read. No other opcode is skipped.
-            if slot == 4
-                && let Some(start) = pos.checked_sub(3)
-                && ins[start..pos].iter().map(|i| i.name.as_str()).eq([
-                    "ldtrue",
-                    "ldundefined",
-                    "ldhole",
-                ])
-            {
-                pos = start;
-            }
-            loop {
-                pos = pos.checked_sub(1).context("truncated IteratorClose")?;
-                if slot == 12 && ins[pos].name == "jmp" && ins[positions[13]].name == "jmp" {
-                    // A diamond of proven-dead exception snapshots. Both
-                    // sides must arrive at the very same rethrow.
-                    let skip = &ins[positions[13]];
-                    ensure!(
-                        jump_target(&ins[pos])? > skip.offset
-                            && (skip.offset + skip.size..=ins[positions[14]].offset)
-                                .contains(&jump_target(skip)?),
-                        "invalid close snapshot join"
-                    );
-                    positions[13] = pos;
-                    continue;
-                }
-                if !matches!(ins[pos].name.as_str(), "nop" | "mov") {
-                    break;
-                }
-            }
-            positions[slot] = pos;
-        }
-        let back = pos.checked_sub(1).context("truncated iterator body")?;
-        for p in &mut positions[1..] {
-            *p -= back;
-        }
-        (back, positions)
-    };
-    ensure!(back > body, "invalid loop length");
-    let footer = &ins[back..end];
-    let f = close_indices.map(|i| &footer[i]);
-    ensure!(
-        f[1..]
-            .iter()
-            .map(|i| i.name.as_str())
-            .eq(CLOSE[1..].iter().copied())
-            && (f[0].name == "jmp" || (!debug && is_exit(&f[0].name))),
-        "unverified IteratorClose"
-    );
     let key = |i: &Instruction| -> Result<String> {
         let operand = i
             .operands
@@ -727,15 +520,18 @@ fn verify_loop(
             && key(f[6])? == "return",
         "unexpected iterator property"
     );
-    let iterator = h[1].operand(0)?;
+    let Frame {
+        iterator,
+        done,
+        saved_iterator,
+        saved_done,
+        handler,
+    } = frame;
     let next = h[3].operand(0)?;
-    let done = h[5].operand(0)?;
     let step = h[8].operand(0)?;
     let item = h[15].operand(0)?;
     let error = f[1].operand(0)?;
     let close = f[7].operand(0)?;
-    let saved_iterator = f[5].operand(0)?;
-    let saved_done = f[2].operand(0)?;
     let aliases = (iterator, done) != (saved_iterator, saved_done);
     // A one-shot loop has no second call to next. O2 may store both
     // the result and the item over the now-dead method. Require a terminal
@@ -859,7 +655,6 @@ fn verify_loop(
         continue_pcs.insert(ins[end - 1].offset);
     }
     continue_pcs.extend(latches.iter().map(|&pos| ins[pos].offset));
-    let handler = back + 1;
     // Optimized nested loops can jump from inner done straight to
     // the outer test. The last jump before the outer handler then
     // belongs to the inner loop and is not another outer continue.
@@ -933,11 +728,7 @@ fn verify_loop(
         code,
         ins,
         layout,
-        iterator,
-        done,
-        saved_iterator,
-        saved_done,
-        handler,
+        frame,
         exit,
     }
     .verify(body, body_end, &key, &child_owns, &children)?;
