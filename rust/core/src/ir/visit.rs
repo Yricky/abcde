@@ -98,6 +98,7 @@ macro_rules! visitor {
                     visit(alternate);
                 }
                 Expr::Property { object, key } => { visit(object); visit(key); }
+                Expr::SuperProperty {home, key, receiver} => {visit(home);visit(key);visit(receiver);}
                 Expr::DefineDataProperty { object, key, value, .. } => {
                     visit(object);
                     visit(key);

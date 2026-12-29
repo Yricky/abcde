@@ -503,6 +503,32 @@ impl<'a> Emitter<'a> {
                 )
                 .into()
             }
+            Stmt::Assign {
+                target:
+                    Expr::SuperProperty {
+                        home,
+                        key,
+                        receiver,
+                    },
+                value,
+            } => {
+                // Strict super writes must throw when [[Set]] returns
+                // false. A null property read raises the native TypeError
+                // without consulting a shadowable TypeError constructor.
+                let success = self.home_property(home, key, receiver, Some(value))?;
+                a.statement_if(
+                    SPAN,
+                    a.expression_unary(SPAN, UnaryOperator::LogicalNot, success),
+                    a.statement_block(
+                        SPAN,
+                        a.vec1(a.statement_expression(
+                            SPAN,
+                            self.expr(&Expr::property(Expr::Null, Expr::String("super".into())))?,
+                        )),
+                    ),
+                    None,
+                )
+            }
             Stmt::Assign { target, value } => a.statement_expression(
                 SPAN,
                 a.expression_assignment(
@@ -639,6 +665,37 @@ impl<'a> Emitter<'a> {
             Stmt::Break => a.statement_break(SPAN, None),
             Stmt::Continue => a.statement_continue(SPAN, None),
         })
+    }
+
+    fn home_property(
+        &self,
+        home: &Expr,
+        key: &Expr,
+        receiver: &Expr,
+        value: Option<&Expr>,
+    ) -> Result<Expression<'a>> {
+        let a = self.ast;
+        let get_proto = self.member(
+            &Expr::name("Object"),
+            &Expr::String("getPrototypeOf".into()),
+        )?;
+        let base = a.expression_call(
+            SPAN,
+            get_proto.into(),
+            NONE,
+            a.vec1(self.expr(home)?.into()),
+            false,
+        );
+        let op = if value.is_some() { "set" } else { "get" };
+        let reflect = self.member(&Expr::name("Reflect"), &Expr::String(op.into()))?;
+        let mut args = a.vec_with_capacity(4);
+        args.push(base.into());
+        args.push(self.expr(key)?.into());
+        if let Some(value) = value {
+            args.push(self.expr(value)?.into());
+        }
+        args.push(self.expr(receiver)?.into());
+        Ok(a.expression_call(SPAN, reflect.into(), NONE, args, false))
     }
 
     fn member(&self, object: &Expr, key: &Expr) -> Result<MemberExpression<'a>> {
@@ -1242,6 +1299,11 @@ impl<'a> Emitter<'a> {
                 self.expr(alternate)?,
             ),
             Expr::Property { object, key } => self.member(object, key)?.into(),
+            Expr::SuperProperty {
+                home,
+                key,
+                receiver,
+            } => self.home_property(home, key, receiver, None)?,
             Expr::DefineDataProperty {
                 object,
                 key,

@@ -59,6 +59,13 @@ pub enum Expr {
         object: Box<Expr>,
         key: Box<Expr>,
     },
+    /// The defining home is captured once. Its current prototype is
+    /// consulted on every access with the method's actual receiver.
+    SuperProperty {
+        home: Box<Expr>,
+        key: Box<Expr>,
+        receiver: Box<Expr>,
+    },
     /// Define an own, writable, configurable data property. This operation
     /// bypasses prototype setters and does not change the accumulator. The
     /// expression result is the object, as for Object.defineProperty.
@@ -331,6 +338,7 @@ impl Expr {
             Expr::Binary { .. } => "Binary",
             Expr::Conditional { .. } => "Conditional",
             Expr::Property { .. } => "Property",
+            Expr::SuperProperty { .. } => "SuperProperty",
             Expr::DefineDataProperty { .. } => "DefineDataProperty",
             Expr::Call { .. } => "Call",
             Expr::CallWithReceiver { .. } => "CallWithReceiver",

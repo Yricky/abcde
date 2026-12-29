@@ -700,6 +700,10 @@ fn lower_inner(
                             module_bindings.children.get(&ins.offset),
                             if key.is_some() {
                                 crate::classes::Role::Method
+                            } else if ins.name == "definemethod"
+                                && class_recovery.class_homes.contains(&ins.offset)
+                            {
+                                crate::classes::Role::InstalledMethod(child_id)
                             } else {
                                 role.for_child(method.offset, matches!(kind, 2 | 6))
                             },
@@ -779,12 +783,37 @@ fn lower_inner(
                     if key.is_some() {
                         return Ok(function);
                     }
-                    Ok(Expr::FunctionObject {
+                    let function = Expr::FunctionObject {
                         value: Box::new(function),
                         name,
                         length,
                         member_overrides: vec![],
-                    })
+                    };
+                    if ins.name == "definemethod"
+                        && class_recovery.class_homes.contains(&ins.offset)
+                    {
+                        let home = crate::classes::Role::InstalledMethod(child_id)
+                            .installed_home()
+                            .unwrap();
+                        let mut uses = UsesHome(&home, false);
+                        uses.visit_expr(&function);
+                        if uses.1 {
+                            diagnostics.insert("Methods installed after class creation use standard Reflect.get, Reflect.set and Object.getPrototypeOf to preserve the live super base and receiver.".into());
+                            // A parameter creates a fresh binding even in a
+                            // loop. Later writes to ACC cannot rebind it.
+                            return Ok(Expr::call(
+                                Expr::Closure {
+                                    flavor: FunctionFlavor::Sync,
+                                    arrow: true,
+                                    params: vec![home],
+                                    has_rest: false,
+                                    body: vec![Statement::synthetic(Stmt::Return(Some(function)))],
+                                },
+                                vec![Expr::name(ACC)],
+                            ));
+                        }
+                    }
+                    Ok(function)
                 };
                 let value = if let Some(entries) = literal {
                     crate::bindings::assemble(entries, |id, length, key| {
@@ -1154,7 +1183,9 @@ fn reg(code: &Code, n: i64) -> Result<Expr> {
 fn reg_in_role(code: &Code, n: i64, role: crate::classes::Role) -> Result<Expr> {
     if !matches!(
         role,
-        crate::classes::Role::Function | crate::classes::Role::HomeArrow(_)
+        crate::classes::Role::Function
+            | crate::classes::Role::HomeArrow(_)
+            | crate::classes::Role::InstalledArrow(_)
     ) && n == i64::from(code.num_vregs + 1)
     {
         return Ok(Expr::NewTarget);
@@ -1193,6 +1224,14 @@ fn lower_instruction(
         )]
     };
     let store = |target, value| vec![Statement::at(i.offset, Stmt::Assign { target, value })];
+    let super_property = |key: Expr| match role.installed_home() {
+        Some(home) => Expr::SuperProperty {
+            home: Box::new(Expr::name(home)),
+            key: Box::new(key),
+            receiver: Box::new(Expr::This),
+        },
+        None => Expr::property(Expr::Super, key),
+    };
     let binary = match name {
         "add2" => Some("+"),
         "sub2" => Some("-"),
@@ -1262,10 +1301,10 @@ fn lower_instruction(
             store(target, v(1)?)
         }
         "ldthis" => assign(Expr::This),
-        "ldsuperbyname" => assign(Expr::property(Expr::Super, Expr::String(string()?))),
-        "ldsuperbyvalue" => assign(Expr::property(Expr::Super, acc())),
-        "stsuperbyname" => store(Expr::property(Expr::Super, Expr::String(string()?)), acc()),
-        "stsuperbyvalue" => store(Expr::property(Expr::Super, v(2)?), acc()),
+        "ldsuperbyname" => assign(super_property(Expr::String(string()?))),
+        "ldsuperbyvalue" => assign(super_property(acc())),
+        "stsuperbyname" => store(super_property(Expr::String(string()?)), acc()),
+        "stsuperbyvalue" => store(super_property(v(2)?), acc()),
         "supercallthisrange" => {
             Invocation::record(invocations, m.offset, i);
             let count = u32::try_from(i.operand(usize::from(!i.name.starts_with("wide.")))?)?;
@@ -1599,6 +1638,19 @@ impl<'ir> VisitorMut<'ir> for SetOwner {
         if statement.owner_method.is_none() {
             statement.owner_method = Some(self.0);
             crate::ir::visit::walk_statement_mut(self, statement);
+        }
+    }
+}
+
+// Scan through arrows because they inherit this method's home. Other
+// methods use a distinct owner ID and cannot trigger a spurious capture.
+struct UsesHome<'a>(&'a str, bool);
+impl<'ir> Visitor<'ir> for UsesHome<'_> {
+    fn visit_expr(&mut self, expr: &'ir Expr) {
+        if matches!(expr,Expr::Name(name) if name==self.0) {
+            self.1 = true;
+        } else if !self.1 {
+            crate::ir::visit::walk_expr(self, expr);
         }
     }
 }

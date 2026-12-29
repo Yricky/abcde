@@ -22,8 +22,10 @@ pub(super) fn reused_by_local(
 ) -> bool {
     // Derived constructors bind their receiver through native super. Arrow
     // receivers belong to another scope. Neither is a free local register.
-    matches!(role, Role::Function | Role::Method)
-        && matches!(method.function_kind(), 0 | 1 | 4)
+    matches!(
+        role,
+        Role::Function | Role::Method | Role::InstalledMethod(_)
+    ) && matches!(method.function_kind(), 0 | 1 | 4)
         && ins
             .iter()
             .any(|i| writes_register(i, i64::from(code.num_vregs) + 2))

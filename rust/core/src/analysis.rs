@@ -378,9 +378,16 @@ impl<'ir> Builder<'ir> {
             Expr::Update { value, .. } => {
                 self.expr_role(value, Access::ReadWrite, "value");
             }
-            Expr::Property { object, key } | Expr::DefineDataProperty { object, key, .. } => {
+            Expr::Property { object, key }
+            | Expr::SuperProperty {
+                home: object, key, ..
+            }
+            | Expr::DefineDataProperty { object, key, .. } => {
                 let object = self.expr_role(object, Access::Read, "object");
                 let key = self.expr_role(key, Access::Read, "key");
+                if let Expr::SuperProperty { receiver, .. } = e {
+                    self.expr_role(receiver, Access::Read, "receiver");
+                }
                 let (access, defined_value) = if let Expr::DefineDataProperty { value, .. } = e {
                     (
                         Access::Write,

@@ -124,6 +124,9 @@ pub(crate) enum Role {
     Constructor,
     DerivedConstructor,
     Method,
+    /// A method installed separately onto a verified class or prototype.
+    InstalledMethod(u32),
+    InstalledArrow(u32),
     /// An arrow inherits its enclosing class method's home object.
     HomeArrow(u32),
     SendableConstructor,
@@ -137,8 +140,18 @@ impl Role {
         }
         match self {
             Self::Constructor | Self::DerivedConstructor | Self::Method => Self::HomeArrow(method),
-            Self::HomeArrow(_) => self,
+            Self::InstalledMethod(owner) => Self::InstalledArrow(owner),
+            Self::HomeArrow(_) | Self::InstalledArrow(_) => self,
             _ => Self::Function,
+        }
+    }
+
+    pub(crate) fn installed_home(self) -> Option<String> {
+        match self {
+            Self::InstalledArrow(owner) | Self::InstalledMethod(owner) => {
+                Some(format!("__abc_home_{owner:x}"))
+            }
+            _ => None,
         }
     }
 
@@ -169,6 +182,7 @@ pub(crate) struct Recovery {
     pub captured_receiver: Option<(u32, u32)>,
     pub home_receiver: Option<(u32, u32)>,
     pub deferred_arrows: std::collections::BTreeSet<u32>,
+    pub class_homes: std::collections::BTreeSet<u32>,
 }
 
 /// Only a single immutable entry-frame store can establish this fact.
@@ -371,8 +385,8 @@ pub(crate) fn recover(
     use crate::ir::{Expr, Statement, Stmt};
     use crate::isa::AccEffect;
     use std::collections::{BTreeMap, BTreeSet};
-    prove_method_homes(abc, method, instructions, graph)?;
     let mut result = Recovery {
+        class_homes: prove_method_homes(abc, method, instructions, graph)?,
         instructions: instructions.to_vec(),
         overrides: BTreeMap::new(),
         captured_receiver: None,
@@ -452,10 +466,13 @@ pub(crate) fn recover(
     // Ordinary class methods can store this in a local lexical frame.
     // This proves identity, not that a borrowed method was called with
     // a non-null receiver. Only a constructor proves initialization.
-    if matches!(role, Role::Method | Role::Constructor) {
+    if matches!(
+        role,
+        Role::Method | Role::Constructor | Role::InstalledMethod(_)
+    ) {
         result.home_receiver = method_receiver_slot(instructions, graph, hidden_this, object_sites);
     }
-    let inherited_home = if let Role::HomeArrow(owner) = role {
+    let inherited_home = if let Role::HomeArrow(owner) | Role::InstalledArrow(owner) = role {
         capture.home_receiver(owner)
     } else {
         None
@@ -836,7 +853,7 @@ pub(crate) fn recover(
                     );
                 }
                 ensure!(
-                    if matches!(role, Role::HomeArrow(_)) {
+                    if matches!(role, Role::HomeArrow(_) | Role::InstalledArrow(_)) {
                         matches!(receiver, Value::HomeThis { .. })
                     } else {
                         receiver == Value::This(epoch) && epoch != 0
@@ -1167,11 +1184,12 @@ fn prove_method_homes(
     method: &Method,
     instructions: &[Instruction],
     graph: &crate::cfg::Graph,
-) -> Result<()> {
+) -> Result<std::collections::BTreeSet<u32>> {
     use crate::isa::AccEffect;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    let mut homes = BTreeSet::new();
     if !instructions.iter().any(|i| i.name == "definemethod") {
-        return Ok(());
+        return Ok(homes);
     }
     #[derive(Clone, Default, PartialEq, Eq)]
     struct Objects {
@@ -1179,12 +1197,17 @@ fn prove_method_homes(
         registers: BTreeSet<i64>,
         class_acc: bool,
         class_registers: BTreeSet<i64>,
+        prototype_acc: bool,
+        prototype_registers: BTreeSet<i64>,
     }
     impl Objects {
         fn join(&mut self, other: &Self) -> bool {
             let old = self.clone();
             self.acc &= other.acc;
             self.registers.retain(|r| other.registers.contains(r));
+            self.prototype_acc &= other.prototype_acc;
+            self.prototype_registers
+                .retain(|r| other.prototype_registers.contains(r));
             self.class_acc &= other.class_acc;
             self.class_registers
                 .retain(|r| other.class_registers.contains(r));
@@ -1193,6 +1216,27 @@ fn prove_method_homes(
         fn step(&mut self, abc: &Abc, method: &Method, i: &Instruction) -> Result<()> {
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
             let class_receiver = self.class_acc;
+            match name {
+                "sta" | "mov" => {
+                    let proto = if name == "mov" {
+                        self.prototype_registers.contains(&i.operand(1)?)
+                    } else {
+                        self.prototype_acc
+                    };
+                    if proto {
+                        self.prototype_registers.insert(i.operand(0)?);
+                    } else {
+                        self.prototype_registers.remove(&i.operand(0)?);
+                    }
+                }
+                "lda" | "definegettersetterbyvalue" => {
+                    self.prototype_acc = self.prototype_registers.contains(&i.operand(0)?)
+                }
+                _ if matches!(i.acc, AccEffect::Write | AccEffect::ReadWrite) => {
+                    self.prototype_acc = false
+                }
+                _ => {}
+            }
             if matches!(name, "mov" | "sta") {
                 let class = if name == "mov" {
                     self.class_registers.contains(&i.operand(1)?)
@@ -1242,6 +1286,7 @@ fn prove_method_homes(
                         .context("class prototype name")?;
                     self.acc = abc.string(abc.resolve_id(method, u32::try_from(id.value)?)?)?
                         == "prototype";
+                    self.prototype_acc = self.acc;
                 }
                 "definegettersetterbyvalue" => self.acc = self.registers.contains(&i.operand(0)?),
                 "createemptyobject"
@@ -1302,6 +1347,7 @@ fn prove_method_homes(
                 let mut exceptional = state.clone();
                 exceptional.acc = false;
                 exceptional.class_acc = false;
+                exceptional.prototype_acc = false;
                 propagate(next, &exceptional);
             }
             state.step(abc, method, i)?;
@@ -1320,6 +1366,9 @@ fn prove_method_homes(
             continue;
         };
         for i in &instructions[block.instructions.clone()] {
+            if i.name == "definemethod" && (state.class_acc || state.prototype_acc) {
+                homes.insert(i.offset);
+            }
             ensure!(
                 i.name != "definemethod" || state.acc,
                 "unsupported_method_home: ACC is not a proven object at 0x{:x}",
@@ -1328,5 +1377,5 @@ fn prove_method_homes(
             state.step(abc, method, i)?;
         }
     }
-    Ok(())
+    Ok(homes)
 }
