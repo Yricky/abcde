@@ -22,7 +22,15 @@ use std::{
 const RECORD: &str = "&roundtrip&1";
 
 #[derive(PartialOrd, Ord, PartialEq, Eq)]
+enum Base {
+    Local(Vec<String>),
+    Import(u16, String),
+}
+
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
 struct Shared {
+    base: Option<Base>,
+    super_calls: Vec<(String, i64)>,
     name: String,
     fields: Vec<(String, u32, bool, Option<String>)>,
     members: Vec<(String, bool, u32, u8, u32, bool)>,
@@ -35,6 +43,7 @@ impl Shared {
         let mut imports = BTreeMap::new();
         let mut members = Vec::new();
         let mut class_reads = BTreeSet::new();
+        let mut super_calls = vec![];
         let ctor = (c.constructor, "<constructor>", false, c.length);
         let functions = c
             .members
@@ -58,6 +67,19 @@ impl Shared {
                 rest,
             ));
             for op in instructions {
+                if n == 0 {
+                    let name = op.name.strip_prefix("wide.").unwrap_or(&op.name);
+                    match name {
+                        "supercallthisrange" => super_calls.push((
+                            name.into(),
+                            op.operand(usize::from(!op.name.starts_with("wide.")))?,
+                        )),
+                        "supercallspread" | "callruntime.supercallforwardallargs" => {
+                            super_calls.push((name.into(), 0))
+                        }
+                        _ => {}
+                    }
+                }
                 if op.name == "callruntime.ldsendableclass" {
                     class_reads.insert((n, op.operand(0)?));
                 }
@@ -80,7 +102,40 @@ impl Shared {
                 }
             }
         }
+        let base = if let Some(offset) = c.base_read_offset {
+            let ops = abc
+                .method(c.owner_method)
+                .and_then(|m| m.code.as_ref())
+                .context("missing shared owner")?
+                .decode(isa)?;
+            let load = ops
+                .iter()
+                .find(|op| op.offset == offset)
+                .context("missing base read")?;
+            let slot = u32::try_from(load.operand(0)?)?;
+            Some(if load.name.ends_with("ldlocalmodulevar") {
+                let mut exports = metadata
+                    .local_exports
+                    .iter()
+                    .filter(|e| e.slot == slot)
+                    .map(|e| e.export_name.clone())
+                    .collect::<Vec<_>>();
+                ensure!(!exports.is_empty(), "missing local shared base");
+                exports.sort();
+                Base::Local(exports)
+            } else {
+                let i = metadata
+                    .imports
+                    .get(slot as usize)
+                    .context("invalid imported base")?;
+                Base::Import(i.module_request_index, i.import_name.clone())
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            base,
+            super_calls,
             name: c.name.clone(),
             fields: c
                 .fields
@@ -207,7 +262,7 @@ impl Surface {
                 .context("missing module record")?
         };
         let mut shared = vec![];
-        let mut static_classes = None;
+        let mut checked_classes = None;
         let mut concurrent = vec![];
         for method in &abc.methods {
             let Some(code) = &method.code else { continue };
@@ -231,10 +286,17 @@ impl Surface {
             }
             for i in instructions.iter().filter(|op| op.name == sendable::DEFINE) {
                 let mut class = sendable::decode(&abc, method, i)?;
-                if class.fields.iter().any(|f| f.is_static) {
-                    // Recheck the private static method and its receiver on
-                    // the freshly compiled bytecode before comparing values.
-                    let classes = match &mut static_classes {
+                let had_super = abc
+                    .method(class.constructor)
+                    .and_then(|m| m.code.as_ref())
+                    .context("missing constructor")?
+                    .decode(isa)?
+                    .iter()
+                    .any(|op| op.name.contains("supercall"));
+                if class.fields.iter().any(|f| f.is_static) || had_super {
+                    // Recheck static writes and guarded base reads in the
+                    // newly compiled owner before comparing their targets.
+                    let classes = match &mut checked_classes {
                         Some(classes) => classes,
                         cache => cache.insert(
                             recover_module(&abc, RECORD, isa)?
@@ -248,7 +310,7 @@ impl Surface {
                     };
                     class = classes
                         .remove(&(method.offset, i.offset))
-                        .context("missing shared static definition")?;
+                        .context("missing checked shared definition")?;
                 }
                 shared.push(Shared::read(&abc, isa, &m, &class)?);
             }
@@ -371,6 +433,8 @@ impl Summary {
                                 &v.fields,
                                 &v.members,
                                 &v.class_reads,
+                                &v.base,
+                                &v.super_calls,
                                 v.imports.keys().collect::<Vec<_>>(),
                             )
                         })

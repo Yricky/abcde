@@ -72,7 +72,7 @@ pub(super) fn collect(abc: &Abc, isa: &Isa, record: &str, ctx: &Context) -> Resu
             budget = remaining;
             rows.push(json!({
                 "method":method, "pc":pc, "opcode":invocation.opcode, "kind":site.kind,
-                "argument_count":site.arguments_array.is_none().then_some(site.arguments.len()),
+                "argument_count":site.argument_count(),
                 "import_index":import_index, "path":path,
                 "alternatives":alternatives, "cycle":trace.cycle, "truncated":trace.truncated,
             }));

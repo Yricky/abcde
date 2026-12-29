@@ -170,7 +170,7 @@ fn non_lazy_shared_class_still_requires_ark_and_validated_method_metadata() {
 }
 
 #[test]
-fn shared_bases_must_be_hole_and_name_must_be_safe() {
+fn arbitrary_shared_bases_and_unsafe_names_are_rejected() {
     let isa = Isa::load().unwrap();
     let mut abc = Abc::parse(include_bytes!("fixtures/sendable/eager.abc").to_vec()).unwrap();
     let owner = abc

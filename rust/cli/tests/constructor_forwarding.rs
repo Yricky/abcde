@@ -13,6 +13,35 @@ fn compiler_forwarding_preserves_actual_args_new_target_and_field_order() {
     for bytes in FIXTURES {
         let abc = Abc::parse(bytes.to_vec()).unwrap();
         let result = module::decompile(&abc, RECORD, &Isa::load().unwrap()).unwrap();
+        let index = abcde::analysis::Index::method(&result.lowered).unwrap();
+        let forwarded: Vec<_> = index
+            .calls
+            .iter()
+            .filter(|site| site.forwards_all_arguments)
+            .collect();
+        assert!(!forwarded.is_empty());
+        for site in forwarded {
+            assert_eq!(site.kind, abcde::analysis::CallKind::Construct);
+            assert_eq!(
+                site.invocation.unwrap().opcode,
+                "callruntime.supercallforwardallargs"
+            );
+            assert!(site.argument_count().is_none() && site.arguments_array.is_none());
+            assert!(matches!(
+                index.expressions[site.callee.0].node,
+                abcde::ir::Expr::Super
+            ));
+            assert_eq!(
+                index
+                    .values()
+                    .unwrap()
+                    .trace(site.expression)
+                    .unwrap()
+                    .origins[0]
+                    .root,
+                abcde::analysis::values::Root::Constructed
+            );
+        }
         let simplified = result.simplified_source().unwrap();
         for recovered in [&result.source, &simplified] {
             let output = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))

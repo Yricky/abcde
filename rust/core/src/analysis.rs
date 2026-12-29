@@ -123,6 +123,18 @@ pub struct CallSite<'ir> {
     pub arguments: Vec<ExprId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments_array: Option<ExprId>,
+    /// The default constructor forwards the caller's complete argument
+    /// list directly, including arguments beyond the formal parameter list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forwards_all_arguments: bool,
+}
+
+impl CallSite<'_> {
+    /// No fixed arity is known for a spread or a forwarded argument list.
+    pub fn argument_count(&self) -> Option<usize> {
+        (self.arguments_array.is_none() && !self.forwards_all_arguments)
+            .then_some(self.arguments.len())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -424,6 +436,9 @@ impl<'ir> Builder<'ir> {
                         Some(self.expr_role(receiver, Access::Read, "receiver")),
                     ),
                     Expr::New { .. } => (CallKind::Construct, None),
+                    Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Super) => {
+                        (CallKind::Construct, None)
+                    }
                     _ => (CallKind::Call, None),
                 };
                 let arguments = args
@@ -438,6 +453,20 @@ impl<'ir> Builder<'ir> {
                     receiver,
                     arguments,
                     arguments_array: None,
+                    forwards_all_arguments: false,
+                });
+            }
+            Expr::SuperForwardAllArgs => {
+                let callee = self.expr_role(&Expr::Super, Access::Read, "callee");
+                self.index.calls.push(CallSite {
+                    invocation: None,
+                    expression: id,
+                    kind: CallKind::Construct,
+                    callee,
+                    receiver: None,
+                    arguments: vec![],
+                    arguments_array: None,
+                    forwards_all_arguments: true,
                 });
             }
             Expr::Apply { arguments, .. }
@@ -467,6 +496,7 @@ impl<'ir> Builder<'ir> {
                     receiver,
                     arguments: vec![],
                     arguments_array,
+                    forwards_all_arguments: false,
                 });
             }
             _ => visit::walk_expr(self, e),

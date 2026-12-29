@@ -1681,7 +1681,7 @@ impl<'a> Emitter<'a> {
                 let sendable = sendable_name.is_some();
                 let id = if let Some(name) = sendable_name {
                     ensure!(
-                        self.arkts && heritage.is_none(),
+                        self.arkts,
                         "unsupported_sendable_class: ArkTS output required for shared classes"
                     );
                     self.check_name(name)?;

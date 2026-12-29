@@ -182,6 +182,9 @@ pub struct SendableClass {
     pub name: String,
     pub length: u32,
     pub base_register: u32,
+    /// PC of the guarded binding that supplies the base of a derived class.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_read_offset: Option<u32>,
     pub literal_offset: u32,
     pub field_literal_offset: u32,
     pub fields: Vec<Field>,
@@ -254,6 +257,7 @@ pub fn decode(abc: &Abc, owner: &Method, i: &Instruction) -> Result<SendableClas
         name,
         length: u32::try_from(i.operand(3)?)?,
         base_register,
+        base_read_offset: None,
         literal_offset,
         field_literal_offset: *field_literal_offset,
         fields,
@@ -276,6 +280,31 @@ impl SendableClass {
                 .iter()
                 .map(|m| 1 + m.key.len().div_ceil(32))
                 .sum::<usize>()
+    }
+
+    /// Verify a load, guard and save in one basic block. The bindings
+    /// and module passes independently validate the request phase, TDZ and
+    /// timing. No arbitrary public value is accepted as shared heritage.
+    pub(crate) fn prove_base(&mut self, prefix: &[Instruction]) -> Result<()> {
+        let [.., load, a, b] = prefix else {
+            anyhow::bail!("shared-class heritage requires a guarded binding")
+        };
+        let (guard, save) = if a.name == "sta" { (b, a) } else { (a, b) };
+        let op = load.name.strip_prefix("wide.").unwrap_or(&load.name);
+        ensure!(
+            matches!(
+                op,
+                "ldexternalmodulevar"
+                    | "ldlocalmodulevar"
+                    | "callruntime.ldlazymodulevar"
+                    | "callruntime.wideldlazymodulevar"
+            ) && save.name == "sta"
+                && save.operand(0)? == i64::from(self.base_register)
+                && guard.name == "throw.undefinedifholewithname",
+            "shared-class heritage requires a guarded binding"
+        );
+        self.base_read_offset = Some(load.offset);
+        Ok(())
     }
 
     pub(crate) fn source_definition(&self) -> Result<classes::Definition> {

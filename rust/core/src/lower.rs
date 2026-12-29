@@ -313,7 +313,7 @@ fn lower_inner(
             instructions: std::borrow::Cow::Borrowed(instructions),
             removed: vec![],
         }
-    } else if !code.tries.is_empty() && role == crate::classes::Role::DerivedConstructor {
+    } else if !code.tries.is_empty() && role.derived() {
         crate::classes::constructor_instructions(code, instructions)?
     } else {
         crate::exception::ExceptionLayout::checked(code, instructions)?
@@ -441,7 +441,8 @@ fn lower_inner(
     }
     for block in &graph.blocks {
         let mut statements = Vec::new();
-        for ins in &instructions[block.instructions.clone()] {
+        for pos in block.instructions.clone() {
+            let ins = &instructions[pos];
             if dead_copies.contains(&ins.offset)
                 || iterations.contains(ins.offset)
                 || enumeration.as_ref().is_some_and(|e| e.contains(ins.offset))
@@ -491,6 +492,11 @@ fn lower_inner(
                     crate::classes::parse(abc, method, ins)?
                 };
                 let derived = lexical.derived_classes.contains(&ins.offset);
+                if derived && let Some(shared) = &mut shared {
+                    shared
+                        .prove_base(&instructions[block.instructions.start..pos])
+                        .with_context(shared_error)?;
+                }
                 let heritage = if derived {
                     Some(Box::new(reg_in_role(
                         code,
@@ -557,7 +563,11 @@ fn lower_inner(
                             &decoded,
                             &captured,
                             module_bindings.children.get(&ins.offset),
-                            if shared.is_some() {
+                            if shared.is_some() && index == 0 && derived {
+                                crate::classes::Role::SendableDerivedConstructor(
+                                    definition.constructor,
+                                )
+                            } else if shared.is_some() {
                                 crate::classes::Role::SendableMember(definition.constructor)
                             } else if index == 0 {
                                 if derived {
@@ -1359,7 +1369,9 @@ fn lower_instruction(
     Ok(match name {
         "nop" => vec![],
         crate::sendable::SELF => {
-            let crate::classes::Role::SendableMember(id) = role else {
+            let (crate::classes::Role::SendableMember(id)
+            | crate::classes::Role::SendableDerivedConstructor(id)) = role
+            else {
                 bail!("unsupported_sendable_class: missing class identity");
             };
             ensure!(
@@ -1435,6 +1447,7 @@ fn lower_instruction(
             assign(Expr::SuperSpread(Box::new(v(1)?)))
         }
         "callruntime.supercallforwardallargs" => {
+            Invocation::record(invocations, m.offset, i);
             diagnostics.insert("Default constructor argument forwarding uses the standard Symbol.iterator key; Symbol must not be replaced by application code. Application Array/arguments iterator hooks are not used.".into());
             assign(Expr::SuperForwardAllArgs)
         }

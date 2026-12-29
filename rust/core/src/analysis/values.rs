@@ -226,9 +226,13 @@ impl Query<'_, '_, '_> {
                 Expr::FunctionObject { .. } => Root::Function,
                 Expr::Class { .. } => Root::Class,
                 Expr::Closure { .. } | Expr::Method { .. } => Root::Function,
-                Expr::New { .. } | Expr::ConstructWithArray { .. } | Expr::SuperSpread(_) => {
+                Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Super) => {
                     Root::Constructed
                 }
+                Expr::New { .. }
+                | Expr::ConstructWithArray { .. }
+                | Expr::SuperSpread(_)
+                | Expr::SuperForwardAllArgs => Root::Constructed,
                 Expr::Call { .. } | Expr::CallWithReceiver { .. } | Expr::Apply { .. } => {
                     Root::CallResult
                 }

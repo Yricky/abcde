@@ -135,6 +135,7 @@ pub(crate) enum Role {
     HomeArrow(u32),
     /// A direct constructor or method with its verified class identity.
     SendableMember(u32),
+    SendableDerivedConstructor(u32),
 }
 
 impl Role {
@@ -167,7 +168,17 @@ impl Role {
     }
 
     pub(crate) fn sendable(self) -> bool {
-        matches!(self, Self::SendableMember(_))
+        matches!(
+            self,
+            Self::SendableMember(_) | Self::SendableDerivedConstructor(_)
+        )
+    }
+
+    pub(crate) fn derived(self) -> bool {
+        matches!(
+            self,
+            Self::DerivedConstructor | Self::SendableDerivedConstructor(_)
+        )
     }
 }
 
@@ -405,7 +416,7 @@ pub(crate) fn recover(
         home_receiver: None,
         deferred_arrows: BTreeSet::new(),
     };
-    let derived = role == Role::DerivedConstructor;
+    let derived = role.derived();
     let flow = derived
         .then(|| constructor::Flow::new(instructions, graph))
         .transpose()?;

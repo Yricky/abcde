@@ -699,7 +699,7 @@ pub(crate) fn recover_with_capture_layout(
         for pos in block.instructions.clone() {
             let i = &instructions[pos];
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
-            if name == "defineclasswithbuffer"
+            if matches!(name, "defineclasswithbuffer" | crate::sendable::DEFINE)
                 && state.register(u32::try_from(
                     i.operands.last().context("class base")?.value,
                 )?) == VALUE
@@ -1153,10 +1153,6 @@ fn step(
         }
         "defineclasswithbuffer" | crate::sendable::DEFINE => {
             let base = u32::try_from(i.operands.last().context("class base register")?.value)?;
-            ensure!(
-                !validate || name != crate::sendable::DEFINE || state.register(base) == BASE_HOLE,
-                "unsupported_sendable_class: shared-class heritage requires explicit Hole"
-            );
             ensure!(
                 !validate || matches!(state.register(base), BASE_HOLE | VALUE),
                 "unsupported_class_heritage: base must be a proven public value or explicit Hole sentinel"
