@@ -181,6 +181,7 @@ pub(super) fn copies(
 /// O2 refreshes a user handler's saved registers at every potentially
 /// throwing opcode. A refresh within the removed await protocol must be
 /// redundant even if native rejection jumps directly from the first PC.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_refreshes(
     instructions: &[Instruction],
     layout: &ExceptionLayout,
@@ -189,6 +190,7 @@ pub(super) fn verify_refreshes(
     private_copies: &BTreeSet<u32>,
     scratch: [i64; 3],
     code: &crate::abc::Code,
+    equalities: &std::cell::OnceCell<Option<crate::flow::copies::Equalities>>,
 ) -> Result<()> {
     let locals = i64::from(code.num_vregs);
     let limit = locals + i64::from(code.num_args);
@@ -247,6 +249,19 @@ pub(super) fn verify_refreshes(
             );
         }
     }
-    ensure!(refreshes.is_empty(), "missing dominating await snapshot");
+    // A snapshot can also precede argument evaluation or a branch.
+    // Do not infer equality from a refresh after suspension: a rejection
+    // can arrive directly at the catch with the original register values.
+    if !refreshes.is_empty() {
+        let proof = equalities.get_or_init(|| {
+            crate::flow::copies::Equalities::before_await(instructions, layout, limit).ok()
+        });
+        ensure!(
+            proof
+                .as_ref()
+                .is_some_and(|p| refreshes.iter().all(|&(a, b)| p.contains(index, a, b))),
+            "missing dominating await snapshot"
+        );
+    }
     Ok(())
 }

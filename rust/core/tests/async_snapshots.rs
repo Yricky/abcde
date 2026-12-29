@@ -99,3 +99,41 @@ fn only_local_copies_without_external_entries_can_follow_resolve() {
     bad.iter_mut().find(|i| i.offset == 0x1d0).unwrap().name = "callarg0".into();
     assert!(async_recovery::recover(m, &bad).is_err());
 }
+
+#[test]
+fn prior_equalities_must_hold_before_the_await_on_every_path() {
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#first"))
+        .unwrap();
+    let mut ins = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    // Remove the redundant pair of refreshes after the callback.
+    // The saves at 0x54 and 0x56 must now survive the call.
+    let nop = |ins: &mut [abcde::isa::Instruction], pc| {
+        let i = ins.iter_mut().find(|i| i.offset == pc).unwrap();
+        assert_eq!(i.name, "mov");
+        i.name = "nop".into();
+        i.operands.clear();
+    };
+    nop(&mut ins, 0x61);
+    nop(&mut ins, 0x63);
+    async_recovery::recover(method, &ins).unwrap();
+    for pc in [0x54, 0x56] {
+        let mut bad = ins.clone();
+        nop(&mut bad, pc);
+        assert!(
+            async_recovery::recover(method, &bad).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+    let mut bad = ins;
+    // A clobber of the original source after a valid earlier save
+    // invalidates the equality even though all later refreshes match.
+    let i = bad.iter_mut().find(|i| i.offset == 0x61).unwrap();
+    i.name = "mov".into();
+    i.operands = isa.decode(&[0x44, 0x76]).unwrap().remove(0).operands;
+    assert!(async_recovery::recover(method, &bad).is_err());
+}

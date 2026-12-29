@@ -46,16 +46,34 @@ pub(crate) fn ordinary_receiver(method: &crate::abc::Method, ins: &[Instruction]
         && !ins.iter().any(|i| i.name.contains("super"))
 }
 
-/// Return redundant mov positions only after reaching a fixed point.
-/// A throwing opcode delivers its register prestate to the first handler.
-/// Unknown operations forget every equality, including on exceptional edges.
-pub(crate) fn redundant(
+/// Definite equalities at each incoming instruction, including joins
+/// with exceptional prestates. The async verifier queries the state
+/// immediately before await, not a later copy on the rejection arm.
+pub(crate) struct Equalities(Vec<Option<Pairs>>);
+
+impl Equalities {
+    pub(crate) fn contains(&self, pos: usize, a: i64, b: i64) -> bool {
+        self.0
+            .get(pos)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.contains(&pair(a, b)))
+    }
+
+    pub(crate) fn before_await(
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+        limit: i64,
+    ) -> Result<Self> {
+        equalities(ins, layout, limit, true)
+    }
+}
+
+fn equalities(
     ins: &[Instruction],
     layout: &ExceptionLayout,
-    locals: i64,
     limit: i64,
-    allow_receiver: bool,
-) -> Result<BTreeSet<usize>> {
+    async_protocol: bool,
+) -> Result<Equalities> {
     ensure!(
         !ins.is_empty() && ins.len() <= 16_384,
         "copy proof length budget"
@@ -87,7 +105,23 @@ pub(crate) fn redundant(
             }
             Ok(())
         };
-        let effect = effect(i);
+        // These operations preserve user register identity across
+        // suspension. Their stores are still interpreted individually.
+        let effect = if async_protocol
+            && matches!(
+                i.name.as_str(),
+                "asyncfunctionawaituncaught"
+                    | "resumegenerator"
+                    | "getresumemode"
+                    | "suspendgenerator"
+                    | "asyncfunctionresolve"
+                    | "asyncfunctionreject"
+                    | "asyncfunctionenter"
+            ) {
+            Effect::MayThrow
+        } else {
+            effect(i)
+        };
         if effect == Effect::Unproven {
             state.clear();
         }
@@ -119,6 +153,20 @@ pub(crate) fn redundant(
             )?;
         }
     }
+    Ok(Equalities(entries))
+}
+
+/// Return redundant mov positions only after reaching a fixed point.
+/// A throwing opcode delivers its register prestate to the first handler.
+/// Unknown operations forget every equality, including on exceptional edges.
+pub(crate) fn redundant(
+    ins: &[Instruction],
+    layout: &ExceptionLayout,
+    locals: i64,
+    limit: i64,
+    allow_receiver: bool,
+) -> Result<BTreeSet<usize>> {
+    let entries = equalities(ins, layout, limit, false)?;
     let mut proven = BTreeSet::new();
     for (p, i) in ins.iter().enumerate().filter(|(_, i)| i.name == "mov") {
         let (dst, src) = (i.operand(0)?, i.operand(1)?);
@@ -130,9 +178,7 @@ pub(crate) fn redundant(
             && ((0..locals).contains(&src)
                 || (locals + 3..limit).contains(&src)
                 || (allow_receiver && src == locals + 2))
-            && entries[p]
-                .as_ref()
-                .is_some_and(|e| e.contains(&pair(dst, src)))
+            && entries.contains(p, dst, src)
         {
             proven.insert(p);
         }

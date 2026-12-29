@@ -283,6 +283,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
     let mut protocol = std::collections::BTreeSet::new();
     let mut awaits = Vec::new();
     let mut resume_edges = Vec::new();
+    let equalities = std::cell::OnceCell::new();
     for (index, i) in instructions[..handler].iter().enumerate() {
         if i.name != "asyncfunctionawaituncaught" {
             continue;
@@ -364,6 +365,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 &copies,
                 [active, result, mode],
                 code,
+                &equalities,
             )?;
         }
         let dispatch = layout.dispatch(i.offset);
