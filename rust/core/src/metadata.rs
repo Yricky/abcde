@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Literal {
@@ -66,7 +67,9 @@ pub struct ModuleRecord {
     pub offset: u32,
     /// Raw module literal count, retained independently from entry counts.
     pub literal_count: u32,
-    pub module_requests: Vec<String>,
+    /// Entries and re-exports share a checked request by table index.
+    /// Equal strings at different indices retain independent request phases.
+    pub module_requests: Vec<Arc<str>>,
     /// True only for a shared root. A consumer of a shared module
     /// retains ordinary initialization and must not get a directive.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -104,7 +107,7 @@ pub struct ImportEntry {
     pub local_name: String,
     pub import_name: String,
     pub module_request_index: u16,
-    pub module_request: String,
+    pub module_request: Arc<str>,
     pub namespace: bool,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -118,12 +121,12 @@ pub struct IndirectExport {
     pub export_name: String,
     pub import_name: String,
     pub module_request_index: u16,
-    pub module_request: String,
+    pub module_request: Arc<str>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct StarExport {
     pub module_request_index: u16,
-    pub module_request: String,
+    pub module_request: Arc<str>,
 }
 
 impl Abc {
@@ -355,10 +358,15 @@ impl Abc {
         let literal_count = r.u32()?;
         let request_count = r.u32()?;
         let count = r.count(request_count, 4, "module request")?;
-        budget.elements::<String>(count, "module requests")?;
+        budget.elements::<Arc<str>>(count, "module requests")?;
+        budget.elements::<[usize; 2]>(count, "module request reference counts")?;
         let module_requests: Vec<_> = (0..count)
-            .map(|_| self.metadata_string(r.u32()?, &mut budget))
+            .map(|_| self.metadata_string(r.u32()?, &mut budget).map(Arc::from))
             .collect::<Result<_>>()?;
+        // Shared strings avoid retaining a copy per binding. Serializers
+        // and source generation may still expand each reference, so keep
+        // the original four-times-input bound on those bytes separately.
+        let mut expansion = ParseBudget::new(self.source.len() as usize)?;
         let mut imports = Vec::new();
         for namespace in [false, true] {
             let count = r.u32()?;
@@ -377,7 +385,8 @@ impl Abc {
                     self.metadata_string(r.u32()?, &mut budget)?
                 };
                 let module_request_index = r.u16()?;
-                let module_request = request(&module_requests, module_request_index, &mut budget)?;
+                let module_request =
+                    request(&module_requests, module_request_index, &mut expansion)?;
                 imports.push(ImportEntry {
                     slot: imports.len() as u32,
                     local_name,
@@ -417,7 +426,7 @@ impl Abc {
             let export_name = self.metadata_string(r.u32()?, &mut budget)?;
             let import_name = self.metadata_string(r.u32()?, &mut budget)?;
             let module_request_index = r.u16()?;
-            let module_request = request(&module_requests, module_request_index, &mut budget)?;
+            let module_request = request(&module_requests, module_request_index, &mut expansion)?;
             indirect_exports.push(IndirectExport {
                 export_name,
                 import_name,
@@ -431,7 +440,7 @@ impl Abc {
         let mut star_exports = Vec::with_capacity(count);
         for _ in 0..count {
             let module_request_index = r.u16()?;
-            let module_request = request(&module_requests, module_request_index, &mut budget)?;
+            let module_request = request(&module_requests, module_request_index, &mut expansion)?;
             star_exports.push(StarExport {
                 module_request_index,
                 module_request,
@@ -452,7 +461,7 @@ impl Abc {
         })
     }
 }
-fn request(requests: &[String], index: u16, budget: &mut ParseBudget) -> Result<String> {
+fn request(requests: &[Arc<str>], index: u16, budget: &mut ParseBudget) -> Result<Arc<str>> {
     let request = requests
         .get(index as usize)
         .with_context(|| format!("invalid module request index {index}"))?;
@@ -601,10 +610,10 @@ mod tests {
         let (abc, offset, _) = module_fixture();
         let module = abc.module_record_at(offset).unwrap();
         assert_eq!(module.literal_count, 99);
-        assert_eq!(module.module_requests, ["pkg"]);
+        assert_eq!(module.module_requests.as_slice(), [Arc::from("pkg")]);
         assert_eq!(module.imports[0].slot, 0);
         assert_eq!(module.imports[0].import_name, "remote");
-        assert_eq!(module.imports[0].module_request, "pkg");
+        assert_eq!(module.imports[0].module_request.as_ref(), "pkg");
         assert_eq!(module.imports[1].slot, 1);
         assert!(module.imports[1].namespace);
         assert_eq!(module.imports[1].import_name, "*");
@@ -617,9 +626,59 @@ mod tests {
             [0, 0, 1]
         );
         assert_eq!(module.indirect_exports[0].export_name, "alias");
-        assert_eq!(module.star_exports[0].module_request, "pkg");
+        assert_eq!(module.star_exports[0].module_request.as_ref(), "pkg");
         assert!(abc.module_record("missing").unwrap().is_none());
     }
+    #[test]
+    fn many_reexports_share_the_request_but_still_bound_serialized_expansion() {
+        fn build(len: usize) -> (Abc, u32) {
+            let mut bytes = Vec::new();
+            let encoded = (len * 2 + 1) as u16;
+            if encoded >= 128 {
+                bytes.push((encoded as u8) | 128);
+                bytes.push((encoded >> 7) as u8);
+            } else {
+                bytes.push(encoded as u8);
+            }
+            bytes.resize(bytes.len() + len, b'x');
+            bytes.push(0);
+            let name = 60 + bytes.len() as u32;
+            bytes.extend([3, b'a', 0]);
+            let start = 60 + bytes.len() as u32;
+            for value in [0, 1, 60, 0, 0, 0, 100] {
+                word(&mut bytes, value);
+            }
+            for _ in 0..100 {
+                word(&mut bytes, name);
+                word(&mut bytes, name);
+                bytes.extend([0, 0]);
+            }
+            word(&mut bytes, 0);
+            bytes.resize(1880, 0);
+            (container(&bytes), start)
+        }
+        let (abc, start) = build(47);
+        let record = abc.module_record_at(start).unwrap();
+        assert_eq!(record.indirect_exports.len(), 100);
+        for entry in &record.indirect_exports {
+            assert!(Arc::ptr_eq(
+                &record.module_requests[0],
+                &entry.module_request
+            ));
+        }
+        let entry = serde_json::to_value(&record.indirect_exports[0]).unwrap();
+        assert_eq!(entry["module_request"], "x".repeat(47));
+        assert_eq!(entry["module_request_index"], 0);
+
+        let (abc, start) = build(80);
+        assert!(
+            abc.module_record_at(start)
+                .unwrap_err()
+                .to_string()
+                .contains("resource_limit: module request references")
+        );
+    }
+
     #[test]
     fn malformed_module_indices_counts_and_string_expansion_are_rejected() {
         let (mut abc, offset, request_index) = module_fixture();
@@ -674,7 +733,7 @@ mod tests {
                         let (shape, target) = if request.starts_with("@normalized:N&&&") {
                             ("normalized_same_abc", Some(&request[15..]))
                         } else if request.starts_with('&') {
-                            ("direct_normalized", Some(request.as_str()))
+                            ("direct_normalized", Some(request.as_ref()))
                         } else if request.starts_with("@normalized:") {
                             ("normalized_other", None)
                         } else if request.starts_with("@ohos:") {

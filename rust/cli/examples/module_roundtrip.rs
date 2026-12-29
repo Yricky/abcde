@@ -61,7 +61,7 @@ impl Shared {
                         .entry((
                             n,
                             op.name.contains("lazy"),
-                            import.module_request.clone(),
+                            import.module_request.to_string(),
                             import.import_name.clone(),
                         ))
                         .or_default() += 1;
@@ -158,7 +158,7 @@ impl Surface {
                 .enumerate()
                 .map(|(n, s)| {
                     Ok((
-                        s.clone(),
+                        s.to_string(),
                         m.request_phase(n as u32)? == abcde::metadata::RequestPhase::Lazy,
                     ))
                 })

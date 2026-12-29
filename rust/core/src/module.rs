@@ -644,7 +644,7 @@ fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result
         let import = Import {
             phase: metadata.request_phase(u32::from(entry.module_request_index))?,
             module_request_index: u32::from(entry.module_request_index),
-            source: entry.module_request.clone(),
+            source: entry.module_request.to_string(),
             imported: (!entry.namespace).then(|| entry.import_name.clone()),
             local: if entry.namespace {
                 format!("__abc_decl_namespace_{}", entry.slot)

@@ -144,7 +144,8 @@ fn emit_module_style(
             "module_import_phase_mismatch"
         );
         ensure!(
-            metadata.module_requests[import.module_request_index as usize] == import.source,
+            metadata.module_requests[import.module_request_index as usize].as_ref()
+                == import.source,
             "module_import_source_mismatch"
         );
         imports_by_request

@@ -500,7 +500,7 @@ impl ContextIndex {
                     m.module_requests
                         .iter()
                         .map(|r| RequestFact {
-                            request: r.clone(),
+                            request: r.to_string(),
                             resolved_same_abc_esm: abc.is_esm_request(r).unwrap_or(false),
                         })
                         .collect()

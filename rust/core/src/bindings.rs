@@ -207,7 +207,7 @@ pub(crate) fn recover_with_layout(
                         Import {
                             phase,
                             module_request_index: u32::from(entry.module_request_index),
-                            source: entry.module_request.clone(),
+                            source: entry.module_request.to_string(),
                             imported: Some(entry.import_name.clone()),
                             local: format!("__abc_import_{slot}"),
                         },
@@ -231,7 +231,7 @@ pub(crate) fn recover_with_layout(
                         Import {
                             phase,
                             module_request_index: slot,
-                            source: source.clone(),
+                            source: source.to_string(),
                             imported: None,
                             local: format!("__abc_namespace_{slot}"),
                         },
