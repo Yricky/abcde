@@ -122,7 +122,10 @@ pub(crate) fn redundant(
     let mut proven = BTreeSet::new();
     for (p, i) in ins.iter().enumerate().filter(|(_, i)| i.name == "mov") {
         let (dst, src) = (i.operand(0)?, i.operand(1)?);
-        if (0..locals).contains(&dst)
+        // The restore side of an ordinary receiver snapshot can also
+        // be redundant. Require an actual equality on every incoming edge.
+        if ((0..locals).contains(&dst)
+            || (allow_receiver && dst == locals + 2 && (0..locals).contains(&src)))
             && ((0..locals).contains(&src)
                 || (locals + 3..limit).contains(&src)
                 || (allow_receiver && src == locals + 2))

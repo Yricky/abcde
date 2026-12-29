@@ -587,7 +587,7 @@ fn verify_loop(
             idx += 1;
             while idx < limit {
                 let start = idx;
-                while idx < limit && ins[idx].name == "mov" {
+                while idx < limit && matches!(ins[idx].name.as_str(), "mov" | "nop") {
                     idx += 1;
                 }
                 ensure!(
@@ -598,6 +598,10 @@ fn verify_loop(
                     "invalid iterator update edge"
                 );
                 latches.push(start);
+                idx += 1;
+            }
+            // The value block can start with a verified snapshot refresh.
+            while ins.get(idx).is_some_and(|i| i.name == "nop") {
                 idx += 1;
             }
         }
@@ -825,15 +829,16 @@ fn verify_loop(
         // A return at the end of the body can share the detached
         // continue target with earlier branches. Keep that terminal arm
         // inside the body so the inline completion is still mandatory.
-        let latch = if detached_backedge && !is_exit(&f[0].name) {
-            ensure!(
-                f[0].name == "jmp" && jump_target(f[0])? == ins[end - 1].offset,
-                "unverified iterator latch"
-            );
-            &ins[end - 1]
-        } else {
-            f[0]
-        };
+        // Likewise a final break jumps to the exit, while an earlier
+        // continue still uses the detached latch. Validate both edges
+        // below; only a jump to the latch itself is a normal backedge.
+        let latch =
+            if detached_backedge && f[0].name == "jmp" && jump_target(f[0])? == ins[end - 1].offset
+            {
+                &ins[end - 1]
+            } else {
+                f[0]
+            };
         (latch, &footer[error_path])
     };
     let mut continue_pcs = BTreeSet::from([ins[test].offset]);
@@ -1288,6 +1293,31 @@ fn verify_private_lifetime(
     let state = incoming[body.len()];
     ensure!(state & LOCAL == 0, "unverified iterator register lifetime");
     Ok(())
+}
+
+// A break may leave a protected region through a chain of forward
+// transfers. No branch may observe ACC before its first overwrite.
+fn discards_accumulator(ins: &[Instruction], mut pos: usize) -> bool {
+    use crate::isa::AccEffect;
+    while let Some(i) = ins.get(pos) {
+        if i.name == "jmp" {
+            let Ok(pc) = jump_target(i) else {
+                return false;
+            };
+            if pc <= i.offset {
+                return false;
+            }
+            let Ok(target) = ins.binary_search_by_key(&pc, |i| i.offset) else {
+                return false;
+            };
+            pos = target;
+        } else if i.acc != AccEffect::None || is_jump(&i.name) || is_exit(&i.name) {
+            return i.acc == AccEffect::Write || i.name == "returnundefined";
+        } else {
+            pos += 1;
+        }
+    }
+    false
 }
 
 fn first_nop(ins: &[Instruction], mut pos: usize) -> usize {

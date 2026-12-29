@@ -5,7 +5,6 @@ use super::{
     Abc, Code, Dispatch, ExceptionLayout, Instruction, Method, OperandKind, dead_before_read,
     is_jump, jump_target,
 };
-use crate::isa::AccEffect;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -471,12 +470,7 @@ impl Pattern {
             targets[k] = Some(reg);
         }
         ensure!(
-            ins[end..]
-                .iter()
-                .find(|i| i.acc != AccEffect::None
-                    || is_jump(&i.name)
-                    || crate::cfg::is_exit(&i.name))
-                .is_some_and(|i| i.acc == AccEffect::Write || i.name == "returnundefined"),
+            super::discards_accumulator(ins, end),
             "observable accumulator after destructuring"
         );
         Ok(Self {

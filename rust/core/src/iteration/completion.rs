@@ -4,7 +4,7 @@
 //! the return lookup/call and the completion checks. All other operations
 //! remain user instructions and cannot be swallowed by the protocol.
 use super::{Code, Dispatch, ExceptionLayout, Instruction, is_jump, jump_target};
-use crate::{flow::dead_before_read, isa::AccEffect};
+use crate::flow::dead_before_read;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -471,13 +471,13 @@ impl Protocol<'_> {
                     "external branch in inline close"
                 );
             }
+            // The final break transfer itself cannot throw. It often
+            // falls outside the loop body but inside an enclosing user try.
+            if i.name == "jmp" && jump_target(i)? == ins[self.exit].offset && self.handler == end {
+                continue;
+            }
             let expected = if (close.start..close.end).contains(&i.offset) {
                 Dispatch::Handler(close.handler)
-            } else if i.name == "jmp"
-                && jump_target(i)? == ins[self.exit].offset
-                && self.handler == end
-            {
-                Dispatch::Propagate
             } else {
                 Dispatch::Handler(ins[self.handler].offset)
             };
@@ -500,8 +500,9 @@ impl Protocol<'_> {
                 && run(Scenario::CallThrows)?.0 == Outcome::Throw(Value::Error)
                 && run(Scenario::ReturnsPrimitive)?.0 == Outcome::Throw(Value::TypeError)
                 // O2 leaves copies behind the statically false done test.
-                // These are the only instructions outside the five paths.
-                && range.clone().all(|p| visited.contains(&p) || (ins[p].name == "mov"
+                // Async normalization and verified snapshot projection may
+                // have already replaced some of those copies with NOPs.
+                && range.clone().all(|p| visited.contains(&p) || ins[p].name=="nop" || (ins[p].name == "mov"
                     && [0,1].iter().all(|&n| ins[p].operand(n).is_ok_and(ordinary)))),
             "incorrect IteratorClose completion"
         );
@@ -518,12 +519,7 @@ impl Protocol<'_> {
                 // The loop exit assigns the natural done value to ACC.
                 // No completion scratch or stale accumulator may be live.
                 ensure!(
-                    ins[self.exit..]
-                        .iter()
-                        .find(|i| i.acc != AccEffect::None
-                            || is_jump(&i.name)
-                            || crate::cfg::is_exit(&i.name))
-                        .is_some_and(|i| i.acc == AccEffect::Write || i.name == "returnundefined"),
+                    super::discards_accumulator(ins, self.exit),
                     "observable accumulator after break"
                 );
                 for dest in writes {
