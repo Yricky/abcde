@@ -188,3 +188,48 @@ fn the_old_temporary_must_be_copied_before_reuse_and_never_exposed() {
         );
     }
 }
+
+#[test]
+fn terminal_async_returns_keep_both_live_cleanup_calls_and_drop_only_the_dead_copy() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/terminal-async-cleanup/o0.abc").as_slice(),
+        include_bytes!("fixtures/terminal-async-cleanup/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&terminal_async_cleanup&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        // Three close awaits still exist in the bytecode. Only the two
+        // inlined copies have reachable exception origins in the source.
+        assert_eq!(m.lowered.async_origins[0].await_offsets.len(), 4);
+        assert_eq!(m.lowered.exception_origins.len(), 3);
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            assert_eq!(source.matches("await ").count(), 3);
+            let script = r#"
+const vm=require('node:vm'),assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);await m.link(()=>assert.fail());await m.evaluate();
+    for (const fail of [false,true])for(const failClose of [false,true]){
+        let n=0;
+        const value={},file={async close(){assert.equal(this,file);n++;if(failClose)throw null}};
+        const output=await m.namespace.closeAfter(async()=>{if(fail)throw value;return value},file);
+        assert.equal(n,1);assert.equal(output,fail?undefined:value);
+    }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#
+            .replace("$SRC", &serde_json::to_string(&source).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

@@ -274,6 +274,7 @@ impl Iterations {
                     &sites[first_site..after],
                     &info.protected,
                     owner,
+                    &[], // completion ranges cannot overlap a verified loop
                 )?;
                 body.extend(statements);
                 origins.extend(evidence);

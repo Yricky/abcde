@@ -928,6 +928,7 @@ fn lower_inner(
             &graph.throw_sites,
             source_layout,
             method.offset,
+            &completions.cleanups,
         )?;
         exception_origins.extend(origins);
         body

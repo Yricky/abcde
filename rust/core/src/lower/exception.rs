@@ -86,11 +86,13 @@ pub(super) fn structure(
     throw_sites: &[crate::cfg::ThrowSite],
     layout: &crate::exception::ExceptionLayout,
     owner: u32,
+    cleanups: &[std::ops::Range<u32>],
 ) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
     // Prefer one common continuation. If a catch explicitly skips
     // the successful suffix of an iteration it can have its own exit.
-    contract(original, pcs, throw_sites, layout, owner, false)
-        .or_else(|err| contract(original, pcs, throw_sites, layout, owner, true).map_err(|_| err))
+    contract(original, pcs, throw_sites, layout, owner, cleanups, false).or_else(|err| {
+        contract(original, pcs, throw_sites, layout, owner, cleanups, true).map_err(|_| err)
+    })
 }
 
 fn contract(
@@ -99,6 +101,7 @@ fn contract(
     throw_sites: &[crate::cfg::ThrowSite],
     layout: &crate::exception::ExceptionLayout,
     owner: u32,
+    cleanups: &[std::ops::Range<u32>],
     split: bool,
 ) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
     use crate::exception::{Dispatch, ExceptionOrigin};
@@ -277,12 +280,28 @@ fn contract(
             }
         }
     }
+    // An early return may inline the entire finally in both try
+    // and catch. Exclude a nested protected interval only inside a
+    // previously verified, wholly unreachable pending-exception path.
+    let dead_cleanups: Vec<_> = cleanups
+        .iter()
+        .filter_map(|range| {
+            let start = *index.get(&range.start)?;
+            let end = pcs.partition_point(|&pc| pc < range.end);
+            (start < end && live.range(start..end).next().is_none()).then_some(range)
+        })
+        .collect();
     let mut origins = Vec::new();
     for r in regions {
-        ensure!(
-            live.contains(&index[&r.start]),
-            "unsupported_exception_region: unreachable protected region"
-        );
+        if !live.contains(&index[&r.start]) {
+            ensure!(
+                dead_cleanups.iter().any(|dead| dead.contains(&r.start)
+                    && r.end <= dead.end
+                    && dead.contains(&r.handler)),
+                "unsupported_exception_region: unreachable protected region"
+            );
+            continue;
+        }
         let entry = index[&r.start];
         let handler = index[&r.handler];
         ensure!(

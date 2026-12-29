@@ -17,6 +17,8 @@ pub(crate) struct Completions {
     pub(crate) stores: BTreeMap<u32, (u32, bool)>,
     pub(crate) tests: BTreeMap<u32, u32>,
     holes: Vec<usize>,
+    /// Handler through the pending-exception test, in original PCs.
+    pub cleanups: Vec<std::ops::Range<u32>>,
 }
 
 impl Completions {
@@ -61,6 +63,7 @@ impl Completions {
                 {
                     continue;
                 }
+                result.cleanups.push(r.handler..ins[path.comparison].offset);
                 result.stores.insert(r.handler, (r.handler, true));
                 if let Some(normal) = path.normal {
                     result.stores.insert(ins[normal].offset, (r.handler, false));
