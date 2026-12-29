@@ -42,27 +42,38 @@ pub(crate) fn normalize(
     method: &Method,
     instructions: &[Instruction],
     root: u32,
+    allow_new_target: bool,
 ) -> Result<Option<Recovery>> {
     Ok(if matches!(method.function_kind(), 4 | 6) {
-        Some(recover(method, instructions).map_err(|error| {
-            let category = if crate::budget::is_async_analysis_limit(&error) {
-                "async_analysis_limit"
-            } else {
-                "unsupported_async_protocol"
-            };
-            error.context(format!(
-                "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
-                root,
-                method.offset,
-                instructions.first().map_or(0, |i| i.offset)
-            ))
-        })?)
+        Some(
+            recover_inner(method, instructions, allow_new_target).map_err(|error| {
+                let category = if crate::budget::is_async_analysis_limit(&error) {
+                    "async_analysis_limit"
+                } else {
+                    "unsupported_async_protocol"
+                };
+                error.context(format!(
+                    "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
+                    root,
+                    method.offset,
+                    instructions.first().map_or(0, |i| i.offset)
+                ))
+            })?,
+        )
     } else {
         None
     })
 }
 
 pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
+    recover_inner(method, instructions, false)
+}
+
+fn recover_inner(
+    method: &Method,
+    instructions: &[Instruction],
+    allow_new_target: bool,
+) -> Result<Recovery> {
     let code = method.code.as_ref().context("async method has no code")?;
     ensure!(
         matches!(method.function_kind(), 4 | 6),
@@ -149,8 +160,9 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         .context("missing reject handler")?;
     ensure!(enter + 2 < handler, "empty async body");
     // Preserve a fresh local environment and parameter snapshots at their
-    // original PCs. No calls, outer writes or hidden function/newTarget reads
-    // may move inside the native async rejection boundary. Lexical recovery
+    // original PCs. Only a verified non-arrow creation can supply
+    // new.target. No calls, outer writes or FunctionObject reads may
+    // move inside the native async rejection boundary. Lexical recovery
     // independently checks allocation size, metadata and capture semantics.
     let mut environment = None;
     let mut stored = std::collections::BTreeSet::new();
@@ -175,7 +187,10 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 if i.name == "lda" {
                     let arg = i.operand(0)?;
                     ensure!(
-                        (i64::from(code.num_vregs) + 2..register_limit).contains(&arg),
+                        (i64::from(code.num_vregs) + 2..register_limit).contains(&arg)
+                            || allow_new_target
+                                && method.function_kind() == 4
+                                && arg == i64::from(code.num_vregs) + 1,
                         "pc 0x{:x}: expected this or explicit argument before enter",
                         i.offset
                     );

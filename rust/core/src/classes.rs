@@ -121,6 +121,8 @@ pub(crate) fn parse(abc: &Abc, owner: &Method, instruction: &Instruction) -> Res
 pub(crate) enum Role {
     #[default]
     Function,
+    /// Non-arrow function installed by a validated DEFINEFUNC site.
+    Ordinary,
     Constructor,
     DerivedConstructor,
     Method,
@@ -144,6 +146,13 @@ impl Role {
             Self::HomeArrow(_) | Self::InstalledArrow(_) => self,
             _ => Self::Function,
         }
+    }
+
+    pub(crate) fn has_new_target(self) -> bool {
+        !matches!(
+            self,
+            Self::Function | Self::HomeArrow(_) | Self::InstalledArrow(_)
+        )
     }
 
     pub(crate) fn installed_home(self) -> Option<String> {
@@ -832,7 +841,7 @@ pub(crate) fn recover(
                 "ldsuperbyname" | "ldsuperbyvalue" | "stsuperbyname" | "stsuperbyvalue"
             ) {
                 ensure!(
-                    role != Role::Function,
+                    !matches!(role, Role::Function | Role::Ordinary),
                     "unsupported_super_context: missing class home object"
                 );
                 let receiver = if name == "ldsuperbyname" {

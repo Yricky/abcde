@@ -624,17 +624,22 @@ impl ContextIndex {
                     "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
                 );
                 let raw = code.decode(isa)?;
-                let (mut instructions, layout) =
-                    match crate::async_recovery::normalize(method, &raw, parent.module_entry)? {
-                        Some(async_body) => (
-                            std::borrow::Cow::Owned(async_body.instructions),
-                            async_body.layout,
-                        ),
-                        None => {
-                            let checked = crate::exception::ExceptionLayout::checked(code, &raw)?;
-                            (checked.instructions, checked.layout)
-                        }
-                    };
+                let (mut instructions, layout) = match crate::async_recovery::normalize(
+                    method,
+                    &raw,
+                    parent.module_entry,
+                    method.function_kind() == 4
+                        && matches!(parent.role.as_str(), "function" | "object_method"),
+                )? {
+                    Some(async_body) => (
+                        std::borrow::Cow::Owned(async_body.instructions),
+                        async_body.layout,
+                    ),
+                    None => {
+                        let checked = crate::exception::ExceptionLayout::checked(code, &raw)?;
+                        (checked.instructions, checked.layout)
+                    }
+                };
                 // Only the verified private completion comparison may
                 // consume Hole. Preserve independent discovery for other
                 // iterator shapes where source contraction is unavailable.

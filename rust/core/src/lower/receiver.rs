@@ -24,7 +24,7 @@ pub(super) fn reused_by_local(
     // receivers belong to another scope. Neither is a free local register.
     matches!(
         role,
-        Role::Function | Role::Method | Role::InstalledMethod(_)
+        Role::Function | Role::Ordinary | Role::Method | Role::InstalledMethod(_)
     ) && matches!(method.function_kind(), 0 | 1 | 4)
         && ins
             .iter()

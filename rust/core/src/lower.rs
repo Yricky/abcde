@@ -258,7 +258,12 @@ fn lower_inner(
     if method.function_kind() == 6 && method.offset == wrapper.offset {
         check_arrow(code, instructions)?;
     }
-    let async_recovery = crate::async_recovery::normalize(method, instructions, context.active[0])?;
+    let async_recovery = crate::async_recovery::normalize(
+        method,
+        instructions,
+        context.active[0],
+        role.has_new_target(),
+    )?;
     let mut async_origins = async_recovery
         .as_ref()
         .map(|r| vec![r.origin.clone()])
@@ -704,6 +709,8 @@ fn lower_inner(
                                 && class_recovery.class_homes.contains(&ins.offset)
                             {
                                 crate::classes::Role::InstalledMethod(child_id)
+                            } else if !is_method && matches!(kind, 1 | 4) {
+                                crate::classes::Role::Ordinary
                             } else {
                                 role.for_child(method.offset, matches!(kind, 2 | 6))
                             },
@@ -1181,13 +1188,7 @@ fn reg(code: &Code, n: i64) -> Result<Expr> {
 }
 
 fn reg_in_role(code: &Code, n: i64, role: crate::classes::Role) -> Result<Expr> {
-    if !matches!(
-        role,
-        crate::classes::Role::Function
-            | crate::classes::Role::HomeArrow(_)
-            | crate::classes::Role::InstalledArrow(_)
-    ) && n == i64::from(code.num_vregs + 1)
-    {
+    if role.has_new_target() && n == i64::from(code.num_vregs + 1) {
         return Ok(Expr::NewTarget);
     }
     reg(code, n)
@@ -1780,7 +1781,11 @@ pub(crate) fn lower_context_template(
         instructions,
         capture,
         Some(module),
-        crate::classes::Role::Function,
+        if matches!(method.function_kind(), 1 | 4) {
+            crate::classes::Role::Ordinary
+        } else {
+            crate::classes::Role::Function
+        },
     )
 }
 
