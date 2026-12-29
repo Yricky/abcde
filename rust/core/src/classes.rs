@@ -223,6 +223,57 @@ fn method_receiver_slot(
     Some((frame.offset, u32::try_from(slot).ok()?))
 }
 
+/// After eliding the mode-1 guard the accumulator still contains the
+/// constructed object, not the previous receiver. Follow only forward
+/// transfers and ACC-independent copies to a definite overwrite.
+fn overwrites_guard_input(ins: &[Instruction], mut pos: usize) -> bool {
+    for _ in 0..32 {
+        let Some(i) = ins.get(pos) else { return false };
+        if i.acc == crate::isa::AccEffect::Write {
+            return true;
+        }
+        match i.name.as_str() {
+            "mov" | "nop" => pos += 1,
+            "jmp" => {
+                let Ok(pc) = crate::cfg::jump_target(i) else {
+                    return false;
+                };
+                let Ok(next) = ins.binary_search_by_key(&pc, |op| op.offset) else {
+                    return false;
+                };
+                if next <= pos {
+                    return false;
+                }
+                pos = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A terminal mode-0 guard of the current receiver is native JS
+/// 'return this' even if only some paths executed super. A stale copy
+/// (including the uninitialized value after super) does not qualify.
+fn receiver_return(block: &[Instruction]) -> Option<i64> {
+    let (load, guard) = match block {
+        [load, guard, ret] if ret.name == "return" => (load, guard),
+        [load, guard, reload, ret]
+            if reload.name == "lda"
+                && ret.name == "return"
+                && reload.operand(0).ok()? == load.operand(0).ok()? =>
+        {
+            (load, guard)
+        }
+        _ => return None,
+    };
+    (load.name == "lda"
+        && guard.name == "throw.ifsupernotcorrectcall"
+        && guard.operand(0).ok()? == 0)
+        .then(|| load.operand(0).ok())
+        .flatten()
+}
+
 /// Fuse only the compiler's effect-free gap between constructing the superclass
 /// result and checking/binding this. Native super binds this itself; moving that
 /// binding over any observable instruction would change exception timing.
@@ -372,6 +423,34 @@ pub(crate) fn recover(
                 .first()
                 .context("unsupported_derived_control_flow: unreachable constructor block")?;
             (registers, acc, epoch, receiver_slot) = exits[first].clone();
+            if captured_slot.is_none()
+                && block.successors.is_empty()
+                && predecessors.iter().any(|&p| exits[p].2 != epoch)
+                && let Some(r) = receiver_return(&instructions[block.instructions.clone()])
+                && predecessors.iter().all(|&p| {
+                    let (state, _, version, _) = &exits[p];
+                    *version <= 1 && get(state, r) == Value::This(*version)
+                })
+            {
+                let load = block.instructions.start;
+                result.overrides.insert(
+                    instructions[load].offset,
+                    vec![Statement::at(
+                        instructions[load].offset,
+                        Stmt::Assign {
+                            target: Expr::name("__abc_acc"),
+                            value: Expr::This,
+                        },
+                    )],
+                );
+                result.instructions[load].name = "ldthis".into();
+                result.instructions[load].operands.clear();
+                for at in load + 1..block.instructions.end - 1 {
+                    erase(&mut result, at);
+                }
+                exits.push((BTreeMap::new(), Value::Unknown, 0, Value::Unknown));
+                continue;
+            }
             for previous in predecessors.into_iter().skip(1) {
                 let (incoming, incoming_acc, incoming_epoch, incoming_slot) = &exits[previous];
                 ensure!(
@@ -513,11 +592,11 @@ pub(crate) fn recover(
                 // Erasing the old receiver load changes ACC. It must be overwritten
                 // before any subsequent observation (O2 may load a branch operand).
                 ensure!(
-                    instructions
-                        .get(index + 4)
-                        .is_some_and(|next| next.acc == AccEffect::Write
-                            && (!forward_all
-                                || next.name == "lda"
+                    overwrites_guard_input(instructions, index + 4)
+                        && (!forward_all
+                            || instructions
+                                .get(index + 4)
+                                .is_some_and(|next| next.name == "lda"
                                     && next.operand(0).ok() == tail[0].operand(0).ok())),
                     "unsupported_super_protocol: expected saved result or overwritten accumulator"
                 );
