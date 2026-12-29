@@ -1,6 +1,7 @@
 //! Verify the compiler's synchronous iterator protocol before contracting it.
 //! Keep the real CFG and exception table for register, import and capture proofs.
 mod completion;
+mod lifetime;
 mod pattern;
 use crate::{
     abc::{Abc, Code, Method},
@@ -1035,6 +1036,38 @@ fn verify_loop(
         && children.is_empty()
         && !completions.is_empty()
         && completions.iter().all(|c| ins[c.start].name == "ldfalse");
+    let mut tracked = BTreeSet::new();
+    let mut spills = BTreeMap::new();
+    if children.is_empty() {
+        tracked.insert(next);
+        if reuse_done {
+            tracked.insert(done);
+        }
+        // Exception handlers may borrow a private slot for ordinary values.
+        // Only the independent, immutable outer snapshots may feed close.
+        if aliases
+            && completions.is_empty()
+            && !protected.regions.is_empty()
+            && !patterns.iter().any(|p| (body..body_end).contains(&p.head))
+        {
+            for register in [iterator, next, done] {
+                if let Some(spill) = lifetime::Spill::find(ins, body..user_end, &latches, register)?
+                {
+                    ensure!(
+                        local(spill.slot)
+                            && spill.slot != item
+                            && spill.slot != step
+                            && private.insert(spill.slot),
+                        "invalid iterator state spill slot"
+                    );
+                    tracked.insert(register);
+                    hidden.extend(spill.copies.iter().copied());
+                    spills.insert(register, spill);
+                }
+            }
+        }
+    }
+    let parameter = |r: i64| (i64::from(code.num_vregs) + 3..limit).contains(&r);
     let mut visible_copies = BTreeSet::new();
     for pos in setup
         .clone()
@@ -1044,9 +1077,15 @@ fn verify_loop(
         if i.name == "mov" {
             let dest = i.operand(0)?;
             let src = i.operand(1)?;
+            if spills
+                .get(&dest)
+                .is_some_and(|s| s.slot == src && s.copies.contains(&pos))
+            {
+                continue;
+            }
             ensure!(
-                local(dest)
-                    && local(src)
+                (local(dest) || (!setup.contains(&pos) && parameter(dest)))
+                    && (local(src) || parameter(src))
                     && !private.contains(&dest)
                     && !private.contains(&src)
                     && (!setup.contains(&pos) || (dest != step && src != step)),
@@ -1085,10 +1124,7 @@ fn verify_loop(
                 hidden.insert(index);
                 continue;
             }
-            for &r in private
-                .iter()
-                .filter(|&&r| !(r == next && children.is_empty() || r == done && reuse_done))
-            {
+            for &r in private.iter().filter(|&r| !tracked.contains(r)) {
                 ensure!(
                     !writes_register(i, r) && !reads_register(i, r, limit)?,
                     "iterator state escapes loop body"
@@ -1138,21 +1174,28 @@ fn verify_loop(
         .map(|c| (ins[c.start].offset, c.exit))
         .collect();
     if children.is_empty() {
-        for register in std::iter::once(next).chain(reuse_done.then_some(done)) {
-            verify_private_lifetime(
-                &ins[user_start..user_end],
-                &protected,
-                register,
-                &continue_pcs,
-                normal_back.then_some(f[0].offset),
-                &exits,
-                limit,
-                if register == done {
-                    Some(saved_done)
-                } else {
-                    None
-                },
-            )?;
+        let back = if normal_back {
+            Some((f[0].offset, jump_target(f[0])?))
+        } else {
+            None
+        };
+        let body_flow = lifetime::Body {
+            ins: &ins[user_start..user_end],
+            protected: &protected,
+            continues: &continue_pcs,
+            back,
+            completions: &exits,
+            limit,
+        };
+        for register in tracked {
+            let snapshot = if register == done {
+                Some(saved_done)
+            } else if register == iterator {
+                Some(saved_iterator)
+            } else {
+                None
+            };
+            body_flow.verify(register, snapshot, spills.get(&register))?;
         }
     } else {
         ensure!(
@@ -1189,107 +1232,13 @@ fn verify_loop(
         offsets: header
             .iter()
             .filter(|i| !visible_copies.contains(&i.offset))
-            .chain(hidden.into_iter().map(|pos| &ins[pos]))
+            .chain(hidden.range(body..).map(|&pos| &ins[pos]))
             .chain(&ins[user_end..end])
             .map(|i| i.offset)
             .collect(),
         completions,
         protected,
     })
-}
-
-/// The body has two distinguished boundaries. A monotone bitset
-/// join distinguishes private state from a normal register value. A
-/// continuing path must preserve the private binding on every predecessor.
-#[allow(clippy::too_many_arguments)]
-fn verify_private_lifetime(
-    body: &[Instruction],
-    protected: &ExceptionLayout,
-    register: i64,
-    continues: &BTreeSet<u32>,
-    back: Option<u32>,
-    completions: &BTreeMap<u32, Exit>,
-    limit: i64,
-    snapshot: Option<i64>,
-) -> Result<()> {
-    const PRIVATE: u8 = 1;
-    const LOCAL: u8 = 2;
-    let mut incoming = vec![0; body.len() + 1];
-    incoming[0] = PRIVATE;
-    let mut work =
-        crate::flow::WorkList::new(body.len() + 1, 2 * (body.len() + 1), "iterator register");
-    work.push(0);
-    while let Some(pos) = work.pop()? {
-        let Some(i) = body.get(pos) else {
-            continue;
-        };
-        let mut state = incoming[pos];
-        if state == 0 {
-            continue;
-        }
-        if let Some(exit) = completions.get(&i.offset) {
-            ensure!(
-                *exit != Exit::Return(Some(register)) || state == LOCAL,
-                "unproven private register at return"
-            );
-            continue;
-        }
-        if reads_register(i, register, limit)? {
-            if i.name == "mov" && snapshot == Some(i.operand(0)?) {
-                ensure!(state == PRIVATE, "iterator snapshot after local reuse");
-            } else {
-                ensure!(state == LOCAL, "iterator state escapes loop body");
-            }
-        }
-        let mut send = |to: usize, value: u8| {
-            if incoming[to] & value != value {
-                incoming[to] |= value;
-                work.push(to);
-            }
-        };
-        // The handler observes the state before a throwing operation.
-        // Reuse is allowed on a rethrow path, never on a continuation.
-        if crate::effects::effect(i) != crate::effects::Effect::Pure
-            && let Dispatch::Handler(pc) = protected.dispatch(i.offset)
-        {
-            if Some(pc) == back {
-                ensure!(
-                    state == PRIVATE,
-                    "overwritten iterator register on catch continuation"
-                );
-            } else {
-                let to = body
-                    .binary_search_by_key(&pc, |j| j.offset)
-                    .ok()
-                    .context("iterator catch boundary")?;
-                send(to, state);
-            }
-        }
-        if writes_register(i, register) {
-            state = LOCAL;
-        }
-        if is_jump(&i.name) {
-            let target = jump_target(i)?;
-            if continues.contains(&target) || Some(target) == back {
-                ensure!(
-                    state == PRIVATE,
-                    "overwritten iterator register on backedge"
-                );
-            } else {
-                let to = body
-                    .binary_search_by_key(&target, |j| j.offset)
-                    .ok()
-                    .context("iterator branch boundary")?;
-                send(to, state);
-            }
-        }
-        if i.name != "jmp" && !is_exit(&i.name) {
-            send(pos + 1, state);
-        }
-    }
-    let state = incoming[body.len()];
-    ensure!(state & LOCAL == 0, "unverified iterator register lifetime");
-    Ok(())
 }
 
 // A break may leave a protected region through a chain of forward
