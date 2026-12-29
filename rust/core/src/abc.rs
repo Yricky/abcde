@@ -338,28 +338,74 @@ impl Abc {
         budget.elements::<u32>(count, "index table")?;
         (0..count).map(|_| r.u32()).collect()
     }
+    fn annotation(&self, offset: u32) -> Result<(String, Reader<'_>)> {
+        let region = self
+            .regions
+            .iter()
+            .find(|r| r.start <= offset && offset < r.end)
+            .context("annotation outside index regions")?;
+        let mut reader = Reader::new(&self.source, offset as usize)?;
+        let index = reader.u16()? as usize;
+        let class = *region
+            .class_ids
+            .get(index)
+            .context("annotation class index out of bounds")?;
+        Ok((self.string(class)?, reader))
+    }
+
     /// Missing call-type annotation means all three implicit arguments are present.
     /// Explicit alternative calling conventions are not lowered yet.
     pub fn check_default_call_type(&self, method: &Method) -> Result<()> {
         for &offset in &method.annotations {
-            let region = self
-                .regions
-                .iter()
-                .find(|r| r.start <= offset && offset < r.end)
-                .context("annotation outside index regions")?;
-            let mut reader = Reader::new(&self.source, offset as usize)?;
-            let index = reader.u16()? as usize;
-            let class = *region
-                .class_ids
-                .get(index)
-                .context("annotation class index out of bounds")?;
             ensure!(
-                self.string(class)? != "L_ESCallTypeAnnotation;",
+                self.annotation(offset)?.0 != "L_ESCallTypeAnnotation;",
                 "unsupported_call_type: explicit ESCallType annotation"
             );
         }
         Ok(())
     }
+
+    /// MethodLiteral::GetConcurrentRequestedModules uses a set. Absence
+    /// of the annotation is distinct from an explicitly empty set.
+    pub fn concurrent_requests(
+        &self,
+        method: &Method,
+    ) -> Result<Option<std::collections::BTreeSet<u32>>> {
+        let mut requests = None;
+        for &offset in &method.annotations {
+            let (name, mut reader) = self.annotation(offset)?;
+            if name != "L_ESConcurrentModuleRequestsAnnotation;" {
+                continue;
+            }
+            ensure!(
+                requests.is_none(),
+                "duplicate concurrent request annotation"
+            );
+            let mut indices = std::collections::BTreeSet::new();
+            let count = u32::from(reader.u16()?);
+            let n = reader.count(count, 9, "concurrent module request")?;
+            // AnnotationDataAccessor stores u32 name/value pairs, followed
+            // by their scalar tags. '7' denotes a U32.
+            let mut names = HashSet::new();
+            for _ in 0..n {
+                let key = reader.u32()?;
+                if names.insert(key) {
+                    ensure!(
+                        self.string(key)? == "ConcurrentModuleRequest",
+                        "unexpected concurrent request key"
+                    );
+                }
+                indices.insert(reader.u32()?);
+            }
+            ensure!(
+                reader.take(n)?.iter().all(|&tag| tag == b'7'),
+                "invalid concurrent request type"
+            );
+            requests = Some(indices);
+        }
+        Ok(requests)
+    }
+
     pub fn module_entry(&self, record: &str) -> Result<&Method> {
         let &offset = self
             .module_entries
