@@ -54,44 +54,55 @@ def category(message: str) -> str:
     return failure_key(message)
 
 
-def scan(directory):
+def module_summary(directory):
     summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
     require(summary.get("complete") and summary.get("output_kind") == "recovered_arkts_modules",
             "expected a complete scan-modules --format arkts report")
     require(re.fullmatch('[a-f0-9]{64}', summary['input_sha256']), 'invalid input SHA-256')
+    require(summary["entries"], "empty ABC listing")
+    return summary
+
+
+def module_rows(directory, i, abc):
+    require(abc.get("complete") and abc.get("status") == "scanned", "unscanned ABC")
+    require(re.fullmatch("[a-f0-9]{64}", abc["sha256"]), "invalid ABC SHA-256")
+    expected = abc["counts"]
+    # Older scans carry neither the summary counters nor the row flags.
+    with_code = "records_with_code" in expected or "records_with_entry_code" in expected
+    code_rows = entry_rows = 0
+    counts = Counter()
+    with (directory / f"abc-{i}" / "modules.jsonl").open(encoding="utf-8") as listing:
+        for row in map(json.loads, listing):
+            status = row["status"]
+            require(status in ("emitted", "recovery_failed", "ast_validation_failed"),
+                    "unknown module status")
+            if with_code or "has_code" in row or "has_entry_code" in row:
+                code, entry = row.get("has_code"), row.get("has_entry_code")
+                require(with_code and type(code) is bool and type(entry) is bool
+                        and (not entry or code) and (status != "emitted" or entry),
+                        "invalid module code flags")
+                code_rows += code
+                entry_rows += entry
+            counts[status] += 1
+            yield row, None if status == "emitted" else failure_key(row["error"])
+    if with_code:
+        require(all(type(expected.get(key)) is int and expected[key] == value for key, value in
+                    (("records_with_code", code_rows), ("records_with_entry_code", entry_rows))),
+                "module code counts do not match the listing")
+    require(sum(counts.values()) == expected["records_total"] == expected["records_scanned"]
+            and all(counts[key] == expected[key] for key in
+                    ("emitted", "recovery_failed", "ast_validation_failed")),
+            "module listing does not match its summary")
+
+
+def scan(directory):
+    summary = module_summary(directory)
     records = {}
     for i, abc in enumerate(summary["entries"]):
-        require(abc.get("complete") and abc.get("status") == "scanned", "unscanned ABC")
-        require(re.fullmatch("[a-f0-9]{64}", abc["sha256"]), "invalid ABC SHA-256")
-        expected = abc["counts"]
-        # Older scans carry neither the summary counters nor the row flags.
-        with_code = "records_with_code" in expected or "records_with_entry_code" in expected
-        code_rows = entry_rows = 0
-        counts = Counter()
-        with (directory / f"abc-{i}" / "modules.jsonl").open(encoding="utf-8") as listing:
-            for row in map(json.loads, listing):
-                key = abc["sha256"], digest(row["record"])
-                require(key not in records, "ambiguous duplicate ABC/record identity")
-                status = row["status"]
-                require(status in ("emitted", "recovery_failed", "ast_validation_failed"),
-                        "unknown module status")
-                if with_code or "has_code" in row or "has_entry_code" in row:
-                    code, entry = row.get("has_code"), row.get("has_entry_code")
-                    require(with_code and type(code) is bool and type(entry) is bool
-                            and (not entry or code) and (status != "emitted" or entry),
-                            "invalid module code flags")
-                    code_rows += code
-                    entry_rows += entry
-                counts[status] += 1
-                records[key] = None if status == "emitted" else failure_key(row["error"])
-        if with_code:
-            require(all(type(expected.get(key)) is int and expected[key] == value for key, value in
-                        (("records_with_code", code_rows), ("records_with_entry_code", entry_rows))),
-                    "module code counts do not match the listing")
-        require(sum(counts.values()) == expected["records_total"] == expected["records_scanned"]
-                and all(counts[key] == expected[key] for key in
-                        ("emitted", "recovery_failed", "ast_validation_failed")),
-                "module listing does not match its summary")
+        for row, reason in module_rows(directory, i, abc):
+            key = abc["sha256"], digest(row["record"])
+            require(key not in records, "ambiguous duplicate ABC/record identity")
+            records[key] = reason
     require(records, "empty module listing")
     return summary["input_sha256"], records
 

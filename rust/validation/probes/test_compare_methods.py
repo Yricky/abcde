@@ -9,6 +9,7 @@ import unittest
 
 from compare_methods import STATUSES, compare
 from compare_modules import digest
+from module_impact import impact
 
 
 LAZY = "ast_validation_failed: statement origins [1]: unsupported_lazy_module_requests"
@@ -100,6 +101,57 @@ class MethodComparisonTest(unittest.TestCase):
         bad = self.run_cli(a, b, "--require-no-loss")
         self.assertEqual(bad.returncode, 2)
         self.assertNotIn("private", bad.stderr + bad.stdout)
+
+    def test_module_impact_separates_partial_source_from_owning_module(self):
+        # Identical ABC bytes in two different archive entries. The method and
+        # module scans visit these entries in opposite orders.
+        items = [(1, "emitted", ""), (2, "lowering_failed", "blocked"),
+                 (3, "emitted", ""), (4, "no_code", ""), (5, "emitted", "")]
+        methods = self.fixture("methods", [("a", items), ("b", items)])
+        modules = self.root / "modules"
+        summary = json.loads((methods / "summary.json").read_text(encoding="utf-8"))
+        for i, abc in enumerate(summary["entries"]):
+            abc["sha256"] = digest("same")
+            path = methods / f"abc-{i}/methods.jsonl"
+            rows = list(map(json.loads, path.read_text(encoding="utf-8").splitlines()))
+            owners = ["ok", "failed", "failed", "empty", "other"]
+            for n, row in enumerate(rows):
+                row["class"] = owners[n]
+                if n in (0, 1):
+                    row["name"] = "func_main_0"
+                row["code_size"] = None if n == 3 else 10
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (methods / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        summary.update(output_kind="recovered_arkts_modules", method_format=None, module_format="arkts")
+        summary["entries"].reverse()
+        for i, abc in enumerate(summary["entries"]):
+            abc["counts"] = dict(records_total=4, records_scanned=4, records_with_code=3,
+                                 records_with_entry_code=2, emitted=1, recovery_failed=3,
+                                 ast_validation_failed=0)
+            path = modules / f"abc-{i}/modules.jsonl"
+            path.parent.mkdir(parents=True)
+            with path.open("w", encoding="utf-8") as out:
+                for name, error in [
+                    ("ok", ""), ("failed", "closure_body at 0xabc: unsupported_instruction: mov at 0x1"),
+                    ("empty", "unsupported_module_kind: private"), ("other", "private diagnostic"),
+                ]:
+                    print(json.dumps(dict(record=name, status="recovery_failed" if error else "emitted",
+                                          has_code=name != "empty", has_entry_code=name in ("ok", "failed"),
+                                          error=error)), file=out)
+        (modules / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        result = impact(modules, methods)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["recovered_modules"]["standalone_non_entry_methods"], 0)
+        self.assertEqual(result["records_without_code"]["methods"], 2)
+        self.assertEqual(result["failed_modules"]["records_with_standalone_non_entry"], 4)
+        self.assertEqual(result["failed_modules"]["bytecode_bytes"], 60)
+        self.assertEqual(result["by_first_failure"]["unsupported_instruction: mov"]["methods"], 4)
+        self.assertEqual(result["by_first_failure"]["other"]["standalone_methods"], 2)
+        rows[0]["name"] = "missing-entry"
+        path = methods / "abc-0/methods.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            impact(modules, methods)
 
     def test_reject_mismatched_or_duplicate_offsets_and_entries(self):
         item = (1, "emitted", "")

@@ -663,6 +663,14 @@ python3 -B rust/validation/probes/test_compare_methods.py
 
 `--require-lazy-only` 用于比较同一版本的两种格式。它要求 ESM 下所有懒加载导入错误在 ArkTS 下均可生成源码，新增数与各 ABC 的懒加载方法数一致，其他方法的成功状态和失败诊断不变。
 
+要判断哪些失败类别涉及较多代码，可将同一输入的两份 ArkTS 扫描结果交给 `module_impact.py`。脚本按包内条目和 ABC 摘要匹配，核对方法归属、入口和计数。它分别汇总已恢复模块、未恢复且带代码的记录和无代码记录。按首个失败原因分组时去掉外层类和闭包前缀，未知诊断归入 `other`。
+
+```sh
+python3 -B rust/validation/probes/module_impact.py report-arkts methods-arkts > impact.json
+```
+
+`methods` 统计该组记录名下的全部方法，`bytecode_bytes` 累加这些方法的 `code_size`。`standalone_non_entry_methods` 只计可单独生成源码且名称不为 `func_main_0` 的方法，`records_with_standalone_non_entry` 统计至少含一个此类方法的记录。一个模块可能存在多个恢复障碍，所属方法数不能直接当成修复首个错误后能增加的成功数。
+
 可在仓库根目录使用自己的 ABC 或 HAP 和本地 es2abc 复现。报告目录和 IR 文件需要使用新路径。扫描默认会保存源码样本，逐条结果可能包含原始名称，应保存在本地。
 
 ```sh

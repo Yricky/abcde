@@ -30,7 +30,7 @@ def scan(directory):
     return report["input_sha256"], fmt, entries
 
 
-def methods(entry, fmt):
+def method_rows(entry, fmt):
     _, expected, path = entry
     counts = Counter()
     with path.open(encoding="utf-8") as listing:
@@ -39,16 +39,13 @@ def methods(entry, fmt):
             status = row["status"]
             require(status in STATUSES, "unknown method status")
             counts[status] += 1
-            error = ""
             if status == "emitted":
                 # Schema 2 predates --format and originally supported only ESM.
                 require(row.get("source_format", "esm") == fmt, "unexpected source format")
             elif status != "no_code":
                 error = row["error"]
                 require(isinstance(error, str) and error, "invalid failure diagnostic")
-            lazy = (status == "ast_validation_failed"
-                    and error.endswith(": unsupported_lazy_module_requests"))
-            yield int(row["offset"], 16), (status, digest(error) if error else None, lazy)
+            yield int(row["offset"], 16), row
     total = sum(counts.values())
     fields = (*STATUSES, "methods_total", "methods_scanned", "decoded")
     require(all(type(expected[key]) is int and expected[key] >= 0 for key in fields)
@@ -56,6 +53,15 @@ def methods(entry, fmt):
             and total == expected["decoded"] + counts["no_code"] + counts["decode_failed"]
             and all(counts[key] == expected[key] for key in STATUSES),
             "method listing does not match its summary")
+
+
+def methods(entry, fmt):
+    for offset, row in method_rows(entry, fmt):
+        status = row["status"]
+        error = row.get("error", "")
+        lazy = (status == "ast_validation_failed"
+                and error.endswith(": unsupported_lazy_module_requests"))
+        yield offset, (status, digest(error) if error else None, lazy)
 
 
 def compare(before, after):
