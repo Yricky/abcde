@@ -152,6 +152,7 @@ def check(directory):
                 ("counted-capture", "counted_capture", "while (true)", "esm"),
                 ("iterator-finally", "iterator_finally", "finally {", "esm"),
                 ("enumeration", "enumeration", " in arg0)", "esm"),
+                ("bigint", "bigint", "18446744073709551615n", "esm"),
                 ("concurrent", "concurrent", '"use concurrent";', "arkts"),
                 ("shared-module", "entry", 'from "&ledger&1"', "arkts"),
                 ("shared-module", "shared", '"use shared";', "arkts"),

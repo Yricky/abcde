@@ -196,6 +196,8 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 `exception_origins` 记录已结构化用户异常区域的所属方法、保护区间、处理器、潜在抛错位置和证明种类。迭代协议接管的内部处理器由循环节点的 PC 列表保留来源，原始指令图保留分派边。
 
+`ldbigint` 在 IR 和 JSON 中以十进制字符串保存整数精度，输出原生 BigInt 字面量。支持十进制及 `0b`、`0o`、`0x` 前缀和大写变体，每个常量最多 4,096 位输入数字。负号由独立的 `neg` 指令恢复。未确认的字符串形式（含数字分隔符）保留诊断。
+
 `tonumeric` 使用两次原生一元负号。内层只做一次 ToNumeric，外层恢复数值，保留 BigInt、负零、异常身份及失败时不提交累加器的行为。导入 TDZ 的异常时机检查覆盖已知 call/new 的隐式参数范围和后续异常边。无法证明寄存器值的等价性或不可见性时拒绝移动检查。
 
 `callruntime.definesendableclass` 的 Hole 父类参数表示没有父类。`sendable::decode` 单独解析构造器、成员、共享字段名、类型掩码及静态标记，保留原始偏移。满足无父类、无共享字段、无特殊环境、名称和形参长度可验证等条件时，ArkTS 模块生成带 `"use sendable"` 构造器指令的具名类。普通 ESM 不支持这种运行时语义。需要字段布局、共享继承或未验证协议时保留诊断，结构索引仍可使用。

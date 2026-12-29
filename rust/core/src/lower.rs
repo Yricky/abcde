@@ -1296,6 +1296,7 @@ fn lower_instruction(
         "ldinfinity" => assign(Expr::binary("/", Expr::Number(1.0), Expr::Number(0.0))),
         "ldai" => assign(Expr::Number(i.operand(0)? as f64)),
         "fldai" => assign(Expr::Number(f64::from_bits(i.operand(0)? as u64))),
+        "ldbigint" => assign(Expr::BigInt(crate::ir::BigIntLiteral::parse(&string()?)?)),
         "lda.str" => assign(Expr::String(string()?)),
         "lda" => assign(v(0)?),
         "async.await" => assign(Expr::Await(Box::new(acc()))),
@@ -1758,7 +1759,12 @@ fn simplify(stmts: &mut Vec<Statement>) {
 fn pure_load(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_)
+        Expr::Undefined
+            | Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::String(_)
     ) || matches!(e,Expr::Name(n) if n == ACC || n.starts_with("__abc_v") || n.starts_with("__abc_lex_") || n.starts_with("arg"))
 }
 fn uses_acc(e: &Expr) -> bool {

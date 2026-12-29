@@ -1103,8 +1103,8 @@ pub(crate) fn recover(
                 | "defineclasswithbuffer"
                 | "definefunc"
                 | "definemethod" => acc = Value::Object,
-                "ldai" | "fldai" | "lda.str" | "ldnull" | "ldtrue" | "ldfalse" | "ldnan"
-                | "ldinfinity" => acc = Value::Primitive,
+                "ldai" | "fldai" | "ldbigint" | "lda.str" | "ldnull" | "ldtrue" | "ldfalse"
+                | "ldnan" | "ldinfinity" => acc = Value::Primitive,
                 "ldundefined" => acc = Value::Undefined,
                 "return" if derived => ensure!(
                     matches!(

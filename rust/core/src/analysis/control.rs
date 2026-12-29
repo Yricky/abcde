@@ -207,6 +207,7 @@ fn may_throw(stmt: &Stmt) -> bool {
             Expr::Undefined
                 | Expr::Null
                 | Expr::Number(_)
+                | Expr::BigInt(_)
                 | Expr::String(_)
                 | Expr::Bool(_)
                 | Expr::Closure { .. }

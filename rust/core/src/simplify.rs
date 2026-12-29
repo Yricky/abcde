@@ -422,6 +422,7 @@ fn atom(e: &Expr, locals: &Names) -> bool {
         e,
         Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::Number(_)
     ) || matches!(e, Expr::String(s) if s.len() <= 256)
+        || matches!(e, Expr::BigInt(n) if n.decimal().len() <= 256)
         || matches!(e, Expr::Name(n) if locals.contains(n))
 }
 fn boolean(e: &Expr, known: &Names) -> bool {
@@ -739,7 +740,7 @@ fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
     }
 }
 fn discardable(e: &Expr, atoms: &Names) -> bool {
-    if atom(e, atoms) || matches!(e, Expr::String(_)) {
+    if atom(e, atoms) || matches!(e, Expr::BigInt(_) | Expr::String(_)) {
         return true;
     }
     match e {

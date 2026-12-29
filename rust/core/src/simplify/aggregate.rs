@@ -58,7 +58,12 @@ pub(super) fn candidate(stmt: &Stmt) -> Option<&str> {
 fn scalar(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::Null | Expr::Undefined | Expr::Number(_) | Expr::String(_) | Expr::Bool(_)
+        Expr::Null
+            | Expr::Undefined
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::String(_)
+            | Expr::Bool(_)
     )
 }
 

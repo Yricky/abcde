@@ -232,6 +232,7 @@ impl Query<'_, '_, '_> {
                 }
                 Expr::String(_)
                 | Expr::Number(_)
+                | Expr::BigInt(_)
                 | Expr::Bool(_)
                 | Expr::Null
                 | Expr::Undefined

@@ -10,7 +10,7 @@ use oxc::{
     syntax::{
         identifier::is_identifier_name,
         keyword::is_reserved_keyword,
-        number::NumberBase,
+        number::{BigintBase, NumberBase},
         operator::{
             AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
         },
@@ -1263,6 +1263,12 @@ impl<'a> Emitter<'a> {
             Expr::Null => a.expression_null_literal(SPAN),
             Expr::Bool(value) => a.expression_boolean_literal(SPAN, *value),
             Expr::Number(value) => self.number(*value),
+            Expr::BigInt(value) => a.expression_big_int_literal(
+                SPAN,
+                a.str(value.decimal()),
+                None,
+                BigintBase::Decimal,
+            ),
             Expr::String(value) => a.expression_string_literal(SPAN, a.str(value), None),
             Expr::Name(name) => {
                 let name = self.local_name(name);

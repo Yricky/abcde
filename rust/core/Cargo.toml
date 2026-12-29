@@ -13,6 +13,7 @@ name = "abcde"
 anyhow.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+num-bigint = "0.4"
 sha2.workspace = true
 oxc = { version = "=0.137.0", features = ["codegen", "semantic"] }
 cms = "0.2.3"

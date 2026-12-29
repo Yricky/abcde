@@ -24,6 +24,7 @@ dependencies = [
  "crc32fast",
  "der",
  "flate2",
+ "num-bigint",
  "oxc",
  "serde",
  "serde_json",

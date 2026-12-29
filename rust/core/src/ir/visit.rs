@@ -133,7 +133,7 @@ macro_rules! visitor {
                 Expr::Class { heritage: None, .. } | Expr::Closure { .. } | Expr::Method { .. }
                 | Expr::Name(_) | Expr::LazyImportRead { .. } | Expr::This | Expr::GlobalObject | Expr::Super
                 | Expr::NewTarget | Expr::SuperForwardAllArgs | Expr::Undefined | Expr::Null
-                | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) => {}
+                | Expr::Bool(_) | Expr::Number(_) | Expr::BigInt(_) | Expr::String(_) => {}
             }
         }
     };

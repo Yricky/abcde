@@ -503,6 +503,7 @@ pub(crate) fn recover_with_buffers(
                 "ldnull"
                 | "ldai"
                 | "fldai"
+                | "ldbigint"
                 | "ldglobal"
                 | "ldnan"
                 | "ldinfinity"

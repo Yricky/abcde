@@ -20,12 +20,48 @@ impl FunctionFlavor {
     }
 }
 
+/// Canonical unsigned decimal digits, serialized as a string so that
+/// consumers never have to round a literal through a floating point value.
+/// Only compiler literal spellings can construct the value passed to Oxc.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct BigIntLiteral(String);
+
+impl BigIntLiteral {
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        // LDBIGINT reads a constant-pool string without the source suffix.
+        // Ark converts it with StringToBigInt. Do not accept separators,
+        // signs, whitespace or other input outside this proven subset.
+        let (radix, digits) = match text.as_bytes() {
+            [b'0', b'x' | b'X', rest @ ..] => (16, rest),
+            [b'0', b'o' | b'O', rest @ ..] => (8, rest),
+            [b'0', b'b' | b'B', rest @ ..] => (2, rest),
+            digits => (10, digits),
+        };
+        // Bound work and the resulting decimal expansion before conversion.
+        anyhow::ensure!(
+            !digits.is_empty()
+                && digits.len() <= 4096
+                && digits.iter().all(|&c| char::from(c).is_digit(radix)),
+            "unsupported_bigint_literal: invalid or excessive constant"
+        );
+        let value = num_bigint::BigUint::parse_bytes(digits, radix)
+            .ok_or_else(|| anyhow::anyhow!("unsupported_bigint_literal: invalid digits"))?;
+        Ok(Self(value.to_str_radix(10)))
+    }
+
+    pub fn decimal(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Expr {
     Undefined,
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(BigIntLiteral),
     String(String),
     Name(String),
     /// A fresh read of the live import binding. It evaluates the dependency
@@ -333,6 +369,7 @@ impl Expr {
             Expr::Null => "Null",
             Expr::Bool(_) => "Bool",
             Expr::Number(_) => "Number",
+            Expr::BigInt(_) => "BigInt",
             Expr::String(_) => "String",
             Expr::Name(_) => "Name",
             Expr::LazyImportRead { .. } => "LazyImportRead",

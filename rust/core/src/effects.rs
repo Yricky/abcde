@@ -150,6 +150,9 @@ pub fn effect(i: &Instruction) -> Effect {
         | "isin"
         | "instanceof"
         | "neg"
+        // StringToBigInt can fail before writing ACC. Source recovery
+        // separately restricts the constant to checked integer digits.
+        | "ldbigint"
         | "tonumeric"
         | "not"
         | "inc"
