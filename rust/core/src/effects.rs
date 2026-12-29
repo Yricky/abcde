@@ -153,6 +153,10 @@ pub fn effect(i: &Instruction) -> Effect {
         // StringToBigInt can fail before writing ACC. Source recovery
         // separately restricts the constant to checked integer digits.
         | "ldbigint"
+        // Both coercion and strict property deletion can invoke user
+        // hooks. The interpreter writes ACC only on normal completion.
+        | "tonumber"
+        | "delobjprop"
         | "tonumeric"
         | "not"
         | "inc"

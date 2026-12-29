@@ -430,7 +430,7 @@ fn atom(e: &Expr, locals: &Names) -> bool {
         || matches!(e, Expr::Name(n) if locals.contains(n))
 }
 fn boolean(e: &Expr, known: &Names) -> bool {
-    matches!(e, Expr::Bool(_))
+    matches!(e, Expr::Bool(_) | Expr::DeleteProperty { .. })
         || matches!(e, Expr::Unary { op, .. } if op == "!")
         || matches!(e, Expr::Name(n) if known.contains(n))
         || matches!(e, Expr::Binary { op, .. } if matches!(op.as_str(), "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "in" | "instanceof"))

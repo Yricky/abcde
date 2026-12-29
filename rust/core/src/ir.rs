@@ -106,6 +106,12 @@ pub enum Expr {
         object: Box<Expr>,
         key: Box<Expr>,
     },
+    /// Strict deletion evaluates a property reference without reading it.
+    /// On normal completion the result is a boolean.
+    DeleteProperty {
+        object: Box<Expr>,
+        key: Box<Expr>,
+    },
     /// The defining home is captured once. Its current prototype is
     /// consulted on every access with the method's actual receiver.
     SuperProperty {
@@ -386,6 +392,7 @@ impl Expr {
             Expr::Binary { .. } => "Binary",
             Expr::Conditional { .. } => "Conditional",
             Expr::Property { .. } => "Property",
+            Expr::DeleteProperty { .. } => "DeleteProperty",
             Expr::SuperProperty { .. } => "SuperProperty",
             Expr::DefineDataProperty { .. } => "DefineDataProperty",
             Expr::Call { .. } => "Call",

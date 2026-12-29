@@ -1342,6 +1342,11 @@ impl<'a> Emitter<'a> {
             ),
             Expr::Await(value) => a.expression_await(SPAN, self.expr(value)?),
             Expr::DynamicImport(value) => a.expression_import(SPAN, self.expr(value)?, None, None),
+            Expr::DeleteProperty { object, key } => a.expression_unary(
+                SPAN,
+                UnaryOperator::Delete,
+                self.member(object, key)?.into(),
+            ),
             Expr::Unary { op, value } => a.expression_unary(
                 SPAN,
                 match op.as_str() {

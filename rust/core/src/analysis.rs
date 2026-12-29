@@ -88,6 +88,8 @@ pub enum Access {
     Read,
     Write,
     ReadWrite,
+    /// Property operation only. No value is read from the property.
+    Delete,
 }
 
 #[derive(Debug, Serialize)]
@@ -384,6 +386,7 @@ impl<'ir> Builder<'ir> {
                 self.expr_role(value, Access::ReadWrite, "value");
             }
             Expr::Property { object, key }
+            | Expr::DeleteProperty { object, key }
             | Expr::SuperProperty {
                 home: object, key, ..
             }
@@ -398,6 +401,8 @@ impl<'ir> Builder<'ir> {
                         Access::Write,
                         Some(self.expr_role(value, Access::Read, "value")),
                     )
+                } else if matches!(e, Expr::DeleteProperty { .. }) {
+                    (Access::Delete, None)
                 } else {
                     (access, None)
                 };

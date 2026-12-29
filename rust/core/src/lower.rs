@@ -1357,6 +1357,12 @@ fn lower_instruction(
         // Two native negations perform ToNumeric once, then restore its value,
         // including BigInt and -0, without calling an application Number global.
         "tonumeric" => assign(Expr::unary("-", Expr::unary("-", acc()))),
+        // ToNumber throws for BigInt, in contrast with ToNumeric.
+        "tonumber" => assign(Expr::unary("+", acc())),
+        "delobjprop" => assign(Expr::DeleteProperty {
+            object: Box::new(v(0)?),
+            key: Box::new(acc()),
+        }),
         "not" => assign(Expr::unary("~", acc())),
         "istrue" | "callruntime.istrue" => assign(Expr::unary("!", Expr::unary("!", acc()))),
         "isfalse" | "callruntime.isfalse" => assign(Expr::unary("!", acc())),

@@ -202,7 +202,9 @@ impl Query<'_, '_, '_> {
         }
         self.active.push(id);
         if let Some(access) = self.values.properties[id.0] {
-            if access.defined_value.is_some() {
+            if access.access == Access::Delete {
+                self.add(id, Root::Computed, None)?;
+            } else if access.defined_value.is_some() {
                 // The operation produces its receiver, not the property's value.
                 self.visit(access.object)?;
             } else {
