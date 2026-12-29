@@ -4,6 +4,78 @@ use super::{ACC, End, Expr, LoweredBlock, Statement, Stmt, region, uses_acc};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
 
+/// The instruction CFG intentionally splits after every potential throw.
+/// For source structuring, adjacent fallthrough blocks with no additional
+/// entry and identical protection can form one straight-line block. Keep
+/// each statement and throw site at its real PC for the dispatch proof.
+fn coalesce(
+    original: &[LoweredBlock],
+    pcs: &[u32],
+    layout: &crate::exception::ExceptionLayout,
+) -> Result<(Vec<LoweredBlock>, Vec<u32>)> {
+    let n = original.len();
+    ensure!(
+        n != 0 && n == pcs.len() && n <= 4096 && pcs.windows(2).all(|p| p[0] < p[1]),
+        "unsupported_exception_region: invalid coalescing input"
+    );
+    let mut leaders = vec![false; n];
+    leaders[0] = true;
+    for r in &layout.regions {
+        for pc in [r.start, r.end, r.handler] {
+            let to = pcs.partition_point(|&x| x < pc);
+            if to < n {
+                leaders[to] = true;
+            }
+        }
+    }
+    for (k, block) in original.iter().enumerate() {
+        let mut mark = |to: usize| -> Result<()> {
+            *leaders
+                .get_mut(to)
+                .context("unsupported_exception_region: invalid coalescing successor")? = true;
+            Ok(())
+        };
+        match block.end {
+            End::Goto(to) if to == k + 1 && to < n => continue,
+            End::Goto(to) => mark(to)?,
+            End::Branch(_, a, b) => {
+                mark(a)?;
+                mark(b)?;
+            }
+            _ => {}
+        }
+        if k + 1 < n {
+            leaders[k + 1] = true;
+        }
+    }
+    let mut keys = Vec::new();
+    let mut ids = Vec::with_capacity(n);
+    let mut blocks: Vec<LoweredBlock> = Vec::new();
+    for (i, b) in original.iter().enumerate() {
+        if leaders[i] {
+            keys.push(pcs[i]);
+            blocks.push(b.clone());
+        } else {
+            let last = blocks.last_mut().unwrap();
+            last.statements.extend_from_slice(&b.statements);
+            last.end = b.end.clone();
+            last.offset = b.offset;
+        }
+        ids.push(blocks.len() - 1);
+    }
+    for b in &mut blocks {
+        match &mut b.end {
+            End::Goto(to) => *to = ids[*to],
+            End::Branch(_, a, b) => {
+                *a = ids[*a];
+                *b = ids[*b];
+            }
+            _ => {}
+        }
+    }
+    Ok((blocks, keys))
+}
+
 // Contract only regions whose normal and exceptional entries, dispatch and
 // continuation can all be proved. No exception state-machine fallback exists.
 /// The lowered blocks already own their normal edges. Use only original
@@ -17,6 +89,13 @@ pub(super) fn structure(
 ) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
     use crate::exception::{Dispatch, ExceptionOrigin};
     use std::collections::BTreeMap;
+    let compact;
+    let (original, pcs) = if original.len() > 512 {
+        compact = coalesce(original, pcs, layout)?;
+        (compact.0.as_slice(), compact.1.as_slice())
+    } else {
+        (original, pcs)
+    };
     let n = original.len();
     ensure!(
         n <= 512,

@@ -445,3 +445,37 @@ fn empty_catch_shares_a_live_continuation_without_catching_its_exceptions() {
         "handler has ordinary entry",
     );
 }
+
+#[test]
+fn large_protected_runs_retain_individual_throw_sites_and_disjoint_handlers() {
+    // The raw graph splits after each call. A single straight-line try
+    // does not need a quadratic postdominator matrix for these boundaries.
+    let mut code = Vec::new();
+    for _ in 0..540 {
+        code.extend([96, 3, 41, 0]);
+    }
+    let end = code.len() as u32;
+    code.extend([100, 100, 100]);
+    let tries = [(0, 1080, 0, end + 1, 0), (1080, 1080, 0, end + 2, 0)];
+    let result = recover(&code, 0, 1, &[], &tries).unwrap();
+    assert!(result.lowered.graph.blocks.len() > 512);
+    let origins = &result.lowered.exception_origins;
+    assert_eq!(origins.len(), 2);
+    for &(start, _, _, handler, _) in &tries {
+        let origin = origins.iter().find(|r| r.start == start).unwrap();
+        assert_eq!(origin.handler, handler);
+        assert_eq!(
+            origin.throw_offsets,
+            (0..270).map(|i| start + 4 * i + 2).collect::<Vec<_>>()
+        );
+    }
+    execute(
+        &result,
+        r#"
+for(const stop of [1,270,271,540,541]){
+    let n=0; const marker={};
+    const value=$FN(()=>{if(++n===stop)throw marker;return n});
+    assert.equal(n,Math.min(stop,540));assert.equal(value,stop<=540?marker:540);
+}"#,
+    );
+}
