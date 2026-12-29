@@ -167,3 +167,92 @@ fn close_must_restore_the_original_exception_from_its_own_snapshot() {
         );
     }
 }
+
+#[test]
+fn dead_carrier_moves_are_not_evidence_for_a_live_iterator_close() {
+    use abcde::{
+        analysis::Index,
+        module::{self, ModuleFormat},
+    };
+    const O2: &[u8] = include_bytes!("fixtures/async-skipped-close/o2.abc");
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/async-skipped-close/o0.abc").as_slice(),
+        O2,
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&async_skipped_close&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for src in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script = r#"
+const vm=require('node:vm'),assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);await m.link(()=>assert.fail());await m.evaluate();
+    const marker={},log=[];
+    let n=0;
+    const items={
+        [Symbol.iterator](){return this},
+        next(){if(n===5)throw marker;return {value:++n,done:n>3}},
+        get return(){assert.fail('unexpected early close')}
+    };
+    const result=await m.namespace.each(items,x=>{
+        log.push(x);
+        if(x===1)throw null;
+        if(x===2)return Promise.reject(marker);
+        return Promise.resolve(x);
+    });
+    assert.equal(result,1);assert.deepEqual(log,[1,2,3]);
+    n=5;
+    await assert.rejects(m.namespace.each(items,()=>assert.fail()),e=>e===marker);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#
+            .replace("$SRC", &serde_json::to_string(&src).unwrap());
+            let out = std::process::Command::new(
+                std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
+            )
+            .args(["--experimental-vm-modules", "-e", &script])
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{src}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#each"))
+        .unwrap();
+    let raw = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let normalized = async_recovery::recover(method, &raw).unwrap();
+    assert!(normalized.origin.removed_offsets.contains(&0x126));
+    assert!(!normalized.origin.reject_carrier_copies.contains(&0x126));
+    for (pc, operand, value) in [
+        (0x126, 1, 22),           // argument instead of local
+        (0x126, 1, 1),            // read the reject alias
+        (0x12f, 0, 0x25 - 0x12f), // no forward rethrow
+    ] {
+        let mut bad = raw.clone();
+        bad.iter_mut().find(|i| i.offset == pc).unwrap().operands[operand].value = value;
+        assert!(
+            async_recovery::recover(method, &bad).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+    let mut live = raw;
+    // A live handler cannot use the dead-edge rule to hide a stale
+    // promise carrier. Redirect a reachable ordinary branch to it.
+    live.iter_mut().find(|i| i.offset == 0x45).unwrap().operands[0].value = 0x124 - 0x45;
+    live.iter_mut()
+        .find(|i| i.offset == 0x126)
+        .unwrap()
+        .operands[1]
+        .value = 7;
+    assert!(async_recovery::recover(method, &live).is_err());
+}

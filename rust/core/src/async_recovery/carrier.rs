@@ -37,6 +37,9 @@ impl Aliases {
 #[derive(Default)]
 pub(super) struct Proof {
     pub removed: BTreeSet<u32>,
+    // These operations have no input state. Do not report them as
+    // verified copies or use them to prove a live reject carrier.
+    pub dead: BTreeSet<u32>,
     pub ordinary: BTreeSet<u32>,
     pub resolves: BTreeSet<u32>,
     /// These private reads still need the complete await sequence proof.
@@ -164,10 +167,33 @@ pub(super) fn copies(
             )?;
         }
     }
-    // Do not infer a spill from a dead instruction. The remaining primary
-    // carrier reads must still pass whole-method protocol checks.
-    for (i, state) in body.iter().zip(entries) {
+    // An IteratorClose footer can be dead when every throw in the
+    // body reaches an inner catch, or when the body is pure. Only
+    // local refreshes may be erased after the complete edge traversal.
+    let mut dead_close = vec![false; body.len()];
+    if body.iter().any(|i| i.name == "getiterator") {
+        for region in &layout.regions {
+            if let Some(range) = crate::iteration::close_range(body, region.handler)
+                && entries[range.clone()].iter().all(Option::is_none)
+            {
+                dead_close[range].fill(true);
+            }
+        }
+    }
+    for (at, (i, state)) in body.iter().zip(entries).enumerate() {
         if state.is_none() {
+            if i.name == "mov" && dead_close[at] {
+                let (to, from) = (i.operand(0)?, i.operand(1)?);
+                let local = 0..i64::from(locals);
+                if local.contains(&to)
+                    && local.contains(&from)
+                    && (to == reject || to == carrier || from == carrier)
+                    && from != reject
+                {
+                    proof.dead.insert(i.offset);
+                    continue;
+                }
+            }
             ensure!(
                 !reads_register(i, reject, limit)? && !writes_register(i, reject),
                 "pc 0x{:x}: unreachable reject alias operation",

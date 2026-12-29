@@ -527,7 +527,10 @@ fn recover_inner(
             "pc 0x{:x}: body outside compiler wrapper",
             i.offset
         );
-        if protocol.contains(&i.offset) || copies.contains(&i.offset) {
+        if protocol.contains(&i.offset)
+            || copies.contains(&i.offset)
+            || carrier_proof.dead.contains(&i.offset)
+        {
             continue;
         }
         if name == "asyncfunctionresolve" {
@@ -631,6 +634,7 @@ fn recover_inner(
         .into_iter()
         .chain(resolves.iter().copied())
         .chain(copies.iter().copied())
+        .chain(carrier_proof.dead.iter().copied())
         .chain(protocol.iter().copied().filter(|pc| {
             !copies.contains(pc)
                 && !awaits.contains(pc)

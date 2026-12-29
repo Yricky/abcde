@@ -260,27 +260,7 @@ fn physical_end(
         .iter()
         .filter(|r| r.start == start)
         .find_map(|r| {
-            let mut at = ins.binary_search_by_key(&r.handler, |i| i.offset).ok()?;
-            let mut consume = |name: &str| {
-                while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
-                    at += 1;
-                }
-                let op = ins.get(at)?;
-                at += 1;
-                (op.name == name).then_some(op)
-            };
-            consume("sta")?;
-            consume("lda")?;
-            consume("callruntime.istrue")?;
-            let last = jump_target(consume("jnez")?).ok()?;
-            at = ins.binary_search_by_key(&last, |i| i.offset).ok()?;
-            while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
-                at += 1;
-            }
-            if ins.get(at)?.name != "lda" || ins.get(at + 1)?.name != "throw" {
-                return None;
-            }
-            at += 2;
+            let mut at = close_range(ins, r.handler)?.end;
             let latch = ins.get(at)?;
             if latch.name == "jmp" && jump_target(latch).ok() == Some(ins[test].offset) {
                 at += 1;
@@ -289,4 +269,36 @@ fn physical_end(
             }
             Some(at)
         })
+}
+
+/// Bound a potential exceptional iterator footer by its saved exception,
+/// done test and final rethrow. The iterator pass must still verify every
+/// throw origin, close operation and register before emitting for-of.
+pub(crate) fn close_range(ins: &[Instruction], handler: u32) -> Option<std::ops::Range<usize>> {
+    let mut at = ins.binary_search_by_key(&handler, |i| i.offset).ok()?;
+    let start = at;
+    let mut consume = |name: &str| {
+        while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
+            at += 1;
+        }
+        let op = ins.get(at)?;
+        at += 1;
+        (op.name == name).then_some(op)
+    };
+    consume("sta")?;
+    consume("lda")?;
+    consume("callruntime.istrue")?;
+    let last = jump_target(consume("jnez")?).ok()?;
+    if last <= handler {
+        return None;
+    }
+    at = ins.binary_search_by_key(&last, |i| i.offset).ok()?;
+    while matches!(ins.get(at)?.name.as_str(), "nop" | "mov") {
+        at += 1;
+    }
+    if ins.get(at)?.name != "lda" || ins.get(at + 1)?.name != "throw" {
+        return None;
+    }
+    at += 2;
+    Some(start..at)
 }

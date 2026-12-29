@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 pub(crate) use completion::Exit;
 use completion::{Completion, Protocol};
 use pattern::Pattern;
+pub(crate) use shape::close_range;
 use shape::{Frame, Shape};
 use std::collections::{BTreeMap, BTreeSet};
 
