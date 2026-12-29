@@ -151,7 +151,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 - `newlexenv`、`newlexenvwithname`、`ldlexvar`、`stlexvar`、`poplexenv` 与 Hole 检查经过 CFG 数据流分析。记录分配点、深度、槽位、初始化状态及内部环境值；合流要求环境栈一致，不能证明值可用时拒绝。可表示的局部槽位输出 `let`，原始名称保留为 sidecar 提示，不凭名称猜捕获关系。`newlexenv` 写入累加器的内部对象不能泄漏到普通 JS 运算。
 
 - `definefunc` 用真实 MSL MethodId 查找子方法并递归降低，直接构造匿名普通函数/箭头函数 AST。FunctionKind 按 bits 8–15 解码（已修复此前误读索引区编号的问题）。接受普通函数（kind 1）、箭头函数（kind 2）、经协议验证的异步函数（kind 4）和异步箭头函数（kind 6）。generator、concurrent 和独立 Sendable 函数协议仍未支持。
-- `definemethod` 的普通方法（serialized FunctionKind 0）及经证明的异步方法（kind 4）恢复为原生 object method，再提取函数值；保留动态 this、arguments、不可构造性、无 own prototype、每次创建的独立身份及 name/length。所有子函数体仍递归验证。仅在创建点可证明 home object 是对象时接受；原始 home object 的直接 super/内部读取尚未恢复，相关函数继续拒绝。`definegettersetterbyvalue` 的安装和名称变化协议及普通 await 已接入；generator 与未知的 home-object 协议继续拒绝。
+- `definemethod` 的普通方法（serialized FunctionKind 0）及经证明的异步方法（kind 4）恢复为原生 object method，再提取函数值；保留动态 this、arguments、不可构造性、无 own prototype、每次创建的独立身份及 name/length。所有子函数体仍递归验证。只有创建点可证明 home object 是对象时才接受。如果方法需要访问 `super`，还须证明它属于类构造器或类的原型。`definegettersetterbyvalue` 的安装和名称变化协议及普通 await 已接入；generator 与未知的 home-object 协议继续拒绝。
 - 捕获通过所属方法、环境分配点和槽位定位，父子函数与兄弟函数共享可写的 `let` 绑定。遇到延迟初始化时，`lexical_slots[].initialized_binding` 区分从未初始化和已写入 `undefined`。如果创建后、首次可能调用前必然写入了该槽，`initialized_before_call` 记录写入 PC。创建瞬间的 `initialized_slots` 仍反映当时的真实状态。没有这份证明时，读取必须有等价的 TDZ 检查。
 - 已验证的 `for…of` 把捕获变量和初始化标记放在循环体内。计数循环只有在每个槽都能按原顺序保存和恢复、更新段不创建闭包且控制流入口明确时，才允许两个分配点代表同一个逻辑槽。每轮在循环头创建独立绑定，增量表达式作用于下一轮的副本。未初始化的槽只能在私有复制段中传递，普通读取和捕获仍需证明初始化。
 - 箭头函数通过已恢复的词法槽位获取捕获值；活跃的隐式 this/new.target/FunctionObject、arguments 用法仍拒绝。已证明无用的隐藏参数复制会删除。普通嵌套函数保留动态 this、arguments 和可构造性。
@@ -182,9 +182,11 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 类自身槽位支持一个受限的创建后提交证明：`defineclasswithbuffer` 成功后最多检查 32 条指令，只经过本地寄存器复制和 nop，并将精确的新类对象写入当前方法所拥有的词法槽。窗口中不能有调用、属性访问、跳转、其他发布或环境变更，也不能从其他普通/异常路径进入。只给该类构造器和成员使用的 capture 副本标记这一槽可用；父函数的真实状态和 `stlexvar` 位置不变，创建失败时不会执行初始化。读取仍引用共享绑定，后续重赋值可见；其他槽位、普通闭包及上下文索引不因此获得未来初始化假设。`classes[].self_bindings` 记录 owner、环境分配偏移、slot 和真实初始化偏移。
 
-派生构造器使用真实 `super(...)` 和 `new.target` AST，保留父构造器返回替代对象、再次派生、原型链以及重复 super 的副作用和报错顺序。当前接受前向、无回边 CFG 中经验证的 `supercallthisrange`（含 wide）与 result/this-check/reload 协议，在合流处证明 this 初始化状态与内部别名一致；未初始化 this 读取仅在有对应检查时恢复。构造器返回值必须可证明为对象、已初始化 this 或确定的非 undefined 原始值；未知返回值、未证明的隐式返回、循环构造器和初始化不一致的分支合流继续拒绝。拥有单一词法环境的 captured-this 编译器模式可以恢复：证明 Hole seed、super 发布及后续读取；只给 super 后创建的闭包传递私有 native-receiver 证书，禁止子函数重写该槽。普通已初始化值（尤其 undefined）不能据此删除 this 检查。
+派生构造器使用原生 `super(...)` 和 `new.target`。对前向控制流，验证父构造器实参、重复调用检查、接收者绑定和返回值。在终止块汇合时，各条路径上的接收者必须分别对应当时的 `this`。部分分支未调用 `super()` 的情况保留原生 `return this` 检查。构造器的异常区域只允许已验证的末尾检查和原样重抛。
 
-类上下文中的 `ldsuperbyname/value`、`stsuperbyname/value` 使用原生 home object；必须证明 receiver 为当前 this，保留 getter/setter 的动态接收者以及父原型后续变化。computed key 仅接受可证明的原始值，因为 Ark 与 JS 在 null super base 下对对象键的转换顺序存在差异。`callruntime.supercallforwardallargs` 支持派生构造器入口处经证明的原始 FunctionObject（含纯复制别名）和未修改的实际实参，恢复原生 super 调用；使用私有迭代对象绕开应用的 Array/arguments 迭代器，并明确要求标准 `Symbol.iterator`。提前修改参数、构造器引用逃逸（包括寄存器范围内的别名）和未知转发序列仍拒绝。箭头/captured super 及一般 spread 协议尚未接受。派生构造器的 mode-0 this 检查可带前置 receiver reload/nop，catch-all handler 可以是方法末尾的 throw 或局部 sta/lda/throw。校验完整指令边界、局部暂存、原样重抛及无普通控制流进入 handler；派生构造器中的其他异常区域继续拒绝。
+`callruntime.supercallforwardallargs` 直接转发原始实参。恢复时使用私有迭代对象，依赖标准 `Symbol.iterator`。显式 `supercallspread` 需要原始构造器和可证明的实参数组，并保留该数组的迭代行为。IR 中的 `SuperSpread` 记录参数来源，调用索引保留对应指令位置。传入 `super()` 的箭头函数可以在接收者初始化前创建。它读到的 `this` 由实际调用时点决定，只有验证闭包传递、槽位发布和读取检查后才恢复。
+
+直接定义在类和对象字面量内的方法使用原生 `super`。对随后通过 `definemethod` 创建的方法，验证类或原型对象的来源，在创建时捕获对象身份。`SuperProperty` 在每次访问时读取当前原型，使用动态接收者，并保留严格模式下写入失败的异常。此路径依赖标准 `Object.getPrototypeOf` 和 `Reflect.get/set`。计算键要求证明为原始值，避免改变空原型与属性键转换的先后顺序。普通函数无法继承外层的 `super`。
 
 普通函数、受支持的嵌套函数及类成员现在可以恢复受限的原生 `try/catch`。先校验异常表的指令边界、catch-all 形式及区间关系，按原始表顺序查询 first-match handler；结构化过程另行证明单入口、闭合区域、正常 continuation 与嵌套分派等价。handler 的 `code_size` 可以为 0，其执行范围由 CFG 决定。异常边独立于普通 successor，每个 ThrowSite 保留原始 PC；catch 接收抛出的原值，失败的 RHS 不提交寄存器写入，调用已发生的共享修改不回滚。
 
@@ -630,6 +632,12 @@ cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli \
 `module_roundtrip` 对成功恢复的每个模块分别生成完整和简化 ArkTS，使用本地编译器的 API 18、O2 设置，逐个编译并重新解析。它比较请求顺序和阶段、导入集合、导出别名分组、间接与星号导出、Sendable 成员及共享读取来源。只改变静态读取指令次数的记录单独计数。每个任务使用独立临时目录，输出仅包含记录摘要、模式、差异类别及汇总统计。此检查不执行产物。
 
 ### P0 模块恢复结果
+
+#### 2026-12-29 Batch 5 派生构造器和方法归属
+
+在 24,039 个 record 中，成功模块从 **23,321 增至 23,415（97.40%）**，新增 94 个，剩余 624 个。原先首个错误为 `unsupported_super_protocol` 的 51 个模块中，50 个完整恢复，1 个仍需处理迭代器异常分发。40 个 `unsupported_super_context` 模块全部恢复。另外 4 个来自构造器分支合流和隐式寄存器读取。详见回归报告。
+
+保留模块的两种源码哈希及 71,916 个上下文保持一致。所有成功模块均完成 IR 索引、数据流分析和调用来源查询。新增 94 个模块的完整和简化源码共 188 份通过 es2abc API 18、O2 回编译与重解析，模块请求、导入和导出一致。原始产物只用于静态验证。公开样例验证了分支未初始化、替代返回对象、提前调用回调、原型更新、静态方法、异步方法和读写接收者等情况。
 
 #### 2026-12-29 Batch 4 迭代器协议
 
