@@ -1282,6 +1282,10 @@ fn lower_instruction(
                     .collect::<Result<_>>()?,
             ))
         }
+        "supercallspread" => {
+            Invocation::record(invocations, m.offset, i);
+            assign(Expr::SuperSpread(Box::new(v(1)?)))
+        }
         "callruntime.supercallforwardallargs" => {
             diagnostics.insert("Default constructor argument forwarding uses the standard Symbol.iterator key; Symbol must not be replaced by application code. Application Array/arguments iterator hooks are not used.".into());
             assign(Expr::SuperForwardAllArgs)

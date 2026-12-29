@@ -151,6 +151,7 @@ impl Role {
 enum Value {
     Unknown,
     Function,
+    ArgumentArray,
     This(u32),
     Object,
     Primitive,
@@ -310,9 +311,12 @@ pub(crate) fn recover(
     );
     let hidden_this = i64::from(code.num_vregs + 2);
     let mut registers = BTreeMap::new();
-    let forwarding = instructions
-        .iter()
-        .any(|i| i.name == "callruntime.supercallforwardallargs");
+    let forwarding = instructions.iter().any(|i| {
+        matches!(
+            i.name.as_str(),
+            "callruntime.supercallforwardallargs" | "supercallspread"
+        )
+    });
     if forwarding {
         registers.insert(i64::from(code.num_vregs), Value::Function);
     }
@@ -490,7 +494,8 @@ pub(crate) fn recover(
                 local_depth += 1;
             }
             let forward_all = name == "callruntime.supercallforwardallargs";
-            if forwarding && !matches!(name, "mov" | "sta" | "lda") && !forward_all {
+            let spread = name == "supercallspread";
+            if forwarding && !matches!(name, "mov" | "sta" | "lda") && !forward_all && !spread {
                 ensure!(
                     (!matches!(i.acc, AccEffect::Read | AccEffect::ReadWrite)
                         || acc != Value::Function)
@@ -573,7 +578,17 @@ pub(crate) fn recover(
                     );
                 }
             }
-            if name == "supercallthisrange" || forward_all {
+            if spread {
+                // The runtime obtains the base from the constructor in
+                // ACC and iterates a materialized JSArray. No other
+                // function or arbitrary array-like operand qualifies.
+                ensure!(
+                    acc == Value::Function
+                        && get(&registers, i.operand(1)?) == Value::ArgumentArray,
+                    "unsupported_super_protocol: unverified forwarding or captured constructor"
+                );
+            }
+            if name == "supercallthisrange" || forward_all || spread {
                 ensure!(
                     derived,
                     "unsupported_super_context: constructor call outside derived constructor"
@@ -625,7 +640,7 @@ pub(crate) fn recover(
                     tail[1].name == "ldlexvar" || saved != tail[1].operand(0)?,
                     "unsupported_super_protocol: saved result overwrites receiver"
                 );
-                if !forward_all {
+                if !forward_all && !spread {
                     let count = i.operand(usize::from(!i.name.starts_with("wide.")))?;
                     let start = i.operands.last().context("super arguments")?.value;
                     ensure!(
@@ -693,6 +708,7 @@ pub(crate) fn recover(
                     }
                     Value::This(n) if n == epoch => erase(&mut result, index),
                     Value::Object
+                    | Value::ArgumentArray
                     | Value::Primitive
                     | Value::CapturedThis
                     | Value::HomeThis { initialized: true } => erase(&mut result, index),
@@ -861,6 +877,9 @@ pub(crate) fn recover(
                         erase(&mut result, index);
                     }
                 }
+                "createemptyarray" | "createarraywithbuffer" | "copyrestargs" if forwarding => {
+                    acc = Value::ArgumentArray
+                }
                 "createemptyobject"
                 | "createobjectwithbuffer"
                 | "createemptyarray"
@@ -873,7 +892,10 @@ pub(crate) fn recover(
                 | "ldinfinity" => acc = Value::Primitive,
                 "ldundefined" => acc = Value::Undefined,
                 "return" if derived => ensure!(
-                    matches!(acc, Value::Object | Value::Primitive | Value::This(1..)),
+                    matches!(
+                        acc,
+                        Value::Object | Value::ArgumentArray | Value::Primitive | Value::This(1..)
+                    ),
                     "unsupported_derived_return: result may be undefined or an uninitialized receiver"
                 ),
                 "returnundefined" if derived => anyhow::bail!(

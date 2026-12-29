@@ -224,7 +224,9 @@ impl Query<'_, '_, '_> {
                 Expr::FunctionObject { .. } => Root::Function,
                 Expr::Class { .. } => Root::Class,
                 Expr::Closure { .. } | Expr::Method { .. } => Root::Function,
-                Expr::New { .. } | Expr::ConstructWithArray { .. } => Root::Constructed,
+                Expr::New { .. } | Expr::ConstructWithArray { .. } | Expr::SuperSpread(_) => {
+                    Root::Constructed
+                }
                 Expr::Call { .. } | Expr::CallWithReceiver { .. } | Expr::Apply { .. } => {
                     Root::CallResult
                 }

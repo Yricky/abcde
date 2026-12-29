@@ -1184,6 +1184,13 @@ impl<'a> Emitter<'a> {
             Expr::This => a.expression_this(SPAN),
             Expr::Super => a.expression_super(SPAN),
             Expr::SuperForwardAllArgs => self.super_forward_all_args()?,
+            Expr::SuperSpread(arguments) => a.expression_call(
+                SPAN,
+                a.expression_super(SPAN),
+                NONE,
+                a.vec1(a.argument_spread_element(SPAN, self.expr(arguments)?)),
+                false,
+            ),
             Expr::NewTarget => a.expression_meta_property(
                 SPAN,
                 a.identifier_name(SPAN, a.ident("new")),

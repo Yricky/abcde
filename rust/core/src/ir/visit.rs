@@ -89,7 +89,7 @@ macro_rules! visitor {
 
         pub fn $children<'ir>(e: &'ir $($mut)? Expr, visit: &mut impl FnMut(&'ir $($mut)? Expr)) {
             match e {
-                Expr::FunctionObject { value:v,.. } | Expr::SpreadArray(v) | Expr::Await(v) | Expr::DynamicImport(v) | Expr::Unary { value: v, .. }
+                Expr::FunctionObject { value:v,.. } | Expr::SpreadArray(v) | Expr::SuperSpread(v) | Expr::Await(v) | Expr::DynamicImport(v) | Expr::Unary { value: v, .. }
                 | Expr::Update { value: v, .. } => visit(v),
                 Expr::Binary { left, right, .. } => { visit(left); visit(right); }
                 Expr::Conditional { condition, consequent, alternate } => {

@@ -29,6 +29,9 @@ pub enum Expr {
     /// Validated default-derived-constructor protocol: forwards the caller's
     /// actual argument list, without consulting any application iterator.
     SuperForwardAllArgs,
+    /// SUPERCALLSPREAD iterates the supplied array and preserves native
+    /// constructor binding, new.target and the timing of super errors.
+    SuperSpread(Box<Expr>),
     NewTarget,
     Await(Box<Expr>),
     /// Native dynamic import with a proven string specifier.
@@ -319,6 +322,7 @@ impl Expr {
             Expr::GlobalObject => "GlobalObject",
             Expr::Super => "Super",
             Expr::SuperForwardAllArgs => "SuperForwardAllArgs",
+            Expr::SuperSpread(_) => "SuperSpread",
             Expr::NewTarget => "NewTarget",
             Expr::Await(_) => "Await",
             Expr::DynamicImport(_) => "DynamicImport",

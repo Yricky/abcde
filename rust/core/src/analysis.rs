@@ -423,10 +423,15 @@ impl<'ir> Builder<'ir> {
                     arguments_array: None,
                 });
             }
-            Expr::Apply {
-                callee, arguments, ..
-            }
-            | Expr::ConstructWithArray { callee, arguments } => {
+            Expr::Apply { arguments, .. }
+            | Expr::ConstructWithArray { arguments, .. }
+            | Expr::SuperSpread(arguments) => {
+                let callee = match e {
+                    Expr::Apply { callee, .. } | Expr::ConstructWithArray { callee, .. } => {
+                        callee.as_ref()
+                    }
+                    _ => &Expr::Super,
+                };
                 let callee = self.expr_role(callee, Access::Read, "callee");
                 let (kind, receiver) = if let Expr::Apply { receiver, .. } = e {
                     (
