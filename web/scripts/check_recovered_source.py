@@ -12,7 +12,9 @@ import select
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -61,14 +63,29 @@ def server(binary):
             child.stdout.close()
 
 
-def cli_views(cli, fixture, record, output_format):
+def cli_views(cli, fixture, record, output_format, entry=None):
+    selector = ["--entry", entry] if entry is not None else []
     return {
         mode: subprocess.run(
-            [cli, "module", fixture, "--record", record, "--format", output_format, "--view", mode],
+            [cli, "module", fixture, *selector, "--record", record, "--format", output_format, "--view", mode],
             check=True, capture_output=True, text=True,
         ).stdout.rstrip("\n")
         for mode in ("full", "simplified")
     }
+
+
+def sample_hap(path):
+    """Two distinct ABC entries exercise entry selection and cached tab state."""
+    manifest = {
+        "app": {"bundleName": "example.regression", "icon": "", "label": "Sample",
+                "versionName": "1", "versionCode": 1},
+        "module": {"name": "entry", "type": "entry", "deviceTypes": ["phone"],
+                   "deliveryWithInstall": True, "installationFree": False},
+    }
+    with ZipFile(path, "w") as archive:
+        archive.writestr("module.json", json.dumps(manifest))
+        archive.write(FIXTURE.parents[1] / "iterator-unused/o2.abc", "ets/modules.abc", ZIP_DEFLATED)
+        archive.write(ROOT / "rust/server-app/tests/fixtures/lazy-unsupported-body.abc", "ets/other.abc")
 
 
 def check(directory):
@@ -77,7 +94,7 @@ def check(directory):
     assert "import lazy { Test }" in sources["simplified"]
     assert " as __abc_import_" in sources["full"]
 
-    with server(directory / "abcdecoder") as url, sync_playwright() as runtime:
+    with TemporaryDirectory() as tmp, server(directory / "abcdecoder") as url, sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1220, "height": 760})
@@ -217,6 +234,50 @@ def check(directory):
             assert copy() == methods["full"]
             assert operations.count("method") == before
             print("PASS lazy method format, both views, cached switches and clipboard")
+
+            hap = Path(tmp) / "sample.hap"
+            sample_hap(hap)
+            views = cli_views(cli, hap, "&iterator_unused&1", "esm", entry="ets/modules.abc")
+            button("首页").click()
+            button("打开文件").click()
+            page.get_by_role("textbox", name="文件路径").fill(str(hap))
+            button("打开路径").click()
+            files = page.get_by_role("navigation", name="HAP 包文件")
+            expect(files.locator(".filter-input")).to_contain_text("3 / 3")
+            expect(page.locator(".hap-metadata .json-block")).to_contain_text("example.regression")
+            files.get_by_role("textbox", name="筛选包文件").fill(".abc")
+            expect(files.locator(".filter-input")).to_contain_text("2 / 3")
+            files.locator(".tree-row-leaf").filter(has_text="modules.abc").click()
+            button("ABC 信息").click()
+            button("检查校验和").click()
+            expect(pane.locator(".checksum-row")).to_contain_text("校验和一致")
+            button("模块列表").click()
+            pane.locator(".tree-row-leaf").filter(has_text="iterator_unused").click()
+            expect(mode).to_have_value("full")
+            assert copy() == views["full"]
+            mode.select_option("simplified")
+            assert copy() == views["simplified"]
+            assert views["simplified"].count("for (const ") == 2
+
+            button("返回 sample.hap").click()
+            files.locator(".tree-row-leaf").filter(has_text="other.abc").click()
+            pane.locator(".tree-row-leaf").filter(has_text="lazy_unsupported").click()
+            expect(pane.locator(".diagnostic")).to_contain_text("unsupported_closure_kind")
+            expect(mode.locator('option[value="simplified"]')).to_have_js_property("disabled", True)
+            expect(pane.locator(".monaco-editor")).to_have_count(0)
+            button("查看结构与方法").click()
+            expect(pane.locator(".structure-view")).to_contain_text("· lazy")
+            pane.locator(".table-link").filter(has_text="#unsupported").click()
+            expect(tab("反汇编")).to_have_attribute("aria-selected", "true")
+            expect(pane.locator(".view-lines")).to_contain_text("creategeneratorobj")
+            before = len(operations)
+            tab("&iterator_unused&1.mjs").click()
+            expect(mode).to_have_value("simplified")
+            assert copy() == views["simplified"]
+            mode.select_option("full")
+            assert copy() == views["full"]
+            assert len(operations) == before
+            print("PASS HAP checksum, iterator views, unsupported module fallback and cached ABC navigation")
             assert not errors, errors
         finally:
             if browser.is_connected():
