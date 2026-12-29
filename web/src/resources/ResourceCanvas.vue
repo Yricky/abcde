@@ -8,7 +8,7 @@ import {
   watch,
 } from "vue";
 import type { ResourceMatrixRow } from "../api/types";
-import { mediaUrl } from "../api/client";
+import { platform } from "../platform";
 import {
   ROW_HEIGHT as H,
   ID_WIDTH,
@@ -55,7 +55,16 @@ function pumpImages() {
       schedule();
       pumpImages();
     };
-    img.src = mediaUrl(props.session, entry);
+    platform
+      .mediaUrl(props.session, entry)
+      .then((url) => {
+        img.src = url;
+      })
+      .catch(() => {
+        imageRequests--;
+        schedule();
+        pumpImages();
+      });
   }
 }
 const color = (style: CSSStyleDeclaration, key: string) =>

@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "cli", "server-app"]
+members = ["core", "cli", "session", "wasm-app"]
 resolver = "3"
 default-members = ["cli"]
 

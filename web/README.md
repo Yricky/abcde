@@ -1,63 +1,82 @@
 # ABCDecoder 网页工作台
 
-Vue 3 / TypeScript / Vite / Monaco 前端，通过同源 `/api` 连接本机 Rust 服务。生产组件只显示服务返回的真实解析结果；没有示例数据、模拟恢复状态、浏览器上传或导出功能。
+Vue 3 / TypeScript / Vite / Monaco **纯前端 WASM 项目**：只依赖 `abcdecoder` TypeScript/WASM 包（位于 `../packages/abcdecoder`），解析与反编译在浏览器 Web Worker 中本地完成。**没有任何后端依赖、不请求 `/api`**，与 Rust 原生 CLI 完全分离（CI 只把 release CLI 当作源码比对基准，前端运行不需要它）。
+
+## 架构分层（参考 proxy-crab-t 的 backend 抽象思路）
+
+- **核心 `Abcdecoder` 实例 → `window._abcde`**：
+  - 接口 `Abcdecoder` 由 `abcdecoder` 包导出（纯解析与数据模型能力：`openSession`、`listSessions`、`closeSession`、`getHap`、`listEntries`、`getAbc`、`listModules`、`getModule`、`getModuleCalls`、`listMethods`、`getMethod`、`search`、`getChecksum`、`listResources`、`getResourceMatrix`、`getResource`、`getMedia` 与 `dispose`）。
+  - 启动入口 `src/main.ts` 在**任何 `App.vue` 模块代码执行之前**通过顶层 `await createAbcdecoder()`（来自 `abcdecoder` 包）初始化 WASM Worker，再调用 `installAbcdecoder` 用 `Object.defineProperty(window, "_abcde", { value, writable: false, configurable: false })` 挂到 `window._abcde`，最后才 `await import("./App.vue")` 并挂载 Vue。
+  - 若宿主页面在我们的 bundle 执行前已预置 `window._abcde`（例如外部自定义 provider 或测试 mock），bootstrap 直接**复用该外部实例**，不覆盖。
+  - 组件与 `useTask` 通过 `src/api/runtime.ts` 的 `useAbcdecoder()` / `getAbcdecoder()` 获取该实例。
+- **平台能力独立在 `src/platform/`（不挂在 `window._abcde` 上）**：
+  - `platform.openFile(file: File, options?)`：宿主文件选择交互拿到 `File` 后读取字节，再调用核心 `_abcde.openSession(bytes, { name: file.name })`。UI 弹窗使用浏览器 `<input type="file" aria-label="本地文件">`。
+  - `platform.mediaUrl(session, entry)`：调用核心 `_abcde.getMedia({ session, entry, blobUrl: true })`——显式通过 `blobUrl: true` 参数要求返回 `{ encoding: "blob", url }`（Blob URL），平台层直接缓存该 URL 并在会话关闭时 `URL.revokeObjectURL` 回收，全程零 base64 解码（SDK 用户若省略 `blobUrl` 或传 `false` 则拿到 `base64` 形式）。
+- **任务封装 `src/api/useTask.ts`**：`createTask` / `useTask` 直接按 `Abcdecoder` 上的具名方法名（如 `getModule`、`listModules`、`getMethod`）调用 `window._abcde` 上的对应方法，完整保留 `AbortSignal` 取消、迟到结果抑制、进度回调、`source_changed` 标记和 `AbcdecoderError` 错误规范化。接口与 DTO 类型统一从 `abcdecoder` 包导入（`src/api/types.ts` 只做类型 re-export）。
 
 ## 运行
 
-使用 Node `^20.19.0 || >=22.12.0` 和 pnpm：
+环境：Node `^20.19.0 || >=22.12.0`（本机 Node 26 已验证）与 pnpm（`packageManager` 指定为 `pnpm@12.29.0`），以及带 `wasm32-unknown-unknown` target 的 Rust 工具链（`abcdecoder` 包构建时会执行 `cargo build -p abcde-wasm --release`）。
+
+`web/package.json` 的脚本由 **Vite 纯管理**：`"dev": "vite"`、`"build": "vite build"`、`"preview": "vite preview"`，另保留 `"typecheck": "vue-tsc --noEmit"`。本地 `abcdecoder` 包（含 `.wasm`）的构建由 `vite.config.ts` 的 `ensureAbcdecoderBuilt` 插件在 `buildStart` 钩子自动执行（每个 Vite 进程一次），因此 `dev` 和 `build` 脚本本身不含任何预构建命令，干净克隆直接 `pnpm dev` / `pnpm build` 即可。
+
+`web/package.json` 通过 `"abcdecoder": "link:../packages/abcdecoder"` 链接本地 SDK，SDK 的 `tsup` 等构建依赖装在它自己的目录里，所以首次或干净克隆只需先安装依赖（无需手动构建）：
 
 ```sh
-cd web
-pnpm install --frozen-lockfile
+# 在仓库根目录执行（在根目录用转发脚本，或在 web/ 目录直接执行均可）：
+pnpm --dir packages/abcdecoder install --frozen-lockfile
+pnpm --dir web install --frozen-lockfile
+
+# 开发模式（Vite dev server，127.0.0.1:5173；根目录执行 `pnpm dev` 等价）
 pnpm dev
+
+# 生产构建（`vite build` → web/dist；自动在 buildStart 构建 abcdecoder 包）
+pnpm build
+# 类型检查（需 SDK 的 .d.ts 已生成，先跑过 pnpm build 或 pnpm build:sdk 即可）
+pnpm typecheck
+
+# 本地预览构建产物（127.0.0.1:4173）
+pnpm preview
 ```
 
-开发页面位于 `http://127.0.0.1:5173`，将 `/api` 代理到本机 Rust 服务 `http://127.0.0.1:16566`。代理仅为开发改写 Host / Origin，生产页面与 API 由同一个 Rust 服务在 16566 提供。`pnpm build` 先检查 Vue / TypeScript，再生成 Rust 内嵌所需的 `web/dist`。
+构建配置要点：
+- `vite.config.ts` 固定 `base: "./"`，产物可直接托管到任意静态子路径（如 `/pure/sub/`），无需后端路由回退逻辑（纯 hash/单页内状态）。
+- `optimizeDeps.exclude: ["abcdecoder"]` 防止依赖预打包改写 SDK 内的 `new Worker(new URL(...))` 与 `.wasm` 资源引用；`resolve` 经 `abcdecoder` 的 `"browser"` export 条件命中浏览器入口（不会把 Node 的 `worker_threads` 打进前端 bundle）。
+- `server.fs.allow: [".", "../packages"]` 允许 Vite 开发服务器向浏览器提供位于 `web/` 之外的链接 SDK 目录里的 `.wasm` 静态资源（生产构建 `web/dist` 本身已内嵌资源路径，不受此限）。
+- 根目录 `package.json` 提供 `dev` / `build` / `preview` / `typecheck` / `build:sdk` / `test:sdk` 转发脚本（无第三方依赖；根目录自动生成的 `pnpm-lock.yaml` 仅记录 pnpm 自身版本，不影响 `web` 与 `packages/abcdecoder` 各自独立的锁文件），所以在根目录直接 `pnpm dev` 和进入 `web/` 执行 `pnpm dev` 效果一致。
+- 纯前端模式刷新回到首页，不保存文件路径；主题与字号保存在 `localStorage`。
 
-首页打开对话框支持填写本机服务上的文件路径，或通过 `/api/dialog` 调用系统选择框。原生选择框返回空路径时保持当前页面。独立 ABC/index 共用未关联 HAP 的标签组；每个 HAP 单独保留标签。主题与代码字号保存到本地，刷新回到首页，不保存路径历史。
+## 界面与交互契约
 
-主框架继续采用确认的 Compose 布局：单行会话与页面胶囊标签、28px 标签高度、悬停关闭图标、垂直滚轮横移标签、页面内 HAP/ABC 导航。没有新增全局品牌栏、全局侧栏或状态栏。包内条目、模块、方法、搜索结果和资源均一次拉取完整集合，不再有分页请求；模块与包文件树使用固定行高虚拟列表，展开、折叠与过滤行为对齐 Compose 的 `TreeStruct`/`TreeModel`。同名归档条目由 entry 编号区分。资源类型在全索引过滤，所有限定条件来自实际变体。
+独立 ABC/index 共用未关联 HAP 的标签组；每个 HAP 单独保留标签。保持 Compose 布局：单行会话与页面胶囊标签、28px 标签高度、悬停关闭图标、垂直滚轮横移标签、页面内 HAP/ABC 导航。包内条目、模块、方法、搜索结果和资源均一次拉取完整集合；模块与包文件树使用固定行高虚拟列表。同名归档条目由 entry 编号区分。资源类型在全索引过滤，所有限定条件来自实际变体。
 
-App 组件持有 `tabId -> TabData` 映射；每个标签的远端任务、当前页签、筛选条件、搜索表单等关键状态存放在 TabData 中，视图只负责渲染和读写 TabData。切换标签只改变可见性，不重新拉取远端数据；关闭标签时取消任务并删除对应 TabData。滚动位置、Monaco viewState 和树展开状态仍由组件本地维护，不写入 TabData。模块默认请求完整恢复源码，源码为空时显示真实诊断并保留结构/方法入口。方法只计算所选视图；No Code 不生成替代代码。校验和仅在点击时请求。签名信息保持“验签未实现”。Monaco 只读且不执行任何包内代码，模型标识包含会话、条目、对象和视图，在视图卸载时释放。
-
-所有后台操作由任务 ID 轮询驱动。取消、切换视图和卸载时中止所属任务并忽略迟到结果；连接失败后尽力取消服务任务。`source_changed` 会撤掉该会话内容，要求重新打开。媒体只通过同源受控路由展示，不执行 HTML。
+App 组件持有 `tabId -> TabData` 映射；每个标签的远端任务、当前页签、筛选条件、搜索表单等关键状态存放在 TabData 中。切换标签只改变可见性，不重新拉取；关闭标签取消任务并销毁 TabData。模块默认请求完整恢复源码，源码为空时显示真实诊断并保留结构/方法入口；简化不可用时禁用选项并保留独立诊断。方法页的“方法源码”同样支持完整/简化切换，反汇编和调试视图不请求源码。“导入调用”标签按需请求 `module_calls`。校验和仅在点击时请求；签名信息保持“验签未实现”。Monaco 只读且不执行任何包内代码。运行资源（Monaco worker、字体、图标）全部本地打包，不依赖 CDN。
 
 ## 验证
 
+前端验证包含三层（均不启动任何 Rust 后端服务器）：
+
 ```sh
+# 1. Node 单元测试（window._abcde 挂载/外部预置复用、createTask 进度/取消迟到抑制/错误映射）
+#    先跑过 pnpm build 或 pnpm build:sdk 确保 abcdecoder/dist 已生成
 pnpm build
-node scripts/check_client.mjs
-python3 scripts/check_contract.py --url http://127.0.0.1:5173
-```
+pnpm typecheck
+node web/scripts/check_client.mjs
 
-运行 Python Playwright 脚本前，先在仓库根目录安装固定版本的 Python 依赖，并按需安装 Chromium：
-
-```sh
-python3 -m pip install -r requirements-dev.txt
+# 2. 浏览器 UI 契约测试（预置 mock window._abcde 实例，不拦截网络、无后端）
+python3 -m pip install -r requirements-dev.txt   # 首次安装 Python Playwright 依赖
 python3 -m playwright install chromium
+(cd web && ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort) &
+python3 -B web/scripts/check_contract.py --url http://127.0.0.1:4173
+
+# 3. 真实 WASM 纯静态 E2E（静态服务器托管 web/dist，与 release CLI 源码逐字对比）
+cargo build --release --locked --manifest-path rust/Cargo.toml -p abcde-cli
+python3 -B web/scripts/check_wasm_frontend.py --dir web/dist
 ```
 
-用已构建的内嵌网页验证真实 HTTP 接口时，在 `web/` 目录运行以下命令。需要 Python Playwright 和 Chromium（依赖见上方 `requirements-dev.txt`），不需要预留固定端口。
+- `check_contract.py`：通过 `context.add_init_script` 在页面任何脚本运行前注入实现 `Abcdecoder` 方法的 JS mock 到 `window._abcde`，断言 bootstrap 复用该预置实例且不覆盖；覆盖标签/虚拟树、同名条目身份、完整/简化切换不重复请求、复制内容、No Code、Sendable、导入调用跳转与缓存、校验和、搜索进度与取消、资源类型与限定条件、`source_changed` 清理与重新打开、标签关闭和偏好持久化，并断言**零 `/api` 请求**、零 pageerror。报告写入 `/tmp/abcdecoder-contract`。
+- `check_wasm_frontend.py`：用只读静态 HTTP 服务把 `web/dist` 挂在嵌套子路径 `/pure/sub/` 下，在真实 Chromium 中验证：`window._abcde` 接口契约（纯核心方法、无平台字段、不可写描述符）、`getMedia` 的 `blobUrl` 参数显式控制返回 `base64` 还是 `blob`、Worker 取消与重启后排队任务存活及会话自动恢复、重试后与 CLI 输出一致、ArkTS/ESM 源码剪贴板与 CLI 逐字一致、搜索与校验和、图片 Blob URL 预览（含大媒体 Blob URL 预览且零 `atob` 解码调用）、多 ABC HAP 与 `resources.index` 矩阵、非法文件报错、`.wasm` 以 `application/octet-stream` 提供时的回退加载；全程断言零 `/api` 请求、零页面异常和零 console error。
 
-```sh
-cargo build --release --locked --manifest-path ../rust/Cargo.toml --workspace --bins
-python3 scripts/check_recovered_source.py
-```
+## 历史验证记录（2026-10-19，仅存档当时的内嵌服务检查，现行版本已无内嵌服务）
 
-脚本启动独立的 `abcdecoder --port 0` 子进程，自动绑定空闲本地端口并从启动行读取实际端口，打开仓库中的 Sendable 样例，逐字比较前端复制内容与 CLI 两种源码，核对两次跳转的反汇编行号、调用指令和请求缓存。剪贴板写入只发生在测试页面内。脚本结束时关闭该子进程，不接入任何其他已运行的工作区，也不占用固定 16566 端口。手动启动服务时默认监听 `127.0.0.1:16566`，也可用 `abcdecoder --port <端口>` 指定端口。
-
-客户端测试验证异步创建后取消、轮询连接失败、源失效、取消后的迟到结果。浏览器契约测试需 Python Playwright / Chromium；它拦截测试浏览器中的 API 并使用显式测试响应，覆盖全量模块/包文件虚拟树、同名条目身份、标签切换不重新请求、只读源码/调试、恢复诊断、No Code、资源类型与动态限定条件、搜索取消、文件变化、标签关闭和偏好。报告写入 `/tmp/abcdecoder-contract`，不进入仓库。**该契约测试不证明 Rust 解析正确性、真实 HAP 流程或 macOS 原生文件选择已经验收。**
-
-运行资源均来自本机，包括 Monaco worker、图标与字体，不依赖 CDN。界面图标沿用原 Compose 工程的 SVG（含明暗两套变体，JetBrains 图标为 Apache-2.0），已静态复制保存在 `public/ic`（Kotlin 工程已归档，构建不依赖其目录）；没有 Compose 对应资源的少数图标保留内联回退。JetBrains Mono 的 OFL 许可位于 `public/fonts/OFL.txt`。Monaco 主包构建仍有大 chunk 提示；功能与类型检查不受影响。
-
-2026-10-19 的生产内嵌服务 CUA 检查已覆盖真实 HAP 目录、完整模块源码、恢复失败诊断/结构入口、方法反汇编和调试 JSON、方法名搜索跳转、字符串扫描取消、资源类型全库过滤、多限定条件和关联 WebP 预览，以及关闭 HAP 返回首页。Monaco 只读，检查期间未记录浏览器 warning/error。记录与截图位于 `/tmp/abcdecoder-real-ui/`。此项检查使用路径输入；不包含系统文件选择框的实际选取，也没有改写原始 HAP 来触发文件变化。
-
-同日最终 Release 服务补验：成功模块的附加恢复诊断可展开；真实 `string` 引用扫描返回匹配项并明确显示跳过的 2 个 UTF-16 引用及诊断，结果仍可跳转方法。相关截图为 `/tmp/abcdecoder-real-ui/source-diagnostic-release.jpg`、`partial-search-release.jpg`，记录为 `final-release-report.json`。
-
-模块源码页支持“完整源码 / 简化源码”选择，默认完整源码。两份内容由 Rust 返回，前端不解析或改写源码；切换保留在模块标签状态中，无额外请求，复制按钮使用当前显示内容。简化不可用时禁用对应选项，独立显示简化诊断，完整恢复状态不受影响。浏览器契约测试覆盖切换、复制、标签/结构页往返、不同标签独立状态和简化失败回退。
-
-方法页的“方法源码”也支持完整与简化切换。Rust 在同一个源码任务中返回两份结果，反汇编和调试视图不请求源码。模块和方法分别保存显示选择，复制使用当前内容。简化失败时完整源码继续可读。浏览器契约测试覆盖方法源码切换、复制和切回反汇编后的状态保留。
-
-模块的“导入调用”标签首次打开时单独请求 `module_calls`。表格显示从调用点沿函数内赋值和属性读取追溯到的候选导入，包含 eager / lazy 阶段和模块请求。可按方法、依赖、属性、指令或 PC 筛选，点击方法可在反汇编中定位原指令。空参数列表显示为 `()`，其他调用显示为 `(…)`，悬停显示实参数量或动态参数列表。动态键显示为 `[…]`。同一调用可能有多个来源，循环、截断、无法定位和展示上限都会单独提示。结果仅覆盖能恢复模块 IR 且能关联到调用指令的来源，运行时目标还可能受动态分派影响。
-
-结构信息可以独立查看 Sendable 类、成员、字段类型掩码和解析诊断。需要 Ark 语法的源码使用 `.ts` 标签。完整模块恢复失败时仍可查看已解析的元数据和反汇编。
+2026-10-19 的历史内嵌服务 CUA 检查曾覆盖真实 HAP 目录、完整模块源码、恢复失败诊断/结构入口、方法反汇编和调试 JSON、方法名搜索跳转、字符串扫描取消、资源类型全库过滤、多限定条件和关联 WebP 预览，以及关闭 HAP 返回首页，记录与截图位于当时的 `/tmp/abcdecoder-real-ui/`。当前架构已改为 `abcdecoder` WASM SDK + `window._abcde`，上述现行验证以 `check_contract.py` 与 `check_wasm_frontend.py` 为准。

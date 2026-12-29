@@ -32,8 +32,13 @@ import {
   type ResourcesTabData,
   type TabData,
 } from "./app/tabData";
-import { chooseFile, invalidSessions, runTask } from "./api/client";
-import { useTask } from "./api/useTask";
+import {
+  AbcdecoderError,
+  invalidSessions,
+  toAbcdecoderError,
+  type TaskState,
+} from "./api/runtime";
+import { platform } from "./platform";
 const workspace = useWorkspace();
 const {
   opened,
@@ -49,14 +54,15 @@ const {
   fontSize,
 } = workspace;
 const modal = ref<"open" | "settings" | null>(null);
+const markUrl = `${import.meta.env.BASE_URL}mark.svg`;
 const workspaceMenu = ref(false);
 const documentTabs = ref<HTMLElement>();
-const path = ref("");
-const choosing = ref(false);
-const dialogError = ref("");
 const closeError = ref("");
-const openTask = useTask("open");
-const { state: openState, error: openError, busy: opening } = openTask;
+const selectedFile = ref<File>();
+const openState = ref<TaskState>("idle");
+const openError = ref<AbcdecoderError>();
+const opening = ref(false);
+let openAbort: AbortController | undefined;
 const tabData = shallowRef(new Map<string, TabData>());
 const hapData = shallowRef(new Map<string, PackageTabData>());
 
@@ -160,45 +166,58 @@ function openEntryFrom(
 ) {
   ensureTabData(workspace.openTab(kind, "", tab.workspace, entry, name));
 }
-async function openPath() {
-  if (!path.value.trim()) return;
-  const result = await openTask.execute({ path: path.value.trim() });
-  if (result) {
+function onFilePicked(event: Event) {
+  const input = event.target as HTMLInputElement;
+  selectedFile.value = input.files?.[0];
+}
+function cancelOpen() {
+  openAbort?.abort();
+  openState.value = "cancelled";
+}
+async function openLocalFile() {
+  const file = selectedFile.value;
+  if (!file || opening.value) return;
+  openAbort?.abort();
+  const controller = new AbortController();
+  openAbort = controller;
+  opening.value = true;
+  openState.value = "queued";
+  openError.value = undefined;
+  try {
+    const result = await platform.openFile(file, {
+      signal: controller.signal,
+      onProgress: (state) => {
+        if (controller.signal.aborted) return;
+        if (state === "queued" || state === "running") openState.value = state;
+      },
+    });
+    if (controller.signal.aborted) return;
+    openState.value = "complete";
+    delete invalidSessions[result.id];
     const tab = workspace.openFile(result);
     if (tab) ensureTabData(tab);
     else if (result.kind === "hap") ensureHapData(result.id, result.name);
     modal.value = null;
-    path.value = "";
-  }
-}
-async function choose() {
-  const token = dialogGeneration;
-  choosing.value = true;
-  dialogError.value = "";
-  try {
-    const selected = await chooseFile();
-    if (selected && token === dialogGeneration) {
-      path.value = selected;
-      await openPath();
-    }
+    selectedFile.value = undefined;
   } catch (error) {
-    if (token === dialogGeneration)
-      dialogError.value =
-        error instanceof Error ? error.message : String(error);
+    if (controller.signal.aborted) {
+      openState.value = "cancelled";
+    } else {
+      openState.value = "failed";
+      openError.value = toAbcdecoderError(error, "open_failed");
+    }
   } finally {
-    choosing.value = false;
+    if (openAbort === controller) opening.value = false;
   }
 }
-const cleanup = new AbortController();
-let dialogGeneration = 0;
 function dismissOpen() {
-  dialogGeneration++;
-  openTask.cancel();
+  cancelOpen();
+  selectedFile.value = undefined;
   modal.value = null;
 }
 async function release(id: string) {
   try {
-    await runTask("close", { session: id }, cleanup.signal);
+    await platform.closeSession(id);
   } catch (error) {
     closeError.value = error instanceof Error ? error.message : String(error);
   }
@@ -226,13 +245,10 @@ function closeTab(id: string) {
     void release(tab.workspace);
   }
 }
-async function reopen() {
+function reopen() {
   const file = current.value;
-  if (!file) return;
-  path.value = file.path;
-  closeWorkspace(file.id);
+  if (file) closeWorkspace(file.id);
   modal.value = "open";
-  await openPath();
 }
 function scrollTabs(event: WheelEvent) {
   if (event.deltaX || !event.deltaY || !documentTabs.value) return;
@@ -279,8 +295,7 @@ function keydown(event: KeyboardEvent) {
 onMounted(() => window.addEventListener("keydown", keydown));
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", keydown);
-  dialogGeneration++;
-  cleanup.abort();
+  openAbort?.abort();
 });
 </script>
 <template>
@@ -510,37 +525,31 @@ onBeforeUnmount(() => {
     </div>
     <Modal v-if="modal === 'open'" title="打开文件" @close="dismissOpen"
       ><p class="modal-description">
-        选择本机 HAP、ABC 或资源索引文件，或输入服务所在机器的文件路径。
+        从浏览器选择本地 HAP、ABC 或资源索引文件，解析完全在本机 WebAssembly 中完成。
       </p>
-      <form @submit.prevent="openPath">
-        <label class="filter-input"
-          ><Icon name="file" :size="18" /><input
-            v-model="path"
-            aria-label="文件路径"
-            placeholder="/path/to/file.hap"
-            :disabled="opening || choosing"
+      <form @submit.prevent="openLocalFile">
+        <label class="wasm-file-box">
+          <Icon name="file" :size="18" /><input
+            type="file"
+            accept=".hap,.abc,.index"
+            aria-label="本地文件"
+            :disabled="opening"
+            @change="onFilePicked"
         /></label>
-        <p v-if="dialogError" role="alert">{{ dialogError }}</p>
+        <p v-if="selectedFile" class="muted">已选择：{{ selectedFile.name }}</p>
         <TaskStatus
           :state="openState"
           :error="openError"
-          @cancel="openTask.cancel"
-          @retry="openPath"
+          @cancel="cancelOpen"
+          @retry="openLocalFile"
         />
         <div class="modal-actions">
           <button
-            type="button"
-            class="outline-button"
-            :disabled="opening || choosing"
-            @click="choose"
-          >
-            {{ choosing ? "等待文件选择…" : "系统文件选择" }}</button
-          ><button
             type="submit"
             class="primary-button"
-            :disabled="opening || choosing || !path.trim()"
+            :disabled="opening || !selectedFile"
           >
-            打开路径
+            打开本地文件
           </button>
         </div>
       </form></Modal
@@ -585,10 +594,10 @@ onBeforeUnmount(() => {
         <span>export default</span> EntryAbility;
       </div>
       <div class="about-block">
-        <img src="/mark.svg" alt="" />
+        <img :src="markUrl" alt="" />
         <div>
           <strong>ABCDecoder</strong>
-          <p>本机只读工作台</p>
+          <p>浏览器本地 WASM 工作台</p>
         </div>
       </div>
       <div class="modal-actions">

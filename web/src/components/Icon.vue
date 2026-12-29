@@ -82,10 +82,11 @@ onMounted(() => {
 });
 onBeforeUnmount(() => observer?.disconnect());
 
+const baseUrl = import.meta.env.BASE_URL;
 const resource = computed(() => compose[props.name]);
 const source = computed(() =>
   resource.value
-    ? `/ic/${resource.value}/${resource.value}${dark.value ? "_dark" : ""}.svg`
+    ? `${baseUrl}ic/${resource.value}/${resource.value}${dark.value ? "_dark" : ""}.svg`
     : "",
 );
 const dimension = computed(() => props.size || 18);

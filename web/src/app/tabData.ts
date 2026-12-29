@@ -17,9 +17,9 @@ type TabDataBase = {
 export type AbcTabData = TabDataBase & {
   kind: "abc";
   section: AbcSection;
-  info: TaskHandle<"abc">;
-  checksum: TaskHandle<"checksum">;
-  modules: TaskHandle<"modules">;
+  info: TaskHandle<"getAbc">;
+  checksum: TaskHandle<"getChecksum">;
+  modules: TaskHandle<"listModules">;
   search: TaskHandle<"search">;
   moduleFilter: string;
   searchQuery: string;
@@ -32,9 +32,9 @@ export type ModuleTabData = TabDataBase & {
   kind: "module";
   section: ModuleSection;
   sourceMode: SourceMode;
-  detail: TaskHandle<"module">;
+  detail: TaskHandle<"getModule">;
   methodFilter: string;
-  calls: TaskHandle<"module_calls">;
+  calls: TaskHandle<"getModuleCalls">;
   callFilter: string;
 };
 
@@ -42,13 +42,13 @@ export type MethodTabData = TabDataBase & {
   kind: "method";
   section: MethodSection;
   sourceMode: SourceMode;
-  details: Record<MethodSection, TaskHandle<"method">>;
+  details: Record<MethodSection, TaskHandle<"getMethod">>;
   location?: { pc: number };
 };
 
 export type ResourcesTabData = TabDataBase & {
   kind: "resources";
-  matrix: TaskHandle<"resource_matrix">;
+  matrix: TaskHandle<"getResourceMatrix">;
   filter: string;
   type: string;
 };
@@ -56,8 +56,8 @@ export type ResourcesTabData = TabDataBase & {
 export type PackageTabData = TabDataBase & {
   kind: "package";
   mode: PackageMode;
-  info: TaskHandle<"hap">;
-  entries: TaskHandle<"entries">;
+  info: TaskHandle<"getHap">;
+  entries: TaskHandle<"listEntries">;
   filter: string;
   selectedEntry?: Entry;
 };
@@ -74,9 +74,9 @@ function disposeTasks(tasks: { dispose(): void }[]) {
 }
 
 export function createAbcTabData(tab: Tab): AbcTabData {
-  const info = createTask("abc");
-  const checksum = createTask("checksum");
-  const modules = createTask("modules");
+  const info = createTask("getAbc");
+  const checksum = createTask("getChecksum");
+  const modules = createTask("listModules");
   const search = createTask("search");
   return shallowReactive({
     kind: "abc",
@@ -98,8 +98,8 @@ export function createAbcTabData(tab: Tab): AbcTabData {
 }
 
 export function createModuleTabData(tab: Tab): ModuleTabData {
-  const detail = createTask("module");
-  const calls = createTask("module_calls");
+  const detail = createTask("getModule");
+  const calls = createTask("getModuleCalls");
   return shallowReactive({
     kind: "module",
     tab,
@@ -117,9 +117,9 @@ export function createModuleTabData(tab: Tab): ModuleTabData {
 
 export function createMethodTabData(tab: Tab): MethodTabData {
   const details = {
-    asm: createTask("method"),
-    source: createTask("method"),
-    debug: createTask("method"),
+    asm: createTask("getMethod"),
+    source: createTask("getMethod"),
+    debug: createTask("getMethod"),
   };
   return shallowReactive({
     kind: "method",
@@ -134,7 +134,7 @@ export function createMethodTabData(tab: Tab): MethodTabData {
 }
 
 export function createResourcesTabData(tab: Tab): ResourcesTabData {
-  const matrix = createTask("resource_matrix");
+  const matrix = createTask("getResourceMatrix");
   return shallowReactive({
     kind: "resources",
     tab,
@@ -151,8 +151,8 @@ export function createResourcesTabData(tab: Tab): ResourcesTabData {
  * Also used for the HAP overview that is shown when no document tab is active.
  */
 export function createPackageData(tab: Tab): PackageTabData {
-  const info = createTask("hap");
-  const entries = createTask("entries");
+  const info = createTask("getHap");
+  const entries = createTask("listEntries");
   return shallowReactive({
     kind: "package",
     tab,

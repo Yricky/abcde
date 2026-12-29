@@ -1,0 +1,15 @@
+{
+  "name": "abcde",
+  "private": true,
+  "version": "0.11.0",
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "scripts": {
+    "dev": "pnpm --dir web dev",
+    "build": "pnpm --dir web build",
+    "preview": "pnpm --dir web preview",
+    "typecheck": "pnpm --dir web typecheck",
+    "build:sdk": "pnpm --dir packages/abcdecoder build",
+    "test:sdk": "pnpm --dir packages/abcdecoder test"
+  }
+}

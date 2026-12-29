@@ -246,30 +246,36 @@ fn cli_rejects_unsupported_methods_and_invalid_arguments_explicitly() {
         &["decompile", path(&abc), "--method", &offset],
         "unsupported_instruction: getiterator",
     );
-    failure(&["disasm", path(&abc)], "missing --method");
+    failure(&["disasm", path(&abc)], "--method <OFFSET>");
     failure(
         &["inspect", path(&abc), "--ir", "ignored.json"],
-        "--ir is not valid for inspect",
+        "unexpected argument '--ir'",
     );
     failure(
         &["inspect", path(&abc), "--limit", "1", "--limit", "2"],
-        "duplicate option",
+        "cannot be used multiple times",
     );
-    failure(&["inspect", path(&abc), "--limit"], "missing value");
+    failure(&["inspect", path(&abc), "--limit"], "a value is required");
     failure(
         &["inspect", path(&abc), "--limit", "invalid"],
         "invalid --limit",
     );
-    failure(&["inspect", path(&abc), "--unknown", "x"], "unknown option");
+    failure(
+        &["inspect", path(&abc), "--unknown", "x"],
+        "unexpected argument '--unknown'",
+    );
     failure(
         &["inspect", path(&abc), "--emit-all"],
-        "--emit-all is only valid for scan",
+        "unexpected argument '--emit-all'",
     );
     failure(
         &["decompile", path(&abc), "--method", "0x0"],
         "method 0x0 not found",
     );
-    failure(&["unknown", path(&abc)], "unknown command");
+    failure(
+        &["unknown", path(&abc)],
+        "unrecognized subcommand 'unknown'",
+    );
     success(&["--help"]);
 }
 
@@ -434,8 +440,14 @@ fn context_index_scans_all_entries_without_claiming_source_coverage() {
         "already exists",
     );
     assert_eq!(fs::read(out.join("summary.json")).unwrap(), before);
-    failure(&["index-contexts", path(&hap), "--limit", "1"], "not valid");
-    failure(&["index-contexts", path(&hap), "--emit-all"], "only valid");
+    failure(
+        &["index-contexts", path(&hap), "--limit", "1"],
+        "unexpected argument",
+    );
+    failure(
+        &["index-contexts", path(&hap), "--emit-all"],
+        "unexpected argument",
+    );
     failure(
         &[
             "context-ir",
@@ -456,7 +468,7 @@ fn context_index_scans_all_entries_without_claiming_source_coverage() {
             "--out",
             path(&temp.path("missing.json")),
         ],
-        "missing --context",
+        "--context",
     );
     assert!(!temp.path("missing.json").exists());
 }
@@ -479,11 +491,7 @@ fn context_index_keeps_other_entries_when_one_abc_is_invalid() {
 fn module_ir_is_independent_of_source_format_and_preserves_existing_output() {
     let temp = Workspace::new();
     let abc = temp.path("lazy.abc");
-    fs::write(
-        &abc,
-        include_bytes!("../../server-app/tests/fixtures/lazy-import.abc"),
-    )
-    .unwrap();
+    fs::write(&abc, include_bytes!("fixtures/lazy-import.abc")).unwrap();
     let out = temp.path("module.ir.json");
     let args = [
         "module-ir",
@@ -580,7 +588,7 @@ fn context_index_exports_the_same_shared_layout_as_ark_source() {
 #[test]
 fn method_ir_reports_lazy_origins_when_a_standalone_js_fragment_is_unavailable() {
     let temp = Workspace::new();
-    let bytes = include_bytes!("../../server-app/tests/fixtures/lazy-import.abc");
+    let bytes = include_bytes!("fixtures/lazy-import.abc");
     let parsed = Abc::parse(bytes.to_vec()).unwrap();
     let method = parsed
         .methods
@@ -641,10 +649,10 @@ fn method_ir_reports_lazy_origins_when_a_standalone_js_fragment_is_unavailable()
     );
     failure(&args, "output already exists");
     assert_eq!(result, read_json(&out));
-    failure(&args[..6], "missing --out");
+    failure(&args[..6], "--out");
     failure(
         &["method-ir", path(&hap), "--view", "simplified"],
-        "not valid",
+        "unexpected argument",
     );
 }
 
@@ -706,7 +714,10 @@ fn source_view_is_opt_in_and_keeps_pre_simplification_ir_for_methods_and_modules
         assert_eq!(read_json(&sidecar), read_json(&simplified));
     }
     failure(&["module", path(&abc), "--view", "short"], "invalid --view");
-    failure(&["module-ir", path(&abc), "--view", "full"], "not valid");
+    failure(
+        &["module-ir", path(&abc), "--view", "full"],
+        "unexpected argument",
+    );
     failure(
         &[
             "decompile",
@@ -716,14 +727,14 @@ fn source_view_is_opt_in_and_keeps_pre_simplification_ir_for_methods_and_modules
             "--view",
             "simplified",
         ],
-        "duplicate option",
+        "cannot be used multiple times",
     );
 }
 
 #[test]
 fn ark_method_fragments_preserve_lazy_bindings_without_relaxing_default_js() {
     let temp = Workspace::new();
-    let bytes = include_bytes!("../../server-app/tests/fixtures/lazy-import.abc");
+    let bytes = include_bytes!("fixtures/lazy-import.abc");
     let abc = Abc::parse(bytes.to_vec()).unwrap();
     let method = abc
         .methods

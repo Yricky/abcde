@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import type { ApiError, Progress, TaskState } from "../api/client";
-defineProps<{ state: TaskState; error?: ApiError; progress?: Progress }>();
+import type { AbcdecoderError, Progress, TaskState } from "../api/runtime";
+defineProps<{ state: TaskState; error?: AbcdecoderError; progress?: Progress }>();
 defineEmits<{ cancel: []; retry: [] }>();
 </script>
 <template>

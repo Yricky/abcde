@@ -99,7 +99,7 @@ pub(super) fn method(
     lowered: &Lowered,
 ) -> Result<()> {
     let subject = Subject::RecoveredMethodIr {
-        method: super::metadata(method),
+        method: crate::commands::metadata(method),
         function: &lowered.function,
     };
     let index = Index::method(lowered)?;
@@ -151,7 +151,7 @@ fn write(
             Ok(result) => (result, None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
-    super::write_json(
+    crate::output::write_json(
         out,
         &Report {
             schema: 2,

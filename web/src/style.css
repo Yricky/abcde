@@ -582,6 +582,22 @@ dd {
 .filter-input > input:focus-visible {
   outline: none;
 }
+.wasm-file-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  margin: 4px 0;
+  border: 1px dashed var(--accent);
+  border-radius: 8px;
+  background: var(--background);
+  color: var(--text);
+}
+.wasm-file-box input[type="file"] {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+}
 kbd {
   font:
     10px "JetBrains Mono",

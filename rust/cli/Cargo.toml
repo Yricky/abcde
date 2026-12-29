@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 abcde = { package = "abcde-core", path = "../core" }
 anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

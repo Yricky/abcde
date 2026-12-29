@@ -1,21 +1,98 @@
-"""Browser contract regression; API responses are deliberately mocked, never production data."""
+"""Browser UI contract regression using a pre-injected mock `window._abcde`.
+
+No HTTP backend is involved: `add_init_script` installs a mock core Abcdecoder
+before any page script executes. The app bootstrap must reuse that exact object.
+"""
 import argparse
 import json
 import re
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
+METHOD_MAP = {
+    'listSessions': 'sessions',
+    'closeSession': 'close',
+    'getHap': 'hap',
+    'listEntries': 'entries',
+    'getAbc': 'abc',
+    'listModules': 'modules',
+    'getModule': 'module',
+    'getModuleCalls': 'module_calls',
+    'listMethods': 'methods',
+    'getMethod': 'method',
+    'search': 'search',
+    'getChecksum': 'checksum',
+    'listResources': 'resources',
+    'getResourceMatrix': 'resource_matrix',
+    'getResource': 'resource',
+    'getMedia': 'media',
+}
+
+INIT_TEMPLATE = r"""
+(() => {
+  const methodMap = __METHOD_MAP__;
+  let serial = 0;
+  function cancelledError() {
+    return { code: "cancelled", message: "操作已取消" };
+  }
+  function wrap(request, options) {
+    const id = String(++serial);
+    const signal = options && options.signal;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => { if (signal) signal.removeEventListener("abort", onAbort); };
+      const fail = (err) => { if (settled) return; settled = true; cleanup(); reject(err); };
+      const succeed = (value) => { if (settled) return; settled = true; cleanup(); resolve(value); };
+      const onAbort = () => {
+        window.__abcdeMockCancel(id).catch(() => {});
+        fail(cancelledError());
+      };
+      if (signal) {
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (options && options.onProgress) options.onProgress("queued");
+      window.__abcdeMockInvoke(id, JSON.stringify(request)).then((spec) => {
+        if (settled) return;
+        if (spec.pending) {
+          if (spec.progress && options && options.onProgress) options.onProgress("running", spec.progress);
+          return;
+        }
+        setTimeout(() => {
+          if (spec.ok) succeed(spec.result);
+          else fail({ code: spec.code, message: spec.message });
+        }, 5);
+      }).catch((err) => fail({ code: "mock_error", message: String(err) }));
+    });
+  }
+  const mock = { __isContractMock: true };
+  mock.openSession = (data, options) => {
+    const name = (options && options.name) || "input.abc";
+    return wrap({ operation: "open", path: "/" + name }, options);
+  };
+  mock.closeSession = (session, options) => wrap({ operation: "close", session }, options);
+  for (const [method, op] of Object.entries(methodMap)) {
+    if (method === "closeSession") continue;
+    mock[method] = (args, options) => wrap(Object.assign({ operation: op }, args || {}), options);
+  }
+  mock.dispose = async () => {};
+  Object.defineProperty(window, "_abcde", {
+    value: mock, writable: false, configurable: false,
+  });
+  window.__injectedMock = mock;
+})();
+"""
+
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--url', default='http://127.0.0.1:5173')
+    parser.add_argument('--url', default='http://127.0.0.1:4173')
     parser.add_argument('--out', default='/tmp/abcdecoder-contract')
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    tasks, requests, cancelled, closed, errors = {}, [], [], [], []
+    requests, cancelled, closed, errors, api_requests = [], [], [], [], []
     changed = False
-    serial = 0
     method = dict(id='100', name='render', class_name='record/One', offset=100, kind='method', no_code=False)
     full_source = 'const __temporary = 42;\nexport const actual = 42;'
     simplified_source = 'export const actual = 42;'
@@ -24,8 +101,10 @@ def main():
     entries[0]['name'] = 'ets/modules.abc'
     entries[1]['name'] = 'resources.index'
     entries[2]['name'] = 'ets/modules.abc'  # duplicate ZIP path must preserve entry identity
+
     def listing(items):
         return dict(items=items, total=len(items))
+
     def result(request):
         op = request['operation']
         if op == 'open':
@@ -87,56 +166,62 @@ def main():
         if op == 'resource':
             return dict(id=request['resource'],name='greeting' if request['resource']==1 else 'missing',type='string' if request['resource']==1 else 'media',variants=[dict(qualifier=q,value='こんにちは' if q=='ja_JP' else 'value',raw=[1],range={'start':1,'end':2},media=None if request['resource']==1 else {'status':'not_found','path':'missing.png','entry':None}) for q in (['base','ja_JP','es_ES','density=320'] if request['resource']==1 else ['base'])])
         raise AssertionError(op)
-    def route(route):
-        nonlocal serial
-        req=route.request
-        path=req.url.split('/api',1)[1]
-        if path=='/dialog':
-            route.fulfill(json={'path':None}); return
-        if path=='/tasks' and req.method=='POST':
-            serial+=1
-            body=req.post_data_json
-            tasks[str(serial)]=body
-            requests.append(body)
-            route.fulfill(status=202,json={'id':str(serial)}); return
-        task_id=path.rsplit('/',1)[-1]
-        body=tasks[task_id]
-        if req.method=='DELETE':
-            cancelled.append(task_id)
-            route.fulfill(json={});return
-        if changed and body.get('session','').endswith('.hap'):
-            route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'source_changed','message':'source updated'}});return
-        if body['operation']=='open' and body['path']=='/bad.abc':
-            route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'unsupported_version','message':'unsupported version 99'}});return
-        if body['operation']=='module_calls' and body['record']=='record/Record1':
-            route.fulfill(json={'id':task_id,'status':'failed','error':{'code':'unsupported','message':'unsupported_capture: contract failure'}});return
-        if body['operation']=='search' and body['query']=='slow':
-            route.fulfill(json={'id':task_id,'status':'running','progress':{'scanned':10,'total':202}});return
-        route.fulfill(json={'id':task_id,'status':'complete','result':result(body)})
+
+    def invoke_mock(task_id, request_json):
+        body = json.loads(request_json)
+        requests.append(body)
+        op = body['operation']
+        if changed and str(body.get('session', '')).endswith('.hap'):
+            return dict(ok=False, code='source_changed', message='source updated')
+        if op == 'open' and body['path'] == '/bad.abc':
+            return dict(ok=False, code='unsupported_version', message='unsupported version 99')
+        if op == 'module_calls' and body.get('record') == 'record/Record1':
+            return dict(ok=False, code='unsupported', message='unsupported_capture: contract failure')
+        if op == 'search' and body.get('query') == 'slow':
+            return dict(pending=True, progress={'scanned': 10, 'total': 202})
+        value = result(body)
+        return json.loads(json.dumps(dict(ok=True, result=value), ensure_ascii=False))
+
+    def cancel_mock(task_id):
+        cancelled.append(task_id)
+
+    init_script = INIT_TEMPLATE.replace('__METHOD_MAP__', json.dumps(METHOD_MAP))
+
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
         ctx=browser.new_context(viewport={'width':1440,'height':1000},permissions=['clipboard-read','clipboard-write'])
-        ctx.route(re.compile(re.escape(args.url.rstrip('/')) + r'/api/'),route)
+        ctx.expose_function('__abcdeMockInvoke', invoke_mock)
+        ctx.expose_function('__abcdeMockCancel', cancel_mock)
+        ctx.add_init_script(init_script)
         view=ctx.new_page()
+        view.on('request', lambda req: api_requests.append(req.url) if '/api/' in req.url else None)
         pane=view.locator('.tab-pane:visible')
         view.on('pageerror',lambda error:errors.append(str(error)))
         def button(name):return view.get_by_role('button',name=name,exact=True)
         def tab(name):return view.get_by_role('tab',name=name,exact=True)
-        def open_path(path):
-            button('首页').click();button('打开文件').click();view.get_by_role('textbox',name='文件路径').fill(path);button('打开路径').click()
+        def open_local(name):
+            button('首页').click();button('打开文件').click()
+            view.locator('input[type="file"][aria-label="本地文件"]').set_input_files(
+                {'name': name, 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'}
+            )
+            button('打开本地文件').click()
         try:
             view.goto(args.url)
             expect(button('打开文件')).to_be_visible()
+            # Bootstrap must have reused the pre-injected mock instance without replacing it.
+            assert view.evaluate('window._abcde === window.__injectedMock && window._abcde.__isContractMock === true')
             expect(view.locator('.app-header,.activity-rail,.navigator,.app-status')).to_have_count(0)
-            button('打开文件').click();button('系统文件选择').click()
+            button('打开文件').click()
             expect(view.get_by_role('dialog')).to_be_visible()
-            expect(view.get_by_role('textbox',name='文件路径')).to_have_value('')
+            expect(view.locator('input[type="file"][aria-label="本地文件"]')).to_be_visible()
+            expect(view.get_by_role('textbox',name='文件路径')).to_have_count(0)
+            expect(button('系统文件选择')).to_have_count(0)
             assert not requests
             view.keyboard.press('Escape')
-            open_path('/bad.abc')
+            open_local('bad.abc')
             expect(view.get_by_role('alert')).to_contain_text('unsupported_version')
             view.keyboard.press('Escape')
-            open_path('/package.hap')
+            open_local('package.hap')
             expect(view.get_by_role('tree',name='HAP 包文件')).to_be_visible()
             expect(view.get_by_text(re.compile(r'101 / 101 个文件'))).to_be_visible()
             view.get_by_role('treeitem',name='assets',exact=True).click()
@@ -281,8 +366,14 @@ def main():
             changed=True
             tab('结构信息').click();pane.locator('.table-link').filter(has_text='render').click();expect(view.get_by_text('文件已经发生变化',exact=True)).to_be_visible();expect(pane.locator('.monaco-editor')).to_have_count(0)
             changed=False
-            button('重新打开文件').click();expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
-            open_path('/one.abc');open_path('/two.index')
+            button('重新打开文件').click()
+            expect(view.get_by_role('dialog')).to_be_visible()
+            view.locator('input[type="file"][aria-label="本地文件"]').set_input_files(
+                {'name': 'package.hap', 'mimeType': 'application/octet-stream', 'buffer': b'mock file bytes'}
+            )
+            button('打开本地文件').click()
+            expect(view.get_by_role('navigation',name='HAP 包文件')).to_be_visible()
+            open_local('one.abc');open_local('two.index')
             expect(view.locator('.document-tab')).to_have_count(2)
             tab('one.abc').click();expect(pane.get_by_role('tree',name='ABC 模块树')).to_be_visible()
             tab('resources.index').click();expect(pane.get_by_role('grid')).to_be_visible()
@@ -294,8 +385,9 @@ def main():
             button('关闭标签 one.abc').click();expect(button('打开文件')).to_be_visible()
             button('设置').click();button('浅色').click();view.get_by_role('slider',name='代码字号').fill('16');button('完成').click();view.reload();expect(button('打开文件')).to_be_visible();expect(view.locator('html')).to_have_attribute('data-theme','light');button('设置').click();expect(view.get_by_role('slider',name='代码字号')).to_have_value('16')
             assert not errors,errors
+            assert not api_requests,api_requests
             assert len(closed)>=3,closed
-            report={'passed':True,'scope':'Mock HTTP contract regression; does not establish Rust parsing correctness or native chooser acceptance.','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','native chooser cancellation and unsupported-version error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','sendable structure and method navigation','on-demand import calls, filter, cache, disassembly offset navigation and errors','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
+            report={'passed':True,'scope':'Mock window._abcde UI contract regression; does not establish WASM parsing correctness (covered by check_wasm_frontend.py).','requests':len(requests),'cancelled':len(cancelled),'closed':len(closed),'browser_errors':errors,'checks':['Compose layout and 28px tab strip','external pre-injected window._abcde reused; browser file picker open and invalid file error','HAP duplicate entry identities and complete virtual tree','ABC modules complete virtual tree and default source','full/simplified source and clipboard switch without refetch; per-tab mode persists across structure and document tabs','unavailable simplification is disabled and separate diagnostic retains full source and recovered status','read-only Monaco, view switching, No Code, null source diagnostic','sendable structure and method navigation','on-demand import calls, filter, cache, disassembly offset navigation and errors','checksum explicit request','search empty/cancel/progress','global resource type filter and dynamic qualifiers','source_changed clears editors and requires reopen','tab switch and ABC section switch keep per-tab remote data without refetch','standalone cleanup and persisted preferences']}
             (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
             print(json.dumps(report,ensure_ascii=False,indent=2))
         except Exception:

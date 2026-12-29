@@ -4,31 +4,22 @@
 
 ```sh
 cargo build --locked --manifest-path rust/Cargo.toml -p abcde-core --target wasm32-unknown-unknown
-cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example source_probe -- /path/to/sample.abc
-cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example source_probe -- /path/to/sample.hap
-cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example dialog_probe
 ```
-
-`source_probe` 输出读取次数、字节量和耗时，不输出私有模块源码。`dialog_probe` 从主线程打开原生文件选择框，后台请求线程收到选择/取消结果后输出 JSON。 macOS 主线程在对话框结束后继续处理 AppKit 事件，避免取消后的窗口清理停住；`cargo run --manifest-path rust/Cargo.toml -p abcdecoder-server --example dialog_event_loop_probe` 验证空闲期间原生主队列和退出仍可响应。自动化尚未验证实际选择操作，编译通过不等于该项验收通过。
 
 Rust workspace，当前版本 0.11.0。直接读取 ABC 或 HAP 中的 ABC，将支持的方法体和 ESM 初始化恢复为 JavaScript；现有 Kotlin 工程无需改动，也不需要 Gradle。
 
-当前拆分为 `core`（lib 名仍为 `abcde`）、`cli`（可执行文件仍为 `abcde`）和 `server-app`。`core` 接受不强制 Send/Sync 的 `ByteSource`，包含 HAP、旧布局及 RestoolV2 资源索引与 ABC/Oxc 纯逻辑，已通过完整 WASM 编译。CLI 默认构建命令保持不变。
+当前 workspace 只包含四个 crate：`core`（lib 名 `abcde`）、`session`（`abcde-session`，宿主无关会话与查询 JSON 操作，供 WASM 宿主使用）、`wasm-app`（`abcde-wasm`，`cdylib` WASM 桥，暴露 JSON 调用 C ABI 与 `wasm_media` 原始媒体字节直出接口）和 `cli`（`abcde-cli`，唯一二进制 `abcde`，纯命令行工具）。本地 HTTP 服务（`serve`）已移除，前端与 CLI 完全分离：CLI 编译不依赖 Node，也不需要 `web/dist`；Web 前端是纯静态 WASM 项目，通过 `abcdecoder` npm SDK 包运行 `abcde-wasm`（见根目录 README 与 `packages/abcdecoder/README.md`）。
 
-Web 已接入实际 Rust 服务：服务端路径打开 HAP/ABC/index，浏览目录、配置、证书、模块、方法和资源；只读 Monaco 展示恢复源码、反汇编和 Debug 信息。保持已确认的 Compose 标签页与页面内导航，不增加全局顶栏/侧栏。恢复失败显示真实诊断，完整源码和方法片段不混算。`check_code_sign` 仍明确未实现。
+`core` 接受不强制 Send/Sync 的 `ByteSource`，包含 HAP、旧布局及 RestoolV2 资源索引与 ABC/Oxc 纯逻辑，已通过完整 WASM 编译。`session` 与 `wasm-app` 同样可编译到 `wasm32-unknown-unknown`（不依赖 WASI）。
 
-在仓库根目录构建并启动：
+CLI 参数由 `clap` derive 统一声明（代码在 `rust/cli/src/args.rs` 与按域拆分的 `rust/cli/src/commands/`），全部 10 个子命令（`inspect`、`disasm`、`decompile`、`method-ir`、`module-ir`、`module`、`scan`、`scan-modules`、`index-contexts`、`context-ir`）的输入文件均为位置参数 `<input>`。完整参数说明运行 `rust/target/release/abcde --help` 或 `rust/target/release/abcde <子命令> --help`：
 
 ```sh
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
-cargo build --locked --release --manifest-path rust/Cargo.toml -p abcdecoder-server
-rust/target/release/abcdecoder
+cargo build --release --locked --manifest-path rust/Cargo.toml -p abcde-cli
+rust/target/release/abcde --help
 ```
 
-浏览器访问 `http://127.0.0.1:16566/`。程序内嵌前端资源，运行时无需 Node/JVM；端口占用时退出报错。开发方式见 [web/README.md](../web/README.md)。原生文件选择框已接线，但实际选择/取消的 macOS 人工验收仍待完成；可直接使用路径打开。
-
-服务以一个后台线程持有纯 core 对象，队列上限 16、保留 128 个完成任务；源文件变化使缓存结果失效。压缩 HAP 条目按需流式落临时文件，关闭或取消回收，崩溃遗留文件在下次解压时按所有者标记与锁清理。取消是协作式的：解析/反编译/解压需等当前 core 调用返回，搜索逐方法检查，checksum 逐次读取检查。 字符串搜索对无法解码的方法/引用保留有界诊断并明确标注结果不完整，继续返回可读取的匹配项；不将无效 UTF-16 静默替换成源码。
+会话查询 JSON 接口（`session`/`wasm-app`）与 CLI 共享同一核心恢复引擎；字符串搜索对无法解码的方法/引用保留有界诊断并明确标注结果不完整，继续返回可读取的匹配项；不将无效 UTF-16 静默替换成源码。`check_code_sign` 仍明确未实现。
 
 RestoolV2 当前明确支持 `6.1.0.003`，其他 V2 版本明确拒绝。V2 元数据索引采用 128 MiB 保守分配预算，单项及变体/name 查询采用 64 MiB 结果预算；超限返回明确错误。它与 Kotlin 旧布局使用不同解码器，名称和值按范围读取；真实样本全部 17,613 个 ID、203,249 个变体与独立布局读取程序逐项摘要一致。新增 ABC 结构查询位于 `core/src/browse/`，包括 header/index/foreign、注解/proto、literal/debug/LNP、反汇编展示、范围遍历和流式 Adler-32 校验。接口与验证边界见 API 对齐清单。
 
@@ -77,7 +68,7 @@ rust/target/release/abcde decompile sample.hap --entry ets/modules.abc \
   --method 0x39bb79 --out method.mjs --ir method-with-imports.ir.json
 
 # 单方法保留 import lazy，输出 ArkTS 片段
-rust/target/release/abcde decompile rust/server-app/tests/fixtures/lazy-import.abc \
+rust/target/release/abcde decompile rust/cli/tests/fixtures/lazy-import.abc \
   --method 0x130 --format arkts --view simplified --out change.ts
 rust/target/release/abcde scan sample.hap --format arkts --out /tmp/ark-method-report
 
