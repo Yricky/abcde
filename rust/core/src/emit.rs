@@ -195,6 +195,7 @@ fn emit_module_style(
         "module_request_phase_count_mismatch"
     );
     let mut imports_by_request = std::collections::BTreeMap::<u32, Vec<&ir::Import>>::new();
+    let mut lazy_bindings = std::collections::BTreeMap::new();
     for import in imports {
         ensure!(
             metadata.request_phase(import.module_request_index)? == import.phase,
@@ -205,6 +206,14 @@ fn emit_module_style(
                 == import.source,
             "module_import_source_mismatch"
         );
+        if !metadata.indirect_exports.is_empty()
+            && import.phase == crate::metadata::RequestPhase::Lazy
+            && let Some(name) = import.imported.as_deref()
+        {
+            lazy_bindings
+                .entry((import.module_request_index, name))
+                .or_insert(import);
+        }
         imports_by_request
             .entry(import.module_request_index)
             .or_default()
@@ -281,22 +290,37 @@ fn emit_module_style(
         );
     }
     for export in &metadata.indirect_exports {
-        ensure!(
-            metadata.request_phase(u32::from(export.module_request_index))?
-                == crate::metadata::RequestPhase::Eager,
-            "unsupported_lazy_indirect_export"
-        );
+        let request = u32::from(export.module_request_index);
+        // A direct export-from creates an eager request in es2abc. Export
+        // the original lazy binding locally so the compiler records its
+        // indirect export without performing a read or changing its phase.
+        let (local, source) =
+            if metadata.request_phase(request)? == crate::metadata::RequestPhase::Lazy {
+                let binding = lazy_bindings
+                    .get(&(request, export.import_name.as_str()))
+                    .context("unsupported_lazy_indirect_export: missing matching live binding")?;
+                ensure!(
+                    binding.source == export.module_request.as_ref(),
+                    "unsupported_lazy_indirect_export: mismatched request"
+                );
+                (emitter.local_name(&binding.local), None)
+            } else {
+                (
+                    export.import_name.as_str(),
+                    Some(a.string_literal(SPAN, a.str(&export.module_request), None)),
+                )
+            };
         statements.push(
             a.module_declaration_export_named_declaration(
                 SPAN,
                 None,
                 a.vec1(a.export_specifier(
                     SPAN,
-                    emitter.export_name(&export.import_name),
+                    emitter.export_name(local),
                     emitter.export_name(&export.export_name),
                     ImportOrExportKind::Value,
                 )),
-                Some(a.string_literal(SPAN, a.str(&export.module_request), None)),
+                source,
                 ImportOrExportKind::Value,
                 NONE,
             )

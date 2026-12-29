@@ -554,10 +554,10 @@ fn check_shared_request(abc: &Abc, metadata: &ModuleRecord, target: &str, id: us
     ensure!(
         entry.function_kind() == 1
             && entry.code.as_ref().is_some_and(|c| c.num_args == 3)
-            && !metadata
-                .indirect_exports
-                .iter()
-                .any(|e| at(e.module_request_index))
+            // A lazy re-export has already been matched to an import.
+            // Verify that import against the target's local binding below.
+            && (metadata.request_phase(id as u32)? == RequestPhase::Lazy
+                || !metadata.indirect_exports.iter().any(|e| at(e.module_request_index)))
             && !metadata
                 .star_exports
                 .iter()
@@ -648,11 +648,23 @@ fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result
             "unsupported_lazy_namespace_import"
         );
     }
-    for entry in &metadata.indirect_exports {
-        ensure!(
-            metadata.request_phase(u32::from(entry.module_request_index))? == RequestPhase::Eager,
-            "unsupported_lazy_indirect_export"
-        );
+    if !metadata.indirect_exports.is_empty() && metadata.has_lazy_requests() {
+        // A lazy indirect entry must be backed by a real named import of
+        // the same phase-specific request. A URL alone is insufficient.
+        let named = metadata
+            .imports
+            .iter()
+            .filter(|i| !i.namespace)
+            .map(|i| (i.module_request_index, i.import_name.as_str()))
+            .collect::<BTreeSet<_>>();
+        for entry in &metadata.indirect_exports {
+            ensure!(
+                metadata.request_phase(u32::from(entry.module_request_index))?
+                    == RequestPhase::Eager
+                    || named.contains(&(entry.module_request_index, entry.import_name.as_str())),
+                "unsupported_lazy_indirect_export: missing matching live binding"
+            );
+        }
     }
     for entry in &metadata.star_exports {
         ensure!(

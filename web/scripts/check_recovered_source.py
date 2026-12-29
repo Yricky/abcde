@@ -160,6 +160,7 @@ def check(directory):
                 ("sendable-defaults", "sendable_defaults", "static async total(arg0 = void 0, ...arg1)", "arkts"),
                 ("sendable-self", "sendable_self", "return new Holder()", "arkts"),
                 ("sendable-static", "sendable_static", "static first: number = -12;", "arkts"),
+                ("lazy-reexport", "lazy_reexport", "export { value as current };", "arkts"),
                 ("shared-module", "entry", 'from "&ledger&1"', "arkts"),
                 ("shared-module", "shared", '"use shared";', "arkts"),
             ]:
