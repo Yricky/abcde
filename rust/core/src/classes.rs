@@ -168,6 +168,7 @@ pub(crate) struct Recovery {
     pub overrides: std::collections::BTreeMap<u32, Vec<crate::ir::Statement>>,
     pub captured_receiver: Option<(u32, u32)>,
     pub home_receiver: Option<(u32, u32)>,
+    pub deferred_arrows: std::collections::BTreeSet<u32>,
 }
 
 /// Only a single immutable entry-frame store can establish this fact.
@@ -222,6 +223,84 @@ fn method_receiver_slot(
         }
     }
     Some((frame.offset, u32::try_from(slot).ok()?))
+}
+
+/// The defining constructor must actually pass the arrow to super.
+/// Follow only local aliases and loads up to that call, with no alternate
+/// entry. Once super succeeds, the captured slot must be published before
+/// another user operation can reenter the callback.
+fn super_argument(
+    ins: &[Instruction],
+    start: usize,
+    locals: i64,
+    slot: i64,
+    entries: &std::collections::BTreeSet<u32>,
+) -> Result<bool> {
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut in_acc = true;
+    for (index, i) in ins.iter().enumerate().skip(start + 1).take(64) {
+        if entries.contains(&i.offset) {
+            return Ok(false);
+        }
+        match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+            "lda" => in_acc = aliases.contains(&i.operand(0)?),
+            "ldlexvar" => in_acc = false,
+            "mov" | "sta" => {
+                let dest = i.operand(0)?;
+                if !(0..locals).contains(&dest) {
+                    return Ok(false);
+                }
+                let source = if i.name == "sta" {
+                    in_acc
+                } else {
+                    aliases.contains(&i.operand(1)?)
+                };
+                if source {
+                    aliases.insert(dest);
+                } else {
+                    aliases.remove(&dest);
+                }
+            }
+            "supercallthisrange" => {
+                let base = i.operands.last().context("super range base")?.value;
+                let count = i.operand(usize::from(!i.name.starts_with("wide.")))?;
+                if !aliases
+                    .iter()
+                    .any(|&r| r >= base && r < base.saturating_add(count))
+                {
+                    return Ok(false);
+                }
+                let Some([save, _, _, reload, rest @ ..]) = ins.get(index + 1..) else {
+                    return Ok(false);
+                };
+                if save.name != "sta"
+                    || reload.name != "lda"
+                    || reload.operand(0)? != save.operand(0)?
+                {
+                    return Ok(false);
+                }
+                let mut end = index + 5;
+                if let [store, load, ..] = rest
+                    && store.name == "sta"
+                    && load.name == "lda"
+                    && store.operand(0)? == load.operand(0)?
+                    && (0..locals).contains(&store.operand(0)?)
+                {
+                    end += 2;
+                }
+                return Ok(ins.get(end).is_some_and(|i| {
+                    i.name == "stlexvar"
+                        && i.operand(0).ok() == Some(0)
+                        && i.operand(1).ok() == Some(slot)
+                }) && !ins[index + 1..=end]
+                    .iter()
+                    .any(|i| entries.contains(&i.offset)));
+            }
+            "nop" => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// After eliding the mode-1 guard the accumulator still contains the
@@ -298,6 +377,7 @@ pub(crate) fn recover(
         overrides: BTreeMap::new(),
         captured_receiver: None,
         home_receiver: None,
+        deferred_arrows: BTreeSet::new(),
     };
     let derived = role == Role::DerivedConstructor;
     ensure!(
@@ -397,6 +477,7 @@ pub(crate) fn recover(
         outer_receivers.clear();
     }
     let inherited_home = inherited_home.filter(|_| stable_depth);
+    let deferred_home = matches!(role, Role::HomeArrow(owner) if capture.deferred_home(owner));
     let mut receiver_slot = Value::This(0);
     let mut acc = Value::Unknown;
     let mut epoch = if derived { 0 } else { 1 };
@@ -534,7 +615,8 @@ pub(crate) fn recover(
                 acc = Value::Unknown;
             }
             if derived
-                && captured_slot.is_some()
+                && let Some(slot) = captured_slot
+                && !matches!(receiver_slot, Value::This(1..))
                 && (object_sites.contains(&i.offset)
                     || matches!(
                         name,
@@ -542,9 +624,21 @@ pub(crate) fn recover(
                     ))
             {
                 ensure!(
-                    matches!(receiver_slot, Value::This(1..)),
+                    epoch == 0
+                        && name == "definefunc"
+                        && abc
+                            .method(reference(abc, method, i, OperandKind::MethodId)?)
+                            .is_some_and(|m| matches!(m.function_kind(), 2 | 6))
+                        && super_argument(
+                            instructions,
+                            index,
+                            i64::from(code.num_vregs),
+                            slot,
+                            &starts
+                        )?,
                     "unsupported_super_protocol: closure captures uninitialized receiver"
                 );
+                result.deferred_arrows.insert(i.offset);
             }
             if derived
                 && acc == Value::This(0)
@@ -764,9 +858,49 @@ pub(crate) fn recover(
                             && i.operand(1).ok() == Some(slot)
                     }) =>
                 {
+                    if deferred_home {
+                        // An arrow created before super captures the native
+                        // binding. Reading it now throws until super returns.
+                        // Cross no effect, branch entry, or observing catch.
+                        let mut after = index + 1;
+                        while after < block.instructions.end
+                            && matches!(instructions[after].name.as_str(), "nop" | "sta")
+                        {
+                            let copy = &instructions[after];
+                            ensure!(
+                                copy.name == "nop"
+                                    || (0..i64::from(code.num_vregs)).contains(&copy.operand(0)?),
+                                "unsupported_super_protocol: receiver copied to an argument"
+                            );
+                            after += 1;
+                        }
+                        ensure!(
+                            after < block.instructions.end
+                                && instructions[after].name == "throw.ifsupernotcorrectcall"
+                                && instructions[after].operand(0)? == 0
+                                && !graph
+                                    .throw_sites
+                                    .iter()
+                                    .any(|site| site.origin_pc == instructions[after].offset
+                                        && site.target != crate::exception::Dispatch::Propagate),
+                            "unsupported_super_protocol: deferred receiver requires an immediate mode-0 guard"
+                        );
+                        result.overrides.insert(
+                            i.offset,
+                            vec![Statement::at(
+                                i.offset,
+                                Stmt::Assign {
+                                    target: Expr::name("__abc_acc"),
+                                    value: Expr::This,
+                                },
+                            )],
+                        );
+                        result.instructions[index].name = "ldthis".into();
+                        result.instructions[index].operands.clear();
+                    }
                     acc = Value::HomeThis {
-                        initialized: inherited_home
-                            .is_some_and(|home| outer_receivers.contains(&home)),
+                        initialized: deferred_home
+                            || inherited_home.is_some_and(|home| outer_receivers.contains(&home)),
                     }
                 }
                 "ldlexvar"

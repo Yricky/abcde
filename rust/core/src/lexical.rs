@@ -130,6 +130,17 @@ impl Capture {
             })
     }
 
+    /// Early arrow arguments retain the original uninitialized slot.
+    /// Reading it requires a native receiver check in the arrow body.
+    pub(crate) fn deferred_home(&self, owner: u32) -> bool {
+        self.frames.iter().any(|frame| {
+            frame.owner == owner
+                && frame
+                    .home_slot
+                    .is_some_and(|slot| frame.slots.get(&slot).copied().unwrap_or(HOLE) == HOLE)
+        })
+    }
+
     /// A receiver certificate is stronger than initialization: undefined is an
     /// ordinary initialized value but still fails Ark's receiver guard.
     pub(crate) fn proven_receiver_slots(&self) -> BTreeSet<(i64, i64)> {
@@ -446,16 +457,28 @@ impl Recovery {
         owner: u32,
         derived: Option<(u32, u32)>,
         ordinary: Option<(u32, u32)>,
+        deferred: &BTreeSet<u32>,
     ) -> Result<()> {
         let Some((site, slot)) = derived.or(ordinary) else {
             return Ok(());
         };
-        for capture in self.captures.values_mut() {
+        for (pc, capture) in &mut self.captures {
             let frame = capture
                 .frames
                 .iter_mut()
                 .find(|f| f.owner == owner && f.site == site)
                 .context("unsupported_super_protocol: missing captured receiver environment")?;
+            if deferred.contains(pc) {
+                ensure!(
+                    derived.is_some()
+                        && slot < frame.size
+                        && frame.slots.get(&slot).copied().unwrap_or(HOLE) == HOLE,
+                    "unsupported_super_protocol: invalid deferred receiver"
+                );
+                frame.home_slot = Some(slot);
+                frame.before_call.remove(&slot);
+                continue;
+            }
             ensure!(
                 frame.slots.get(&slot) == Some(&VALUE),
                 "unsupported_super_protocol: captured receiver is not initialized"

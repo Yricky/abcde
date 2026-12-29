@@ -383,6 +383,7 @@ fn lower_inner(
         method.offset,
         class_recovery.captured_receiver,
         class_recovery.home_receiver,
+        &class_recovery.deferred_arrows,
     )?;
     let (mut bindings, mut object_methods) = recovered_bindings?;
     let spreads = spread::recover(abc, method, instructions, &layout, role, &bindings)?;
