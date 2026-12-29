@@ -267,6 +267,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         );
     }
     let copies = carrier_proof.removed;
+    let mut resume_reads = carrier_proof.resume_reads;
     ensure!(
         layout
             .regions
@@ -324,12 +325,14 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         let continuation = crate::cfg::jump_target(tail[10])?;
         let result = tail[4].operand(0)?;
         let mode = tail[7].operand(0)?;
+        let active = i.operand(0)?;
+        let reads = [0, 1, 2, 5].map(|j| tail[j]);
         ensure!(
-            [0, 1, 2, 5]
-                .iter()
-                .all(|&j| tail[j].operand(0).ok() == Some(carrier))
-                && result != carrier
-                && mode != carrier
+            reads.iter().all(|op| op.operand(0).ok()==Some(active))
+                && (if reject_carrier==carrier {active==carrier}
+                    else { reads.iter().all(|op|resume_reads.remove(&op.offset)) })
+                && result != active
+                && mode != active
                 && result != mode
                 // A fulfilled result is an ordinary committed store. O2
                 // can reuse a dead parameter, while implicit arguments
@@ -359,7 +362,7 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
                 index,
                 span,
                 &copies,
-                [carrier, result, mode],
+                [active, result, mode],
                 code,
             )?;
         }
@@ -441,6 +444,10 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
             resume_edges.push((branch.offset, continuation));
         }
     }
+    ensure!(
+        resume_reads.is_empty(),
+        "async carrier read outside a verified await"
+    );
     let mut resolves = Vec::new();
     let mut paired_returns = std::collections::BTreeSet::new();
     for (index, i) in body

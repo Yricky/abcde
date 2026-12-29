@@ -39,6 +39,8 @@ pub(super) struct Proof {
     pub removed: BTreeSet<u32>,
     pub ordinary: BTreeSet<u32>,
     pub resolves: BTreeSet<u32>,
+    /// These private reads still need the complete await sequence proof.
+    pub resume_reads: BTreeSet<u32>,
 }
 
 pub(super) fn copies(
@@ -121,32 +123,28 @@ pub(super) fn copies(
             );
             proof.resolves.insert(i.offset);
         } else {
-            // Raw use of the primary carrier is checked by the await and
-            // resolve recognizers. No spill slot is a public operand.
+            // The optimizer may resume via a local copy in a handler,
+            // after the original carrier slot has been reused. Collect
+            // exact private reads and require the protocol verifier to
+            // consume all of them, including both reloads in every await.
+            let mut private_read = false;
             for &r in &state.possible {
-                if r != carrier {
+                if reads_register(i, r, limit)? {
                     ensure!(
-                        !reads_register(i, r, limit)?,
+                        matches!(
+                            i.name.as_str(),
+                            "asyncfunctionawaituncaught" | "suspendgenerator" | "lda"
+                        ) && state.definite.contains(&r)
+                            && i.operand(0)? == r,
                         "pc 0x{:x}: async carrier spill escapes",
                         i.offset
                     );
+                    private_read = true;
+                    proof.resume_reads.insert(i.offset);
                 }
             }
-            if matches!(
-                i.name.as_str(),
-                "asyncfunctionawaituncaught"
-                    | "suspendgenerator"
-                    | "getresumemode"
-                    | "resumegenerator"
-            ) {
-                ensure!(
-                    state.definite.contains(&carrier),
-                    "pc 0x{:x}: missing primary carrier",
-                    i.offset
-                );
-            }
             ensure!(
-                !reads_register(i, reject, limit)? && !writes_register(i, reject),
+                (private_read || !reads_register(i, reject, limit)?) && !writes_register(i, reject),
                 "pc 0x{:x}: async carrier clobber or exposure",
                 i.offset
             );

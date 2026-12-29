@@ -7,8 +7,32 @@ const O2: &[u8] = include_bytes!("fixtures/async-alias/o2.abc");
 #[test]
 fn outer_reject_copy_preserves_promise_and_inner_dispatch() {
     let isa = Isa::load().unwrap();
-    for (bytes, copies) in [(O0, 0), (O2, 3)] {
-        let abc = Abc::parse(bytes.to_vec()).unwrap();
+    for (bytes, copies, via_alias) in [(O0, 0, false), (O2, 3, false), (O2, 3, true)] {
+        let mut abc = Abc::parse(bytes.to_vec()).unwrap();
+        if via_alias {
+            let code = abc
+                .methods
+                .iter_mut()
+                .find(|m| m.function_kind() == 4)
+                .unwrap()
+                .code
+                .as_mut()
+                .unwrap();
+            let mut bytes = code.bytes.read().unwrap();
+            // The final await and its result use v1 and v0 respectively.
+            // The original v0 carrier is no longer live after suspension.
+            for pc in [0x81, 0x83, 0x85, 0x8a, 0x9e] {
+                assert_eq!(bytes[pc + 1], 0);
+                bytes[pc + 1] = 1;
+            }
+            for pc in [0x88, 0x98, 0x9c] {
+                assert_eq!(bytes[pc + 1], 4);
+                bytes[pc + 1] = 0;
+            }
+            // Refresh reject from its own snapshot, not from the result.
+            bytes[0x97] = 0x11;
+            code.bytes = bytes.into();
+        }
         let m = module::decompile(&abc, "&alias&1", &isa).unwrap();
         let origin = &m.lowered.async_origins[0];
         assert_eq!(origin.reject_carrier_copies.len(), copies);
@@ -103,4 +127,31 @@ fn reject_copy_must_dominate_all_throws_and_stay_isolated() {
     let mut ops = code.clone();
     ops[copies[2] - 1].operands[0].value = 6;
     run(&ops);
+}
+
+#[test]
+fn private_await_aliases_require_provenance_and_exclusive_protocol_use() {
+    let isa = Isa::load().unwrap();
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let method = abc.methods.iter().find(|m| m.function_kind() == 4).unwrap();
+    let code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+    let via = |register: i64| {
+        let mut ops = code.clone();
+        for i in &mut ops {
+            if [0x81, 0x83, 0x85, 0x8a].contains(&i.offset) {
+                i.operands[0].value = register;
+            }
+        }
+        ops
+    };
+    async_recovery::recover(method, &via(1)).unwrap();
+    assert!(async_recovery::recover(method, &via(6)).is_err());
+    for (pc, reg) in [(0x83, 0), (0x8a, 0), (0x9c, 1), (0x88, 1)] {
+        let mut bad = via(1);
+        bad.iter_mut().find(|i| i.offset == pc).unwrap().operands[0].value = reg;
+        assert!(
+            async_recovery::recover(method, &bad).is_err(),
+            "accepted {pc:x}"
+        );
+    }
 }
