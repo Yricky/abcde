@@ -610,3 +610,80 @@ async function run(src) {
         }
     }
 }
+
+#[test]
+fn empty_user_catch_has_no_ordinary_or_exceptional_entry() {
+    use abcde::{
+        analysis::Index,
+        module::{self, ModuleFormat},
+    };
+    const O0: &[u8] = include_bytes!("fixtures/empty-user-catch/o0.abc");
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        O0,
+        include_bytes!("fixtures/empty-user-catch/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&empty_user_catch&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        assert_eq!(m.lowered.exception_origins.len(), 1);
+        for src in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script=r#"
+const vm=require('node:vm'),assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SRC);await m.link(()=>assert.fail());await m.evaluate();
+    const {silent,choose}=m.namespace,cause={},result={};
+    const bad=()=>assert.fail();
+    assert.equal(silent(bad,()=>result),result);
+    assert.equal(choose(true,bad,bad,()=>result),result);
+    let calls=0;
+    assert.equal(choose(false,e=>{calls++;assert.equal(e,cause)},()=>{throw cause},()=>result),result);
+    assert.equal(calls,1);
+    assert.throws(()=>silent(bad,()=>{throw cause}),e=>e===cause);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#.replace("$SRC",&serde_json::to_string(&src).unwrap());
+            let out = std::process::Command::new(
+                std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
+            )
+            .args(["--experimental-vm-modules", "-e", &script])
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{src}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let mut abc = Abc::parse(O0.to_vec()).unwrap();
+    let code = abc
+        .methods
+        .iter_mut()
+        .find(|m| m.name.ends_with("#choose"))
+        .unwrap()
+        .code
+        .as_mut()
+        .unwrap();
+    let ins = code.decode(&isa).unwrap();
+    for (at, value) in [
+        (0x15, 0x19 - 0x15),
+        (0x17, 0x19 - 0x17),
+        (0x32, 0x21 - 0x32),
+        (0x19, 255),
+    ] {
+        let mut bad = ins.clone();
+        bad.iter_mut()
+            .find(|i| i.offset == at)
+            .unwrap()
+            .operands
+            .last_mut()
+            .unwrap()
+            .value = value;
+        assert!(ExceptionLayout::new(code, &bad).is_err(), "accepted {at:x}");
+    }
+    code.tries[1].catches[0].handler_pc = 0x19;
+    assert!(ExceptionLayout::new(code, &ins).is_err());
+}

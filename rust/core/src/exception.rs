@@ -103,14 +103,16 @@ impl ExceptionLayout {
                 "unsupported_exception_region: invalid handler boundary"
             );
             if t.length == 0 {
-                // The empty half-open interval can never participate in
-                // dispatch. Require the compiler's isolated rethrow stub;
-                // arbitrary zero-length metadata remains an input error.
-                let stub = isolated_stub(code, instructions, t).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "unsupported_exception_region: invalid protected boundary (empty region)"
-                    )
-                })?;
+                // A zero-length try cannot dispatch. Only isolated
+                // compiler cleanup and skipped user catch bodies qualify.
+                let Some(stub) = isolated_stub(code, instructions, t) else {
+                    cleanups.push(skipped_catch(code, instructions, t).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unsupported_exception_region: invalid protected boundary (empty region)"
+                        )
+                    })?);
+                    continue;
+                };
                 // Preserve the original minimal save/reload form for existing
                 // iteration templates. Extended stubs can mention a stale
                 // carrier alias or pop a frame that has no reachable entry.
@@ -169,6 +171,94 @@ pub struct ExceptionOrigin {
     pub handler: u32,
     pub throw_offsets: Vec<u32>,
     pub proof: String,
+}
+
+/// Some builds retain the user catch of an empty try. Require a
+/// forward jump directly over a single straight-line catch, optionally
+/// ending with a jump to the same continuation. A sibling arm may sit
+/// between that final jump and the target. Never erase the initial
+/// branch or any instruction reachable by another edge.
+fn skipped_catch(
+    code: &Code,
+    ins: &[Instruction],
+    t: &TryRegion,
+) -> Option<std::ops::Range<usize>> {
+    let [handler] = t.catches.as_slice() else {
+        return None;
+    };
+    let skip = ins.binary_search_by_key(&t.start, |i| i.offset).ok()?;
+    let start = skip + 1;
+    let save = ins.get(start)?;
+    if t.length != 0
+        || ins[skip].name != "jmp"
+        || save.offset != handler.handler_pc
+        || save.name != "sta"
+        || !(0..i64::from(code.num_vregs)).contains(&save.operand(0).ok()?)
+    {
+        return None;
+    }
+    let target = jump_target(&ins[skip]).ok()?;
+    let join = ins.binary_search_by_key(&target, |i| i.offset).ok()?;
+    let mut end = start;
+    let mut calls = false;
+    let limit = i64::from(code.num_vregs) + i64::from(code.num_args);
+    for i in ins.get(start..join)? {
+        end += 1;
+        if i.name == "jmp" {
+            if jump_target(i).ok()? != target {
+                return None;
+            }
+            break;
+        }
+        if crate::effects::effect(i) == crate::effects::Effect::Unproven
+            || i.operands.iter().any(|o| {
+                o.kind == crate::isa::OperandKind::Register && !(0..limit).contains(&o.value)
+            })
+        {
+            return None;
+        }
+        match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
+            "callarg0" | "callarg1" | "callargs2" | "callargs3" | "callthis0" | "callthis1"
+            | "callthis2" | "callthis3" => calls = true,
+            "nop"
+            | "lda"
+            | "sta"
+            | "mov"
+            | "ldlexvar"
+            | "ldundefined"
+            | "ldnull"
+            | "ldtrue"
+            | "ldfalse"
+            | "ldai"
+            | "lda.str"
+            | "tryldglobalbyname"
+            | "ldobjbyname"
+            | "ldexternalmodulevar"
+            | "callruntime.ldlazymodulevar"
+            | "throw.undefinedifholewithname"
+            | "add2" => {}
+            _ => return None,
+        }
+    }
+    let dead = save.offset..ins.get(end)?.offset;
+    if !calls
+        || handler.code_size != 0 && handler.handler_pc.checked_add(handler.code_size)? != dead.end
+    {
+        return None;
+    }
+    for i in ins.iter().filter(|i| is_jump(&i.name)) {
+        if dead.contains(&jump_target(i).ok()?) {
+            return None;
+        }
+    }
+    for other in code.tries.iter().filter(|other| !std::ptr::eq(*other, t)) {
+        if other.catches.iter().any(|c| dead.contains(&c.handler_pc))
+            || (other.start < dead.end && other.start.checked_add(other.length)? > dead.start)
+        {
+            return None;
+        }
+    }
+    Some(start..end)
 }
 
 /// A jump skips the compiler's isolated catch-all, which only saves, reloads
