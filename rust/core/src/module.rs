@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Clone, Debug)]
 pub(crate) struct State {
     pub entry: u32,
-    pub slots: BTreeSet<u32>,
+    /// The export layout is immutable and identical at every creation site.
+    pub slots: std::sync::Arc<BTreeSet<u32>>,
     pub initialized: BTreeSet<u32>,
     pub before_call: BTreeMap<u32, u32>,
 }
@@ -219,7 +220,7 @@ pub(crate) fn recover(
             }
             if root && matches!(name, "return" | "returnundefined") {
                 ensure!(
-                    state.definite == incoming.slots,
+                    state.definite == *incoming.slots,
                     "uninitialized_module_export: every normal completion needs all local export slots initialized"
                 );
             }
@@ -626,7 +627,12 @@ fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result
     let instructions = code.decode(isa).context("decode_failed")?;
     let state = State {
         entry: entry.offset,
-        slots: metadata.local_exports.iter().map(|e| e.slot).collect(),
+        slots: metadata
+            .local_exports
+            .iter()
+            .map(|e| e.slot)
+            .collect::<BTreeSet<_>>()
+            .into(),
         initialized: BTreeSet::new(),
         before_call: BTreeMap::new(),
     };
@@ -683,7 +689,7 @@ mod tests {
     fn state() -> State {
         State {
             entry: 1,
-            slots: BTreeSet::from([0]),
+            slots: BTreeSet::from([0]).into(),
             initialized: BTreeSet::new(),
             before_call: BTreeMap::new(),
         }

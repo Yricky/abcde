@@ -46,18 +46,27 @@ impl Graph {
         instructions: &[Instruction],
         layout: &crate::exception::ExceptionLayout,
     ) -> Result<Self> {
-        Self::build_with_effects(instructions, layout, crate::effects::effect)
+        Self::build_with_effects(instructions, layout, crate::effects::effect, true)
     }
     pub(crate) fn build_for_discovery(
         instructions: &[Instruction],
         layout: &crate::exception::ExceptionLayout,
     ) -> Result<Self> {
-        Self::build_with_effects(instructions, layout, crate::effects::discovery_effect)
+        // Discovery can skip fallthrough splits for exceptions that leave
+        // the frame. Preserve the throw PC, all handler edges and every
+        // branch target without storing a lexical state for each such PC.
+        Self::build_with_effects(
+            instructions,
+            layout,
+            crate::effects::discovery_effect,
+            false,
+        )
     }
     fn build_with_effects(
         instructions: &[Instruction],
         layout: &crate::exception::ExceptionLayout,
         effects: fn(&Instruction) -> crate::effects::Effect,
+        split_propagating: bool,
     ) -> Result<Self> {
         ensure!(!instructions.is_empty(), "empty code");
         let positions: BTreeMap<_, _> = instructions
@@ -96,7 +105,9 @@ impl Graph {
                         origin_pc: i.offset,
                         target,
                     });
-                    if n + 1 < instructions.len() {
+                    if (split_propagating || target != crate::exception::Dispatch::Propagate)
+                        && n + 1 < instructions.len()
+                    {
                         starts.insert(n + 1);
                     }
                 }

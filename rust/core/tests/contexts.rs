@@ -542,6 +542,61 @@ fn recursive_paths_are_bounded_and_report_truncation() {
     );
 }
 #[test]
+fn unhandled_calls_do_not_multiply_captured_state_in_discovery() {
+    // A single local try near the end previously forced a snapshot of
+    // 450+ facts after every call, exhausting the method state budget.
+    let names: Vec<_> = (0..200).map(|n| format!("v{n}")).collect();
+    let slots: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut code = vec![9, 250, 0]; // newlexenv, ldundefined
+    for slot in 0..250 {
+        code.extend([139, 0, slot]);
+    }
+    for slot in 0..200 {
+        code.extend([124, slot]);
+    }
+    for _ in 0..2500 {
+        code.extend([41, 0]);
+    }
+    let start = code.len() as u32;
+    code.extend([41, 0, 51, 0, 1, 0, 0, 101, 101]);
+    let mut entry = root(&code);
+    entry.tries = vec![(start, 2, 0, start + 8, 0)];
+    let (abc, isa, index) = index(
+        &[entry, method("child", 0, 0, &[60, 0, 100])],
+        &exports(&slots),
+    );
+    assert!(!index.truncated);
+    let child = &index.contexts[1];
+    assert_eq!(child.capture.facts()[0].initialized_slots.len(), 250);
+    assert_eq!(child.module_initialized.len(), 200);
+    assert!(index.lower_template(&abc, &isa, &child.id).is_ok());
+}
+
+#[test]
+fn creation_snapshots_share_the_layout_and_keep_independent_initialization() {
+    let names: Vec<_> = (0..250).map(|n| format!("v{n}")).collect();
+    let slots: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut code = vec![51, 0, 1, 0, 0, 0]; // before the first module store
+    for slot in 0..250 {
+        code.extend([124, slot]);
+    }
+    // Retained facts fit the snapshot bound. Copying the layout 2,100
+    // times in addition to the state for each site would exceed it.
+    for i in 0..2100 {
+        code.extend([51, 0, (i % 100 + 1) as u8, 0, 0, 2]);
+    }
+    code.push(101);
+    let mut methods = vec![root(&code)];
+    methods.extend((0..100).map(|_| method("reader", 0, 0, &[125, 0, 100])));
+    let (_, _, index) = index(&methods, &exports(&slots));
+    assert!(!index.truncated);
+    assert_eq!(index.contexts.len(), 2102);
+    assert!(index.contexts[1].module_initialized.is_empty());
+    assert_eq!(index.contexts[2].module_initialized.len(), 250);
+    assert!(index.contexts.iter().all(|c| c.module_state_proven));
+}
+
+#[test]
 fn exception_capture_uses_prethrow_registers_and_accumulator_exception() {
     let mut parent = method(
         "parent",

@@ -117,6 +117,10 @@ pub struct Capture {
     frames: Vec<Frame>,
 }
 impl Capture {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     pub(crate) fn home_receiver(&self, owner: u32) -> Option<(i64, i64)> {
         self.frames
             .iter()
@@ -1239,6 +1243,8 @@ pub struct CaptureEnvironment {
     pub initialized_before_call: BTreeMap<u32, u32>,
 }
 
+pub(crate) const MAX_DISCOVERY_VISITS: usize = 50_000_000;
+
 pub(crate) struct Discovery {
     pub unsafe_module_slots: BTreeSet<u32>,
     pub captures: BTreeMap<u32, (Capture, crate::module::State)>,
@@ -1385,7 +1391,10 @@ pub(crate) fn discover(
         for pos in block.instructions.clone() {
             let i = &instructions[pos];
             *visits += 1;
-            ensure!(*visits <= 50_000_000, "context_instruction_budget");
+            ensure!(
+                *visits <= MAX_DISCOVERY_VISITS,
+                "context_instruction_budget"
+            );
             if let Some(crate::exception::Dispatch::Handler(pc)) = targets.get(&i.offset) {
                 let next = block_at[pc];
                 let mut exceptional = state.clone();
@@ -1431,7 +1440,9 @@ pub(crate) fn discover(
         captures: BTreeMap::new(),
         derived_classes: BTreeSet::new(),
     };
-    let mut snapshot_cost = 0usize;
+    // All children share the same immutable export layout. Their definite
+    // initialization and before-call facts still have separate storage.
+    let mut snapshot_cost = module.slots.len();
     let mut hoist_budget = 1_000_000;
     let mut unsafe_environments = BTreeSet::new();
     let mut unsafe_module_slots = BTreeSet::new();
@@ -1443,7 +1454,10 @@ pub(crate) fn discover(
         for pos in block.instructions.clone() {
             let i = &instructions[pos];
             *visits += 1;
-            ensure!(*visits <= 50_000_000, "context_instruction_budget");
+            ensure!(
+                *visits <= MAX_DISCOVERY_VISITS,
+                "context_instruction_budget"
+            );
             let name = i.name.strip_prefix("wide.").unwrap_or(&i.name);
             if name == "stlexvar" && state.lexical.acc != VALUE {
                 let f = state
@@ -1476,7 +1490,6 @@ pub(crate) fn discover(
                 let child_module = module.child(method.offset, &state.initialized, &stores);
                 snapshot_cost += child_capture.storage_cost()
                     + state.initialized.len()
-                    + module.slots.len()
                     + child_module.before_call.len();
                 if snapshot_cost > 1_000_000 {
                     return Err(crate::budget::memory_budget(

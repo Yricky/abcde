@@ -522,7 +522,8 @@ impl ContextIndex {
                             .local_exports
                             .iter()
                             .map(|e| e.slot)
-                            .collect(),
+                            .collect::<BTreeSet<_>>()
+                            .into(),
                         initialized: BTreeSet::new(),
                         before_call: BTreeMap::new(),
                     },
@@ -573,339 +574,306 @@ impl ContextIndex {
         for (n, e) in self.creations.iter().enumerate() {
             edges.entry(e.owner_method).or_default().push(n);
         }
-        let mut queue: VecDeque<_> = (0..self.contexts.len()).collect();
+        // Cross-record edges never seed child contexts. Finish each root
+        // before charging the next one so rejected captures actually release
+        // storage. Path count, per-method expansion and work remain cumulative.
+        let roots = self.contexts.len();
+        let mut paths = roots;
         let mut counts = BTreeMap::<u32, usize>::new();
         let mut visits = 0;
         let mut capture_cost = 0usize;
-        let mut budget_roots = BTreeSet::new();
-        let mut unsafe_environments = BTreeSet::new();
-        let mut unsafe_modules = BTreeSet::new();
-        while let Some(n) = queue.pop_front() {
-            let parent = self.contexts[n].clone();
-            let mut module = self.modules[&parent.module_entry].clone();
-            module.initialized = parent.module_initialized.iter().copied().collect();
-            module.before_call = parent.module_initialized_before_call.clone();
-            let proof = (|| -> Result<_> {
-                let method = abc.method(parent.method).context("invalid method")?;
-                abc.check_default_call_type(method)?;
-                let code = method.code.as_ref().context("no code")?;
-                ensure!(
-                    code.num_args >= 3
-                        && code
-                            .num_args
-                            .checked_add(code.num_vregs)
-                            .is_some_and(|n| n <= 65536),
-                    "invalid discovery calling convention"
-                );
-                ensure!(
-                    matches!(
-                        parent.role.as_str(),
-                        "module_entry" | "function" | "object_method"
-                    ),
-                    "NEEDS_CONTEXT: class assembly/protocol required for discovery"
-                );
-                ensure!(
-                    if parent.role == "object_method" {
-                        matches!(method.function_kind(), 0 | 4)
-                    } else {
-                        matches!(method.function_kind(), 1 | 2 | 4 | 6 | 7)
-                    },
-                    "NEEDS_CONTEXT: unsupported function protocol"
-                );
-                ensure!(
-                    edges.get(&parent.method).into_iter().flatten().all(|&n| {
-                        let edge = &self.creations[n];
-                        edge.opcode == "definefunc"
-                            || (matches!(
-                                edge.opcode.as_str(),
-                                "defineclasswithbuffer" | "createobjectwithbuffer"
-                            ) && edge.ownership_proven)
-                    }),
-                    "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
-                );
-                let raw = code.decode(isa)?;
-                let concurrent = crate::concurrent::normalize(abc, method, &raw)?;
-                let raw = concurrent
-                    .as_ref()
-                    .map_or(raw.as_slice(), |c| c.instructions.as_slice());
-                let (mut instructions, layout) = match crate::async_recovery::normalize(
-                    method,
-                    raw,
-                    parent.module_entry,
-                    matches!(method.function_kind(), 4 | 7)
-                        && matches!(parent.role.as_str(), "function" | "object_method"),
-                )? {
-                    Some(async_body) => (
-                        std::borrow::Cow::Owned(async_body.instructions),
-                        async_body.layout,
-                    ),
-                    None => {
-                        let checked = crate::exception::ExceptionLayout::checked(code, raw)?;
-                        (checked.instructions, checked.layout)
-                    }
-                };
-                // Only the verified private completion comparison may
-                // consume Hole. Preserve independent discovery for other
-                // iterator shapes where source contraction is unavailable.
-                let mut scopes = BTreeMap::new();
-                let mut verified = None;
-                if instructions.iter().any(|i| i.name == "getiterator")
-                    && instructions.iter().any(|i| {
-                        matches!(
-                            i.name.strip_prefix("wide.").unwrap_or(&i.name),
-                            "ldhole" | "newlexenv" | "newlexenvwithname"
-                        )
-                    })
-                    && let Ok(iterations) = crate::iteration::Iterations::verify(
-                        abc,
-                        method,
-                        code,
-                        &instructions,
-                        &layout,
-                    )
-                {
-                    scopes = iterations.scopes(&instructions, &layout);
-                    iterations.hide_completion_sentinels(instructions.to_mut());
-                    verified = Some(iterations);
+        for root in 0..roots {
+            let first_child = self.contexts.len();
+            let previous_cost = capture_cost;
+            let mut unsafe_root =
+                self.structural_truncated || visits > crate::lexical::MAX_DISCOVERY_VISITS;
+            let mut queue = VecDeque::from([root]);
+            while let Some(n) = queue.pop_front() {
+                if visits > crate::lexical::MAX_DISCOVERY_VISITS {
+                    break;
                 }
-                let completions = crate::completion::Completions::verify(
-                    code,
-                    &instructions,
-                    &layout,
-                    verified.as_ref(),
-                );
-                if !completions.is_empty() {
-                    completions.normalize(instructions.to_mut());
-                }
-                let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
-                let object_sites = edges
-                    .get(&parent.method)
-                    .into_iter()
-                    .flatten()
-                    .map(|&n| &self.creations[n])
-                    .filter(|edge| edge.role == "object_method")
-                    .map(|edge| edge.instruction_offset)
-                    .collect();
-                let renewals =
-                    crate::lexical::Renewals::verify(code, &instructions, &layout, &object_sites);
-                crate::lexical::discover(
-                    method,
-                    &instructions,
-                    crate::lexical::Control {
-                        graph: &graph,
-                        layout: &layout,
-                        scopes: &scopes,
-                        renewals: &renewals,
-                    },
-                    &parent.capture,
-                    &module,
-                    &object_sites,
-                    &mut visits,
-                )
-            })();
-            let proof = match proof {
-                Ok(p) => p,
-                Err(e) => {
-                    let writes = abc
-                        .method(parent.method)
-                        .and_then(|m| m.code.as_ref())
-                        .and_then(|code| code.decode(isa).ok())
-                        .map(|instructions| {
-                            let unknown = edges.get(&parent.method).is_some_and(|e| !e.is_empty())
-                                || instructions.iter().any(|i| {
-                                    crate::effects::discovery_effect(i)
-                                        == crate::effects::Effect::Unproven
-                                });
-                            (
-                                unknown
-                                    || instructions.iter().any(|i| {
-                                        i.name.strip_prefix("wide.").unwrap_or(&i.name)
-                                            == "stlexvar"
-                                    }),
-                                unknown
-                                    || instructions.iter().any(|i| {
-                                        i.name.strip_prefix("wide.").unwrap_or(&i.name)
-                                            == "stmodulevar"
-                                    }),
-                            )
-                        })
-                        .unwrap_or((true, true));
-                    if writes.0 {
-                        unsafe_environments.extend(
-                            parent
-                                .capture
-                                .environments()
-                                .into_iter()
-                                .map(|(owner, site)| (parent.module_entry, owner, site)),
+                let parent = self.contexts[n].clone();
+                let mut module = self.modules[&parent.module_entry].clone();
+                module.initialized = parent.module_initialized.iter().copied().collect();
+                module.before_call = parent.module_initialized_before_call.clone();
+                let proof = self.discover_children(abc, isa, &parent, &module, &edges, &mut visits);
+                let proof = match proof {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let writes = abc
+                            .method(parent.method)
+                            .and_then(|m| m.code.as_ref())
+                            .and_then(|code| code.decode(isa).ok())
+                            .map(|instructions| {
+                                let unknown =
+                                    edges.get(&parent.method).is_some_and(|e| !e.is_empty())
+                                        || instructions.iter().any(|i| {
+                                            crate::effects::discovery_effect(i)
+                                                == crate::effects::Effect::Unproven
+                                        });
+                                (
+                                    unknown
+                                        || instructions.iter().any(|i| {
+                                            i.name.strip_prefix("wide.").unwrap_or(&i.name)
+                                                == "stlexvar"
+                                        }),
+                                    unknown
+                                        || instructions.iter().any(|i| {
+                                            i.name.strip_prefix("wide.").unwrap_or(&i.name)
+                                                == "stmodulevar"
+                                        }),
+                                )
+                            })
+                            .unwrap_or((true, true));
+                        unsafe_root |= (writes.0 && !parent.capture.is_empty())
+                            || (writes.1 && !module.slots.is_empty());
+                        self.diagnostic(
+                            Some(parent.method),
+                            Some(parent.id.clone()),
+                            format!("{e:#}"),
                         );
+                        if crate::budget::is_memory_budget(&e)
+                            || visits > crate::lexical::MAX_DISCOVERY_VISITS
+                        {
+                            self.truncated = true;
+                            unsafe_root = true;
+                        }
+                        continue;
                     }
-                    if writes.1 {
-                        unsafe_modules
-                            .extend(module.slots.iter().map(|&slot| (parent.module_entry, slot)));
+                };
+                unsafe_root |= !proof.unsafe_module_slots.is_empty();
+                for &edge_n in edges.get(&parent.method).into_iter().flatten() {
+                    let edge = &self.creations[edge_n];
+                    let Some((capture, module)) = proof.captures.get(&edge.instruction_offset)
+                    else {
+                        continue;
+                    };
+                    if !edge.valid_local_target
+                        || !(edge.opcode == "definefunc" || edge.ownership_proven)
+                    {
+                        // A reachable foreign/unresolved body can write the same
+                        // environment. Keeping its raw edge is not a no-write proof.
+                        unsafe_root |= !capture.is_empty() || !module.slots.is_empty();
+                        self.diagnostic(
+                            edge.target_method, Some(parent.id.clone()),
+                            "NEEDS_CONTEXT: reachable invalid/cross-record creation has unknown shared writes",
+                        );
+                        continue;
                     }
-                    self.diagnostic(
-                        Some(parent.method),
-                        Some(parent.id.clone()),
-                        format!("{e:#}"),
-                    );
-                    if crate::budget::is_memory_budget(&e) {
+                    let target = edge.target_method.unwrap();
+                    if edge.opcode == "definefunc"
+                        && !abc
+                            .method(target)
+                            .is_some_and(|m| matches!(m.function_kind(), 1 | 2 | 4 | 6 | 7))
+                    {
+                        unsafe_root |= !capture.is_empty() || !module.slots.is_empty();
+                        self.diagnostic(
+                            Some(target),
+                            Some(parent.id.clone()),
+                            "NEEDS_CONTEXT: raw function kind has unproven capture/calling protocol",
+                        );
+                        continue;
+                    }
+                    let cost = capture.storage_cost()
+                        + module.initialized.len()
+                        + module.before_call.len();
+                    if parent.depth >= 16
+                        || capture_cost.saturating_add(cost) > 4_000_000
+                        || paths >= 500_000
+                        || *counts.get(&target).unwrap_or(&0) >= 32
+                    {
                         self.truncated = true;
-                        budget_roots.insert(parent.module_entry);
+                        unsafe_root = true;
+                        self.diagnostic(
+                            Some(parent.method),
+                            Some(parent.id.clone()),
+                            "context_path_budget: depth/total/per-method/capture-memory limit",
+                        );
+                        continue;
                     }
-                    if visits > 50_000_000 {
-                        self.truncated = true;
-                        budget_roots.insert(parent.module_entry);
-                        budget_roots.extend(queue.iter().map(|&n| self.contexts[n].module_entry));
-                        break;
-                    }
-                    continue;
+                    paths += 1;
+                    capture_cost += cost;
+                    *counts.entry(target).or_default() += 1;
+                    let role = if edge.role == "constructor"
+                        && proof.derived_classes.contains(&edge.instruction_offset)
+                    {
+                        "derived_constructor".into()
+                    } else {
+                        edge.role.clone()
+                    };
+                    let fact = ContextFact {
+                        id: format!("{}/{}", parent.id, edge.id),
+                        method: target,
+                        parent_context: Some(parent.id.clone()),
+                        creation_id: Some(edge.id.clone()),
+                        role,
+                        capture: capture.clone(),
+                        creation_length: edge.length,
+                        module_initialized: module.initialized.iter().copied().collect(),
+                        module_initialized_before_call: module.before_call.clone(),
+                        module_state_proven: true,
+                        module_entry: module.entry,
+                        depth: parent.depth + 1,
+                    };
+                    queue.push_back(self.contexts.len());
+                    self.contexts.push(fact);
                 }
-            };
-            unsafe_modules.extend(
-                proof
-                    .unsafe_module_slots
-                    .iter()
-                    .map(|&slot| (parent.module_entry, slot)),
-            );
-            for &edge_n in edges.get(&parent.method).into_iter().flatten() {
-                let edge = &self.creations[edge_n];
-                let Some((capture, module)) = proof.captures.get(&edge.instruction_offset) else {
-                    continue;
-                };
-                if !edge.valid_local_target
-                    || !(edge.opcode == "definefunc" || edge.ownership_proven)
-                {
-                    // A reachable foreign/unresolved body can write the same
-                    // environment. Keeping its raw edge is not a no-write proof.
-                    unsafe_environments.extend(
-                        capture
-                            .environments()
-                            .into_iter()
-                            .map(|(owner, site)| (parent.module_entry, owner, site)),
-                    );
-                    unsafe_modules
-                        .extend(module.slots.iter().map(|&slot| (parent.module_entry, slot)));
-                    self.diagnostic(edge.target_method,Some(parent.id.clone()),"NEEDS_CONTEXT: reachable invalid/cross-record creation has unknown shared writes");
-                    continue;
-                }
-                let target = edge.target_method.unwrap();
-                if edge.opcode == "definefunc"
-                    && !abc
-                        .method(target)
-                        .is_some_and(|m| matches!(m.function_kind(), 1 | 2 | 4 | 6 | 7))
-                {
-                    unsafe_environments.extend(
-                        capture
-                            .environments()
-                            .into_iter()
-                            .map(|(owner, site)| (parent.module_entry, owner, site)),
-                    );
-                    unsafe_modules
-                        .extend(module.slots.iter().map(|&slot| (parent.module_entry, slot)));
-                    self.diagnostic(
-                        Some(target),
-                        Some(parent.id.clone()),
-                        "NEEDS_CONTEXT: raw function kind has unproven capture/calling protocol",
-                    );
-                    continue;
-                }
-                let cost =
-                    capture.storage_cost() + module.initialized.len() + module.before_call.len();
-                if parent.depth >= 16
-                    || capture_cost.saturating_add(cost) > 4_000_000
-                    || self.contexts.len() >= 500_000
-                    || *counts.get(&target).unwrap_or(&0) >= 32
-                {
-                    self.truncated = true;
-                    budget_roots.insert(parent.module_entry);
-                    self.diagnostic(
-                        Some(parent.method),
-                        Some(parent.id.clone()),
-                        "context_path_budget: depth/total/per-method/capture-memory limit",
-                    );
-                    continue;
-                }
-                capture_cost += cost;
-                *counts.entry(target).or_default() += 1;
-                let role = if edge.role == "constructor"
-                    && proof.derived_classes.contains(&edge.instruction_offset)
-                {
-                    "derived_constructor".into()
-                } else {
-                    edge.role.clone()
-                };
-                let fact = ContextFact {
-                    id: format!("{}/{}", parent.id, edge.id),
-                    method: target,
-                    parent_context: Some(parent.id.clone()),
-                    creation_id: Some(edge.id.clone()),
-                    role,
-                    capture: capture.clone(),
-                    creation_length: edge.length,
-                    module_initialized: module.initialized.iter().copied().collect(),
-                    module_initialized_before_call: module.before_call.clone(),
-                    module_state_proven: true,
-                    module_entry: module.entry,
-                    depth: parent.depth + 1,
-                };
-                queue.push_back(self.contexts.len());
-                self.contexts.push(fact);
+            }
+            // An unsafe sibling may reset a binding to Hole or copy it
+            // into another environment. Revoke the complete root component.
+            if unsafe_root {
+                self.revoke_root(root, first_child);
+                capture_cost = previous_cost;
             }
         }
-        // A failing sibling can run later and reset a shared binding to Hole.
-        // Reject its environment throughout this module's creation paths. Static
-        // allocation identities deliberately over-approximate separate instances.
-        if self.structural_truncated {
-            budget_roots.extend(self.contexts.iter().map(|c| c.module_entry));
+        // Keep the public breadth-first order of context IDs.
+        self.contexts.sort_by_key(|context| context.depth);
+    }
+
+    fn discover_children(
+        &self,
+        abc: &Abc,
+        isa: &Isa,
+        parent: &ContextFact,
+        module: &crate::module::State,
+        edges: &BTreeMap<u32, Vec<usize>>,
+        visits: &mut usize,
+    ) -> Result<crate::lexical::Discovery> {
+        let method = abc.method(parent.method).context("invalid method")?;
+        abc.check_default_call_type(method)?;
+        let code = method.code.as_ref().context("no code")?;
+        ensure!(
+            code.num_args >= 3
+                && code
+                    .num_args
+                    .checked_add(code.num_vregs)
+                    .is_some_and(|n| n <= 65536),
+            "invalid discovery calling convention"
+        );
+        ensure!(
+            matches!(
+                parent.role.as_str(),
+                "module_entry" | "function" | "object_method"
+            ),
+            "NEEDS_CONTEXT: class assembly/protocol required for discovery"
+        );
+        ensure!(
+            if parent.role == "object_method" {
+                matches!(method.function_kind(), 0 | 4)
+            } else {
+                matches!(method.function_kind(), 1 | 2 | 4 | 6 | 7)
+            },
+            "NEEDS_CONTEXT: unsupported function protocol"
+        );
+        ensure!(
+            edges.get(&parent.method).into_iter().flatten().all(|&n| {
+                let edge = &self.creations[n];
+                edge.opcode == "definefunc"
+                    || (matches!(
+                        edge.opcode.as_str(),
+                        "defineclasswithbuffer" | "createobjectwithbuffer"
+                    ) && edge.ownership_proven)
+            }),
+            "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
+        );
+        let raw = code.decode(isa)?;
+        let concurrent = crate::concurrent::normalize(abc, method, &raw)?;
+        let raw = concurrent
+            .as_ref()
+            .map_or(raw.as_slice(), |c| c.instructions.as_slice());
+        let (mut instructions, layout) = match crate::async_recovery::normalize(
+            method,
+            raw,
+            parent.module_entry,
+            matches!(method.function_kind(), 4 | 7)
+                && matches!(parent.role.as_str(), "function" | "object_method"),
+        )? {
+            Some(async_body) => (
+                std::borrow::Cow::Owned(async_body.instructions),
+                async_body.layout,
+            ),
+            None => {
+                let checked = crate::exception::ExceptionLayout::checked(code, raw)?;
+                (checked.instructions, checked.layout)
+            }
+        };
+        // Only the verified private completion comparison may
+        // consume Hole. Preserve independent discovery for other
+        // iterator shapes where source contraction is unavailable.
+        let mut scopes = BTreeMap::new();
+        let mut verified = None;
+        if instructions.iter().any(|i| i.name == "getiterator")
+            && instructions.iter().any(|i| {
+                matches!(
+                    i.name.strip_prefix("wide.").unwrap_or(&i.name),
+                    "ldhole" | "newlexenv" | "newlexenvwithname"
+                )
+            })
+            && let Ok(iterations) =
+                crate::iteration::Iterations::verify(abc, method, code, &instructions, &layout)
+        {
+            scopes = iterations.scopes(&instructions, &layout);
+            iterations.hide_completion_sentinels(instructions.to_mut());
+            verified = Some(iterations);
         }
-        // A call to an unsafe sibling can precede a copy from one shared slot
-        // into another environment. Without interprocedural value provenance,
-        // poison the whole root component rather than certify that copied value.
-        let unsafe_roots: BTreeSet<_> = unsafe_environments
-            .iter()
-            .map(|e| e.0)
-            .chain(unsafe_modules.iter().map(|e| e.0))
-            .chain(budget_roots)
+        let completions =
+            crate::completion::Completions::verify(code, &instructions, &layout, verified.as_ref());
+        if !completions.is_empty() {
+            completions.normalize(instructions.to_mut());
+        }
+        let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
+        let object_sites = edges
+            .get(&parent.method)
+            .into_iter()
+            .flatten()
+            .map(|&n| &self.creations[n])
+            .filter(|edge| edge.role == "object_method")
+            .map(|edge| edge.instruction_offset)
             .collect();
-        for context in &self.contexts {
-            if unsafe_roots.contains(&context.module_entry) {
-                unsafe_environments.extend(
-                    context
-                        .capture
-                        .environments()
-                        .into_iter()
-                        .map(|(owner, site)| (context.module_entry, owner, site)),
-                );
-                unsafe_modules.extend(
-                    self.modules[&context.module_entry]
-                        .slots
-                        .iter()
-                        .map(|&slot| (context.module_entry, slot)),
-                );
-            }
-        }
+        let renewals =
+            crate::lexical::Renewals::verify(code, &instructions, &layout, &object_sites);
+        crate::lexical::discover(
+            method,
+            &instructions,
+            crate::lexical::Control {
+                graph: &graph,
+                layout: &layout,
+                scopes: &scopes,
+                renewals: &renewals,
+            },
+            &parent.capture,
+            module,
+            &object_sites,
+            visits,
+        )
+    }
+
+    fn revoke_root(&mut self, root: usize, first_child: usize) {
+        let entry = self.contexts[root].module_entry;
+        self.contexts[root].module_state_proven = false;
         let mut rejected = BTreeSet::<String>::new();
-        for context in &mut self.contexts {
-            context.module_state_proven = !unsafe_roots.contains(&context.module_entry);
-            context
-                .module_initialized
-                .retain(|slot| !unsafe_modules.contains(&(context.module_entry, *slot)));
-            context
-                .module_initialized_before_call
-                .retain(|slot, _| !unsafe_modules.contains(&(context.module_entry, *slot)));
-            if context.capture.environments().iter().any(|&(owner, site)| {
-                unsafe_environments.contains(&(context.module_entry, owner, site))
-            }) || context
-                .parent_context
-                .as_ref()
-                .is_some_and(|id| rejected.contains(id))
-            {
-                rejected.insert(context.id.clone());
-            }
-        }
+        // Parents precede their children. Only capture-free contexts can
+        // survive, and none of their module initialization facts may survive.
         self.contexts
-            .retain(|context| !rejected.contains(&context.id));
-        for &(entry, slot) in &unsafe_modules {
+            .extract_if(first_child.., |context| {
+                debug_assert_eq!(context.module_entry, entry);
+                if !context.capture.is_empty()
+                    || context
+                        .parent_context
+                        .as_ref()
+                        .is_some_and(|id| rejected.contains(id))
+                {
+                    rejected.insert(context.id.clone());
+                    return true;
+                }
+                context.module_state_proven = false;
+                context.module_initialized = Vec::new();
+                context.module_initialized_before_call = BTreeMap::new();
+                false
+            })
+            .for_each(drop);
+        let slots = self.modules[&entry].slots.clone();
+        for slot in slots.iter() {
             self.diagnostic(
                 Some(entry),
                 None,
