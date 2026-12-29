@@ -1,144 +1,158 @@
 # ABCDE
 
-OpenHarmony 方舟字节码（ABC / HAP）解析、反汇编与源码恢复工具。
+OpenHarmony 方舟字节码（ABC / HAP）解析、反汇编与源码恢复工具包。
 
-> **项目状态**：当前仓库维护 Rust 核心与 CLI、`abcdecoder` TypeScript/WASM SDK（`packages/abcdecoder`），以及依赖该 SDK 的纯前端 Web 工作台（`web/`）。
-> 原 Kotlin Multiplatform / Compose 桌面端与 Kotlin 反编译器已**归档，不再维护**；本地 Rust HTTP 服务（`serve`）也已移除，前端与 Rust 原生 CLI 完全解耦。
+ABCDE 将方舟字节码解析、反汇编、控制流与数据流分析、模块级源码恢复集成在同一套引擎中，提供三种使用方式：**命令行工具 `abcde`**、**TypeScript / WebAssembly SDK（`abcdecoder`）**，以及**纯前端网页工作台**。
 
-## 当前架构
+## 主要功能
 
-| 目录 / Crate | 说明 |
-|---|---|
-| `rust/core`（`abcde-core`，lib `abcde`） | ABC 容器与元数据解析、ISA 指令解码、字节码控制流/协议证明与源码恢复、自有 typed source IR、IR 数据流与调用来源分析（`analysis`）。源码经 Oxc AST 直接构造并重新 parse/semantic 校验。 |
-| `rust/cli`（`abcde-cli`，二进制 `abcde`） | 纯命令行工具（`clap` derive 参数）：反汇编、模块/方法反编译（支持 `--view full/simplified`）、IR 与分析导出（`method-ir` / `module-ir` / `context-ir`）、批量模块恢复扫描（`scan` / `scan-modules`）、上下文索引（`index-contexts` / `context-ir`）。**不含 HTTP 服务，编译不依赖 `web/dist`**。 |
-| `rust/session`（`abcde-session`） | 宿主无关的会话缓存与查询/资源/搜索/媒体 JSON 操作，供 WASM 桥使用。 |
-| `rust/wasm-app`（`abcde-wasm`） | WASM `cdylib` C ABI 桥：内存 HAP/ABC/资源索引会话、JSON envelope 调用、`wasm_media` 原始媒体字节直出（免 base64）与 `env.abcde_progress` 进度回调，**不依赖 WASI**。 |
-| `packages/abcdecoder`（npm 包 `abcdecoder`） | 同构 TypeScript/WASM SDK。只导出核心接口 **`Abcdecoder`**（WASM 解析与查询本身 + JS/TS 层包装）和 `createAbcdecoder` 工厂，不含文件选择/路径打开等平台能力。Node 下跑在 `worker_threads`，浏览器下经 `"browser"` 条件导出跑在 Web Worker；支持双格式（ESM/CJS）与自包含 `.d.ts`/`.d.cts`。 |
-| `web/` | Vue 3 + Monaco 纯前端 WASM 项目（唯一构建 `web/dist`）。通过 `link:../packages/abcdecoder` 依赖 `abcdecoder` 库；启动时在页面模块执行前把核心实例挂到 **`window._abcde`**，平台能力（`<input type="file">` 选文件、Blob URL 预览）放在独立平台模块中，不挂在 `window._abcde` 上。 |
+- **多格式输入**：读取 `.abc` 字节码文件、`.hap` 应用包（含多 ABC 条目与资源文件）以及独立的 `resources.index` 资源索引。支持的 ABC 版本为 `12.0.6.0`、`13.0.1.0` 和 `24.0.0.0`。
+- **反汇编与方法级恢复**：按方法偏移导出解码后的指令，或将单个方法恢复为 JavaScript / ArkTS 代码；支持完整视图与简化视图。
+- **模块级源码恢复**：按模块 record 恢复完整模块源码（保留模块加载器与 import/export 结构），可输出 ESM（`.mjs`）、ArkTS（`.ts`）或 CommonJS 代码，并报告未能完整恢复模块的具体诊断。
+- **IR 与数据流分析**：导出方法或模块的源码 IR、控制流图、def-use 与调用来源信息；支持批量扫描整个包的恢复情况，或建立跨函数上下文索引。
+- **HAP 离线验签**：在网页工作台「签名信息」页和 SDK 的 `getHap().verification` 中提供包完整性摘要、CMS 签名（RSA PKCS#1 / RSA-PSS、ECDSA P-256 / P-384）、X.509 证书链与 Profile（`.p7b`）的离线验签及一致性检查。验签结果只反映包是否被篡改、签名与证书链在密码学上是否有效、Profile 是否与包名和签名证书匹配；不包含设备系统信任库锚定、CRL/OCSP 吊销查询、上架票据策略或 fs-verity 代码页签名，不等同于设备安装时的系统信任判定。
+- **本地隐私处理**：网页工作台基于浏览器 Web Worker 中的 WebAssembly 运行，所有解析、反编译和验签均在本地完成，文件不会上传到服务器。
 
-前端 HAP 工作台同时提供：Config JSON 的 Monaco 语法高亮与左右面板分隔条拖动调宽，以及「签名信息」页的 **HAP 包完整性 + CMS 签名 + X.509 证书链 + Profile 离线密码学验签与绑定一致性**（核心逻辑在 `rust/core/src/hap/verify.rs`，纯 Rust 实现，同时运行于浏览器 WASM 与 Node Worker WASM；离线信任边界在页面中如实标注）。
+## 使用方式一：命令行工具 `abcde`
 
-详细使用与验证边界见：
-- [Rust 核心与 CLI 文档](rust/README.md)
-- [`abcdecoder` npm 包文档](packages/abcdecoder/README.md)
-- [Web 前端与端到端验证文档](web/README.md)
-
-## 能力边界设计（参考 proxy-crab-t 的结构思想）
-
-- **核心 `Abcdecoder` 接口（与平台无关）**：`openSession(bytes, options?)`（把内存字节解析为会话）+ `listSessions` / `closeSession` + `getHap`（从会话构建 HAP 数据模型）/ `listEntries` / `getAbc` / `listModules` / `getModule` / `getModuleCalls` / `listMethods` / `getMethod` / `search` / `getChecksum` / `listResources` / `getResourceMatrix` / `getResource` / `getMedia` + `dispose()`。所有方法统一接受 `CallOptions`（`signal`、`onProgress(state, progress)`），错误统一为 `AbcdecoderError { code, message }`。
-- **平台能力（在平台层独立表达，不进核心接口也不挂 `window._abcde`）**：浏览器文件选择打开（`web/src/platform` 读取 `File` 字节后调用核心 `openSession`）、把媒体转为 `<img>` 可用的 URL（小图解码 base64 转 Blob URL，大媒体直接透传核心返回的 Blob URL）。
-- **媒体输出由 `blobUrl` 参数控制**：`getMedia({ session, entry, blobUrl })` 返回 `MediaResult` 判别联合。`blobUrl` 省略或为 `false` 时返回 `{ mime, encoding: "base64", base64 }`；传 `blobUrl: true` 时，Rust 跳过 base64，Worker 从 WASM 线性内存直接取出原始字节并用 `ArrayBuffer` **零拷贝 transfer** 回主线程生成 **Blob URL**（`{ mime, encoding: "blob", url }`），完全不走 Rust base64 编码、跨线程大字符串序列化或主线程 `atob` 解码。前端预览平台层显式传 `blobUrl: true`，因此所有图片预览都免 base64。
-
-## 快速开始
-
-### Rust CLI（纯命令行，无需前端）
-
-构建 `abcde` 不需要 Node、不需要先构建前端：
+构建需要 Rust 工具链（stable）：
 
 ```sh
-# 静态检查与测试（CI 见 .github/workflows/rust-web.yml）
-cargo fmt --manifest-path rust/Cargo.toml --all --check
-cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --locked --manifest-path rust/Cargo.toml --workspace
-
-# 构建纯 CLI
-cargo build --release --locked --manifest-path rust/Cargo.toml -p abcde-cli
+cargo build --release --manifest-path rust/Cargo.toml -p abcde-cli
 ./rust/target/release/abcde --help
 ```
 
-常用 CLI 示例（在仓库根目录执行，使用内置公开 fixture）：
+常用子命令：
+
+| 子命令 | 作用 |
+|---|---|
+| `inspect` | 列出方法元数据（偏移、名称、所属 record、寄存器与代码大小），支持 `--filter` 筛选与 `--limit` 限制条数 |
+| `disasm` | 反汇编指定方法为指令 JSON（`--method` 支持十进制或 `0x` 十六进制偏移） |
+| `decompile` | 恢复单个方法为 JS / ArkTS 片段（`--view full/simplified`、`--format esm/arkts`） |
+| `module` | 按 `--record` 精确恢复完整模块源码（`--format esm/arkts/commonjs`、`--view full/simplified`） |
+| `method-ir` / `module-ir` | 导出方法或模块的 IR、控制流与数据流分析 JSON |
+| `scan` / `scan-modules` | 批量扫描整个输入文件的方法 / 模块恢复结果并生成报告目录 |
+| `index-contexts` / `context-ir` | 建立跨 ABC 上下文索引，并按上下文 ID 导出上下文 IR |
+
+输入为 `.abc` 时直接读取；输入为 `.hap` 且包含多个 ABC 条目时，通过 `--entry <条目路径>` 指定目标条目。指定 `--out` / `--ir` 输出文件或报告目录时，若目标已存在程序会拒绝覆盖。
+
+使用示例（在仓库根目录执行，使用仓库自带的测试样例）：
 
 ```sh
-# 恢复单个模块为 ArkTS 源码，并切换完整 / 简化视图
-cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli -- \
-  module rust/core/tests/fixtures/sendable/fieldless-o2.abc \
-  --record '&shared&1' --format arkts --view simplified --out /tmp/module.ts
+CLI="./rust/target/release/abcde"
 
-# 导出模块 IR 及数据流 / 调用来源分析 JSON
-cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli -- \
-  module-ir rust/core/tests/fixtures/array-flow/o2.abc \
-  --record '&arrayflow&1' --out /tmp/module.ir.json
+# 列出方法信息
+$CLI inspect rust/core/tests/fixtures/array-flow/o2.abc --limit 10
+
+# 恢复单个方法（输出到终端）
+$CLI decompile rust/core/tests/fixtures/array-flow/o2.abc --method 0x110 --view simplified
+
+# 恢复完整模块为 ArkTS 并写入文件（再次运行前请先删除旧的 module.ts）
+$CLI module rust/core/tests/fixtures/sendable/fieldless-o2.abc \
+  --record '&shared&1' --format arkts --view simplified --out module.ts
+
+# 导出模块 IR 与数据流分析
+$CLI module-ir rust/core/tests/fixtures/array-flow/o2.abc \
+  --record '&arrayflow&1' --out module-ir.json
+
+# 批量扫描模块恢复并输出报告目录（scan-modules-out 需为新目录）
+$CLI scan-modules rust/core/tests/fixtures/array-flow/o2.abc --out scan-modules-out
 ```
 
-### `abcdecoder` npm SDK
+更完整的参数说明见 [Rust CLI 文档](rust/README.md)。
+
+## 使用方式二：网页工作台
+
+网页工作台（`web/`）基于 Vue 3、Monaco 与 WebAssembly，可在浏览器中打开 HAP、ABC 或 `resources.index` 文件：
+
+- 浏览包内文件树、模块与类结构，查看模块完整 / 简化源码与恢复诊断，查看方法反汇编与调试信息；
+- 方法名与字符串搜索、资源索引矩阵与图片预览；
+- `module.json` 语法高亮与面板宽度调节；
+- HAP「签名信息」页展示离线验签结论、完整性摘要、证书链与 Profile 一致性详情。
+
+本地运行与构建（需要 Node.js `^20.19.0` 或 `>=22.12.0`、pnpm，以及带 `wasm32-unknown-unknown` target 的 Rust 工具链）：
 
 ```sh
 pnpm --dir packages/abcdecoder install --frozen-lockfile
-pnpm --dir packages/abcdecoder build
-# 完整测试：npm pack → 干净临时目录离线 npm install → ESM/CJS 运行、取消恢复、大媒体 Blob URL、d.ts 类型检查
-pnpm --dir packages/abcdecoder test
+pnpm --dir web install --frozen-lockfile
+
+# 开发模式（在仓库根目录执行即可）
+pnpm dev
+
+# 生产构建，产物输出到 web/dist（首次构建会自动编译并打包本地 abcdecoder SDK 与 WASM）
+pnpm build
+
+# 本地预览构建产物
+pnpm preview
 ```
 
-Node.js 中使用（ESM / CJS 均可）：
+`web/dist` 是静态资源目录，可以部署到任意静态文件服务器或 GitHub Pages 等静态托管平台（构建使用相对路径 `./`）。请通过 HTTP(S) 访问页面，不要直接用 `file://` 打开；若站点配置了严格 Content-Security-Policy，需要允许 `'wasm-unsafe-eval'` 与 Web Worker。
+
+部署与验证说明见 [网页工作台文档](web/README.md)。
+
+## 使用方式三：TypeScript / WASM SDK
+
+`packages/abcdecoder` 提供与平台无关的解析查询接口 `Abcdecoder` 和工厂函数 `createAbcdecoder()`：在 Node.js（>= 20）中运行于 `worker_threads`，在浏览器打包工具（Vite、Webpack 等）中自动通过 `browser` 入口运行于 Web Worker，支持 ESM 与 CommonJS 导入及完整 TypeScript 类型。
+
+SDK 当前以源码形式提供（尚未发布到公共 npm registry），可以在本地构建后使用：
+
+```sh
+pnpm --dir packages/abcdecoder install --frozen-lockfile
+pnpm --dir packages/abcdecoder build   # 输出 dist/ 与 abcdecoder.wasm
+```
+
+在你的项目中可以通过相对路径依赖本地包（例如 `"abcdecoder": "file:../abcde/packages/abcdecoder"` 或 `link:../packages/abcdecoder`）。Node.js 中的基本用法：
 
 ```js
 import { readFileSync } from "node:fs";
 import { createAbcdecoder } from "abcdecoder";
 
 const abc = await createAbcdecoder();
-const session = await abc.openSession(readFileSync("app.hap"), { name: "app.hap" });
+const session = await abc.openSession(readFileSync("./app.hap"), { name: "app.hap" });
+
 const hap = await abc.getHap({ session: session.id });
+const modules = await abc.listModules({ session: session.id });
+console.log(hap.verification.status, modules.items.length);
+
 await abc.closeSession(session.id);
-await abc.dispose(); // 释放内部 Worker（空闲时 Worker 已自动 unref，不写也不阻塞进程退出）
+await abc.dispose();
 ```
 
-### 纯前端 WASM 网页（依赖 `abcdecoder` 库，纯 Vite 管理，无后端依赖）
+全部接口参数、取消与进度回调、媒体输出和错误码说明见 [`abcdecoder` SDK 文档](packages/abcdecoder/README.md)。
 
-前端脚本由 Vite 统一管理（`web/package.json` 里 `"dev": "vite"`、`"build": "vite build"`、`"preview": "vite preview"`、`"typecheck": "vue-tsc --noEmit"`）。链接的本地 `abcdecoder` 包构建由 `web/vite.config.ts` 里的 `ensureAbcdecoderBuilt` 插件在 `buildStart` 钩子自动执行一次，因此**即使干净克隆没有 `packages/abcdecoder/dist`，直接跑 `pnpm dev` / `pnpm build` 也能工作**。仓库根目录提供了转发 `package.json`，在根目录或 `web/` 子目录执行 `pnpm dev` 都可以：
+## 仓库结构
+
+| 目录 | 说明 |
+|---|---|
+| `rust/core` | ABC / HAP / `resources.index` 解析、ISA 解码、源码恢复引擎、分析与离线验签核心库（Rust crate `abcde-core`） |
+| `rust/cli` | 命令行工具 `abcde`（crate `abcde-cli`） |
+| `rust/session` | 会话、查询与资源操作的共享实现（crate `abcde-session`） |
+| `rust/wasm-app` | 将引擎编译为 WebAssembly 模块的桥接层（crate `abcde-wasm`） |
+| `packages/abcdecoder` | TypeScript / WASM SDK `abcdecoder` |
+| `web/` | 纯前端网页工作台（Vue 3 + Vite） |
+
+## 历史 Kotlin 版本
+
+早期基于 Kotlin Multiplatform / Compose 的桌面版本与 Kotlin 解析库保留在 `archive/kotlin-wip` 分支中供历史参考，不再随主线维护。当前主线由 Rust 核心库、CLI、WASM SDK 与网页工作台组成。
+
+## 开发检查
 
 ```sh
-# 首次 / 干净克隆：先安装 SDK 子包与 web 各自的依赖（web 用 link:../packages/abcdecoder 链接 SDK）
-pnpm --dir packages/abcdecoder install --frozen-lockfile
-pnpm --dir web install --frozen-lockfile
+# Rust 格式化、静态检查与测试
+cargo fmt --manifest-path rust/Cargo.toml --all --check
+cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
-# 开发模式（在仓库根目录或 web/ 目录执行均可，脚本就是纯 `vite`）
-pnpm dev
+# SDK 类型检查与打包安装测试
+pnpm --dir packages/abcdecoder typecheck
+pnpm --dir packages/abcdecoder test
 
-# 生产构建 web/dist（在根目录或 web/ 目录执行均可，脚本就是纯 `vite build`）
+# 网页工作台类型检查与前端验证
 pnpm build
-# 如需单独跑 vue-tsc 类型检查（vue-tsc 需先存在 SDK 的 .d.ts，上面 build 已生成）：
 pnpm typecheck
-
-# 本地预览构建产物
-pnpm preview
-
-# 用任意静态 HTTP 服务托管产物即可，无需任何后端服务：
-python3 -m http.server 8080 --directory web/dist
+node web/scripts/check_client.mjs
 ```
 
-- `web/dist` 包含 `index.html`、JS/CSS/字体/图标、Web Worker chunk 和 `.wasm`（约 4.8 MB 原始、gzip 后约 1.3 MB）；`base` 为 `./`，可直接部署到任意静态子路径（如 GitHub Pages）。
-- 浏览器通过文件选择框读取本机 HAP / ABC / `resources.index`；图片预览平台层统一传 `blobUrl: true` 使用核心返回的 Blob URL，免 base64 解码。全程不请求 `/api`，文件不上传。
-- 请通过 HTTP(S) 静态服务访问，**不要直接双击 `file://` 打开**（浏览器会拦截 ES Module、Worker 和 WASM 加载）。严格 CSP 下需允许 `'wasm-unsafe-eval'` 与 `worker-src 'self'`（或 blob worker）。
-- 取消正在运行的重计算会终止并重建 Worker，随后自动从主线程保留的原始字节恢复已打开的会话（保持原会话 ID），其它已排队任务不受影响。
-- 端到端验证（真实 Chromium + 纯静态服务器，断言零 `/api` 请求并与 release CLI 源码对比）：
+## License
 
-```sh
-pnpm --dir packages/abcdecoder install --frozen-lockfile
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
-cargo build --release --locked --manifest-path rust/Cargo.toml -p abcde-cli
-python3 -B web/scripts/check_wasm_frontend.py --dir web/dist
-```
-
-## ISA 指令表
-
-Rust 解码器与 Web 元数据浏览共用内嵌快照 `rust/core/resources/isa-24.json`（版本 `24.0.0.0`，通过 `include_str!` 编译进二进制，不依赖任何外部语言目录）。
-
-ISA schema 的独立生成与校验脚本位于 `rust/tools/update_isa.py`（依赖 Python 3 与 PyYAML）。升级指令表时请固定上游 `arkcompiler_runtime_core` 的具体 commit 或校验 SHA-256，并用 `--check` 做离线一致性检查，不要直接拉取浮动 `master` 覆写：
-
-```sh
-# 离线校验当前内置快照的 schema 合法性与规范格式（CI 友好）
-python3 -B rust/tools/update_isa.py --check
-
-# 从固定版本的本地 isa.yaml 生成 / 更新
-python3 -B rust/tools/update_isa.py --input /path/to/isa.yaml
-```
-
-## 历史 Kotlin 归档说明
-
-Kotlin 归档信息（仅供查阅历史实现，不参与当前构建）：
-
-- **tag `archive/kotlin-final`**：移除 Kotlin 工程前的最后一个完整提交，包含原 Gradle 构建、Compose 桌面端（`abcdecoder/`）、Kotlin 解析库与反编译器（`modules/`）以及 Kotlin 示例（`examples/`）。
-- **分支 `archive/kotlin-wip`**：归档前本地未提交 Kotlin 改动（旧 v1 反编译清理、v2 async 字符串恢复原型、`isa.json` 24.0.0.0 本地副本等）的留档，不含任何后续维护承诺。
-- `docs/` 下保留的历史设计文档与验证报告反映其各自日期时的架构状态；阅读时以 `rust/README.md` 的现行契约说明为准。
-- 原 Compose 工程使用的界面 SVG 图标与 JetBrains Mono 字体已静态保存在 `web/public/` 下，Web 构建运行不依赖原 Kotlin 目录。
+[Apache-2.0](LICENSE)
