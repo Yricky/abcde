@@ -18,6 +18,7 @@ pub(super) struct Recovery {
     pub overrides: BTreeMap<u32, Vec<Statement>>,
     pub uses_apply: bool,
     pub uses_append: bool,
+    pub verified_sites: BTreeSet<u32>,
 }
 
 pub(super) fn recover(
@@ -153,6 +154,7 @@ pub(super) fn recover(
             "{}: spread result must be overwritten by destination length",
             error()
         );
+        result.verified_sites.insert(spread.offset);
         result.overrides.insert(
             spread.offset,
             vec![Statement::at(

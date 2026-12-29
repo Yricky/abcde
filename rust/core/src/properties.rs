@@ -28,6 +28,8 @@ enum Value {
     Unknown,
     Object(u32, Kind),
     Method(u32, String),
+    // A numeric key, never an arbitrary value convertible to "length".
+    SpreadIndex(u32),
     Undefined,
     Bool(bool),
     String(String),
@@ -181,7 +183,7 @@ pub fn recover(
     instructions: &[Instruction],
     graph: &Graph,
 ) -> Result<Recovery> {
-    recover_with_buffers(abc, method, instructions, graph, None)
+    recover_with_buffers(abc, method, instructions, graph, None, &Default::default())
 }
 
 pub(crate) fn recover_with_buffers(
@@ -190,6 +192,7 @@ pub(crate) fn recover_with_buffers(
     instructions: &[Instruction],
     graph: &Graph,
     bindings: Option<&crate::bindings::Recovery>,
+    spread_sites: &BTreeSet<u32>,
 ) -> Result<Recovery> {
     let code = method.code.as_ref().context("method has no code")?;
     let mut result = Recovery::default();
@@ -262,6 +265,7 @@ pub(crate) fn recover_with_buffers(
             if is_definition(name) {
                 let receiver = state.reg(receiver_operand(i)?);
                 let mut enumerable = true;
+                let mut numeric_append = false;
                 if name.starts_with("stownby") {
                     let allowed = if let Value::Object(id, kind) = &receiver {
                         enumerable = !matches!(kind, Kind::Class | Kind::Prototype);
@@ -275,8 +279,13 @@ pub(crate) fn recover_with_buffers(
                                 _ => None,
                             }
                         };
+                        numeric_append = *kind == Kind::Array
+                            && name == "stownbyvalue"
+                            && state.reg(i.operands.last().context("key")?.value)
+                                == Value::SpreadIndex(*id);
                         let ordinary = matches!(kind, Kind::Object)
-                            || (name == "stownbyindex" && *kind == Kind::Array);
+                            || (name == "stownbyindex" && *kind == Kind::Array)
+                            || numeric_append;
                         let class = matches!(kind, Kind::Class | Kind::Prototype)
                             && key.as_deref().is_some_and(|k| {
                                 !matches!(k, "prototype" | "name" | "length" | "constructor")
@@ -316,7 +325,10 @@ pub(crate) fn recover_with_buffers(
                 // A stored allocation can later be reached through its container,
                 // including nested stores; discard every alias of the stored value.
                 state.escape(&state.acc.clone());
-                if !matches!(name, "stownbyname" | "stownbyindex") && !private_named_definition {
+                if !matches!(name, "stownbyname" | "stownbyindex")
+                    && !private_named_definition
+                    && !numeric_append
+                {
                     state.fresh.clear();
                 }
                 continue;
@@ -394,8 +406,35 @@ pub(crate) fn recover_with_buffers(
                     state.user_code();
                     state.acc = Value::Unknown;
                 }
+                // Only spread::recover can certify the dense private prefix,
+                // exceptional exits and the immediately following length load.
+                "starrayspread" if spread_sites.contains(&i.offset) => {
+                    state.user_code();
+                    state.escape(&state.acc.clone());
+                    state.acc = Value::Unknown;
+                    if let Value::Object(id, Kind::Array) = state.reg(i.operand(0)?)
+                        && state.fresh.contains(&id)
+                        && !state.accessors.contains_key(&id)
+                    {
+                        // A spread can materialize a new array. Give that
+                        // result a fresh identity, invalidating old snapshots.
+                        let result = i.offset * 2;
+                        state.registers.insert(i.operand(0)?, Value::Object(result, Kind::Array));
+                        state.fresh.remove(&id);
+                        state.fresh.insert(result);
+                    } else {
+                        state.fresh.clear();
+                    }
+                }
+                "inc" if matches!(state.acc, Value::SpreadIndex(_)) => {}
                 "ldobjbyname" => {
-                    if let Value::Object(id, Kind::Class) = state.acc
+                    if let Value::Object(id, Kind::Array) = state.acc
+                        && spread_sites.contains(&(id / 2))
+                        && state.fresh.contains(&id)
+                        && string_operand(abc, method, i)? == "length"
+                    {
+                        state.acc = Value::SpreadIndex(id);
+                    } else if let Value::Object(id, Kind::Class) = state.acc
                         && string_operand(abc, method, i)? == "prototype"
                     {
                         // A native class's prototype property is non-writable and
@@ -456,6 +495,9 @@ pub(crate) fn recover_with_buffers(
                 | "newlexenv"
                 | "newlexenvwithname"
                 | "poplexenv"
+                // The super guard only tests undefined/hole. The exceptional
+                // successor starts without facts; classes verifies its mode.
+                | "throw.ifsupernotcorrectcall"
                 | "throw.undefinedifhole"
                 | "throw.undefinedifholewithname" => {}
                 "ldnull"

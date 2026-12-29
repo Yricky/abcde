@@ -384,6 +384,7 @@ fn lower_inner(
         instructions,
         &graph,
         Some(&bindings),
+        &spreads.verified_sites,
     )?;
     let mut property_definitions = properties.definitions;
     let mut module_bindings = module_state
