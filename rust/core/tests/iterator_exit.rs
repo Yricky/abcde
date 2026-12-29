@@ -351,3 +351,70 @@ fn split_step_and_continue_targets_must_remain_private() {
         );
     }
 }
+
+#[test]
+fn folded_done_test_frees_its_register_only_after_the_last_continue() {
+    let abc = Abc::parse(O2.to_vec()).unwrap();
+    let m = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#mapped"))
+        .unwrap();
+    let isa = Isa::load().unwrap();
+    let mut code = m.code.as_ref().unwrap().decode(&isa).unwrap();
+    // Equivalent O2 allocation: the mapped value temporarily uses the old
+    // done slot, then moves into the return slot before a folded false test.
+    let replace = |code: &mut [abcde::isa::Instruction], pc: u32, bytes: &[u8]| {
+        let slot = code.iter_mut().find(|i| i.offset == pc).unwrap();
+        let mut op = isa.decode(bytes).unwrap().remove(0);
+        op.offset = pc;
+        op.size = slot.size;
+        *slot = op;
+    };
+    replace(&mut code, 0x47, &[97, 2]);
+    let copy = code.iter().find(|i| i.offset == 0x34).unwrap().clone();
+    let slot = code.iter_mut().find(|i| i.offset == 0x49).unwrap();
+    slot.name = copy.name;
+    slot.operands = copy.operands;
+    slot.acc = copy.acc;
+    slot.operands[0].value = 1;
+    slot.operands[1].value = 2;
+    replace(&mut code, 0x4b, &[3]);
+    let result = abcde::decompile_decoded(&abc, m, &code).unwrap();
+    for src in [result.source, result.lowered.simplified_source().unwrap()] {
+        let js = format!(
+            r#"
+const assert=require("node:assert/strict");
+{src}
+const log=[], marker={{}}, cleanup={{}};
+function* items(){{try{{yield 1;yield 2;yield 3}}finally{{log.push('close')}}}}
+assert.equal({name}(items(),x=>x===2,x=>x*10),20);
+assert.equal({name}(items(),()=>false,()=>assert.fail()),"end");
+assert.throws(()=>{name}(items(),()=>true,()=>{{throw marker}}),e=>e===marker);
+assert.deepEqual(log,['close','close','close']);
+"#,
+            name = result.lowered.function.name
+        );
+        let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+            .args(["-e", &js])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}\n{src}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for (pc, op) in [
+        (0x38, &[97, 2][..]), // stale receiver state could reach a backedge
+        (0x42, &[96, 2][..]), // reads a private flag
+        (0x4b, &[96, 2][..]), // no folded test
+    ] {
+        let mut bad = code.clone();
+        replace(&mut bad, pc, op);
+        assert!(
+            abcde::decompile_decoded(&abc, m, &bad).is_err(),
+            "accepted {pc:x}"
+        );
+    }
+}

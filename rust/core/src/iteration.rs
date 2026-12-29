@@ -1026,6 +1026,13 @@ fn verify_loop(
         ensure!(saved.len() == 2, "unproven iterator handler snapshots");
         private.extend([saved_iterator, saved_done]);
     }
+    // O2 may constant-fold every close test, then reuse the original
+    // done slot for public values on paths that never continue. The
+    // exceptional close must still have its own immutable snapshot.
+    let reuse_done = aliases
+        && children.is_empty()
+        && !completions.is_empty()
+        && completions.iter().all(|c| ins[c.start].name == "ldfalse");
     let mut visible_copies = BTreeSet::new();
     for pos in setup
         .clone()
@@ -1078,7 +1085,7 @@ fn verify_loop(
             }
             for &r in private
                 .iter()
-                .filter(|&&r| r != next || !children.is_empty())
+                .filter(|&&r| !(r == next && children.is_empty() || r == done && reuse_done))
             {
                 ensure!(
                     !writes_register(i, r) && !reads_register(i, r, limit)?,
@@ -1129,15 +1136,22 @@ fn verify_loop(
         .map(|c| (ins[c.start].offset, c.exit))
         .collect();
     if children.is_empty() {
-        verify_next_lifetime(
-            &ins[user_start..user_end],
-            &protected,
-            next,
-            &continue_pcs,
-            normal_back.then_some(f[0].offset),
-            &exits,
-            limit,
-        )?;
+        for register in std::iter::once(next).chain(reuse_done.then_some(done)) {
+            verify_private_lifetime(
+                &ins[user_start..user_end],
+                &protected,
+                register,
+                &continue_pcs,
+                normal_back.then_some(f[0].offset),
+                &exits,
+                limit,
+                if register == done {
+                    Some(saved_done)
+                } else {
+                    None
+                },
+            )?;
+        }
     } else {
         ensure!(
             !exits.values().any(|e| *e == Exit::Return(Some(next))),
@@ -1183,23 +1197,25 @@ fn verify_loop(
 }
 
 /// The body has two distinguished boundaries. A monotone bitset
-/// join distinguishes the hidden next method from a normal register value.
-/// Exceptional exits use the iterator and done snapshots, never next.
-fn verify_next_lifetime(
+/// join distinguishes private state from a normal register value. A
+/// continuing path must preserve the private binding on every predecessor.
+#[allow(clippy::too_many_arguments)]
+fn verify_private_lifetime(
     body: &[Instruction],
     protected: &ExceptionLayout,
-    next: i64,
+    register: i64,
     continues: &BTreeSet<u32>,
     back: Option<u32>,
     completions: &BTreeMap<u32, Exit>,
     limit: i64,
+    snapshot: Option<i64>,
 ) -> Result<()> {
-    const METHOD: u8 = 1;
+    const PRIVATE: u8 = 1;
     const LOCAL: u8 = 2;
     let mut incoming = vec![0; body.len() + 1];
-    incoming[0] = METHOD;
+    incoming[0] = PRIVATE;
     let mut work =
-        crate::flow::WorkList::new(body.len() + 1, 2 * (body.len() + 1), "iterator next");
+        crate::flow::WorkList::new(body.len() + 1, 2 * (body.len() + 1), "iterator register");
     work.push(0);
     while let Some(pos) = work.pop()? {
         let Some(i) = body.get(pos) else {
@@ -1211,13 +1227,17 @@ fn verify_next_lifetime(
         }
         if let Some(exit) = completions.get(&i.offset) {
             ensure!(
-                *exit != Exit::Return(Some(next)) || state == LOCAL,
-                "unproven next register at return"
+                *exit != Exit::Return(Some(register)) || state == LOCAL,
+                "unproven private register at return"
             );
             continue;
         }
-        if reads_register(i, next, limit)? {
-            ensure!(state == LOCAL, "iterator state escapes loop body");
+        if reads_register(i, register, limit)? {
+            if i.name == "mov" && snapshot == Some(i.operand(0)?) {
+                ensure!(state == PRIVATE, "iterator snapshot after local reuse");
+            } else {
+                ensure!(state == LOCAL, "iterator state escapes loop body");
+            }
         }
         let mut send = |to: usize, value: u8| {
             if incoming[to] & value != value {
@@ -1225,15 +1245,15 @@ fn verify_next_lifetime(
                 work.push(to);
             }
         };
-        // A local catch may write the dead next register before
-        // rethrowing. A path that continues still needs the method.
+        // The handler observes the state before a throwing operation.
+        // Reuse is allowed on a rethrow path, never on a continuation.
         if crate::effects::effect(i) != crate::effects::Effect::Pure
             && let Dispatch::Handler(pc) = protected.dispatch(i.offset)
         {
             if Some(pc) == back {
                 ensure!(
-                    state == METHOD,
-                    "overwritten iterator next on catch continuation"
+                    state == PRIVATE,
+                    "overwritten iterator register on catch continuation"
                 );
             } else {
                 let to = body
@@ -1243,13 +1263,16 @@ fn verify_next_lifetime(
                 send(to, state);
             }
         }
-        if writes_register(i, next) {
+        if writes_register(i, register) {
             state = LOCAL;
         }
         if is_jump(&i.name) {
             let target = jump_target(i)?;
             if continues.contains(&target) || Some(target) == back {
-                ensure!(state == METHOD, "overwritten iterator next on backedge");
+                ensure!(
+                    state == PRIVATE,
+                    "overwritten iterator register on backedge"
+                );
             } else {
                 let to = body
                     .binary_search_by_key(&target, |j| j.offset)
@@ -1263,7 +1286,7 @@ fn verify_next_lifetime(
         }
     }
     let state = incoming[body.len()];
-    ensure!(state & LOCAL == 0, "unverified iterator next lifetime");
+    ensure!(state & LOCAL == 0, "unverified iterator register lifetime");
     Ok(())
 }
 

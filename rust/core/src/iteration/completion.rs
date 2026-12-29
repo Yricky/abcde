@@ -123,6 +123,16 @@ impl Protocol<'_> {
             acc: None,
             last_store: BTreeMap::new(),
         };
+        // A folded done test can free the original register. Its value
+        // cannot drive a private branch or be assumed false at this point.
+        if self.done != self.saved_done
+            && self
+                .ins
+                .get(range.start)
+                .is_some_and(|i| i.name == "ldfalse")
+        {
+            state.registers.remove(&self.done);
+        }
         let mut lookup = false;
         let mut called = false;
         let mut checked = false;
