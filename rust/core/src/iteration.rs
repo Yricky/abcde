@@ -19,6 +19,17 @@ pub(crate) use shape::close_range;
 use shape::{Frame, Shape};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// es2panda can encode these tests as a single instruction or with an
+/// inline-cache slot. Both interpreter handlers use ACC.ToBoolean(). Match
+/// just this pair while retaining original PCs, operand lengths and polarity.
+fn protocol_op(i: &Instruction) -> &str {
+    match i.name.as_str() {
+        "callruntime.istrue" => "istrue",
+        "callruntime.isfalse" => "isfalse",
+        other => other,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Iterations {
     pub(crate) loops: Vec<Loop>,

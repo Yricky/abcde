@@ -94,7 +94,7 @@ impl Protocol<'_> {
             };
             let mut branch = false;
             let mut throws = false;
-            match i.name.as_str() {
+            match super::protocol_op(i) {
                 "nop" => {}
                 "lda" => acc = reg(0)?,
                 "sta" | "mov" => {
@@ -176,11 +176,11 @@ impl Protocol<'_> {
                     }
                     _ => bail!("invalid pattern result check"),
                 },
-                "callruntime.istrue" | "callruntime.isfalse" => {
+                "istrue" | "isfalse" => {
                     let (Bool(flag) | Done(flag)) = acc else {
                         bail!("unknown pattern condition")
                     };
-                    acc = Bool(flag == (i.name == "callruntime.istrue"));
+                    acc = Bool(flag == (super::protocol_op(i) == "istrue"));
                 }
                 "eq" => {
                     ensure!(
@@ -323,7 +323,7 @@ impl Pattern {
             }
             ensure!(
                 matches!(
-                    i.name.as_str(),
+                    super::protocol_op(i),
                     "lda"
                         | "sta"
                         | "mov"
@@ -335,8 +335,8 @@ impl Pattern {
                         | "ldobjbyname"
                         | "callthis0"
                         | "throw.ifnotobject"
-                        | "callruntime.istrue"
-                        | "callruntime.isfalse"
+                        | "istrue"
+                        | "isfalse"
                         | "eq"
                         | "noteq"
                         | "jeqz"

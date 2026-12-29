@@ -226,7 +226,7 @@ impl Protocol<'_> {
             };
             let mut jump = false;
             let mut thrown = None;
-            match i.name.as_str() {
+            match super::protocol_op(i) {
                 "nop" => {}
                 "lda" => state.acc = Some(state.get(r(0)?)),
                 "sta" | "mov" => {
@@ -248,7 +248,7 @@ impl Protocol<'_> {
                 "ldundefined" => state.acc = Some(Undefined),
                 "ldfalse" | "ldtrue" => state.acc = Some(Bool(i.name == "ldtrue")),
                 "ldhole" => state.acc = Some(Hole),
-                "callruntime.istrue" => {
+                "istrue" => {
                     ensure!(matches!(state.acc()?, Bool(_)), "invalid done flag")
                 }
                 "ldobjbyname" => {
@@ -503,9 +503,9 @@ impl Protocol<'_> {
         let jump = previous(init)?;
         ensure!(ins[jump].name == "jnez", "unverified inline done branch");
         let test = previous(jump)?;
-        let start = match ins[test].name.as_str() {
+        let start = match super::protocol_op(&ins[test]) {
             "ldfalse" => test,
-            "callruntime.istrue" => {
+            "istrue" => {
                 let load = previous(test)?;
                 ensure!(
                     ins[load].name == "lda" && ins[load].operand(0)? == self.frame.done,

@@ -52,7 +52,7 @@ impl Shape {
             "sta",
             "throw.ifnotobject",
             "ldobjbyname",
-            "callruntime.istrue",
+            "istrue",
             "jnez",
             "lda",
             "ldobjbyname",
@@ -62,7 +62,7 @@ impl Shape {
             "jmp",
             "sta",
             "lda",
-            "callruntime.istrue",
+            "istrue",
             "jnez",
             "lda",
             "ldobjbyname",
@@ -138,7 +138,7 @@ impl Shape {
                 }
             }
             ensure!(
-                ins.get(idx).is_some_and(|i| i.name == op),
+                ins.get(idx).is_some_and(|i| super::protocol_op(i) == op),
                 "unverified iterator header"
             );
             head_indices[n] = idx - at;
@@ -224,7 +224,7 @@ impl Shape {
         ensure!(
             f[1..]
                 .iter()
-                .map(|i| i.name.as_str())
+                .map(|i| super::protocol_op(i))
                 .eq(CLOSE[1..].iter().copied())
                 && (f[0].name == "jmp" || (!debug && is_exit(&f[0].name))),
             "unverified IteratorClose"
@@ -283,11 +283,11 @@ pub(crate) fn close_range(ins: &[Instruction], handler: u32) -> Option<std::ops:
         }
         let op = ins.get(at)?;
         at += 1;
-        (op.name == name).then_some(op)
+        (super::protocol_op(op) == name).then_some(op)
     };
     consume("sta")?;
     consume("lda")?;
-    consume("callruntime.istrue")?;
+    consume("istrue")?;
     let last = jump_target(consume("jnez")?).ok()?;
     if last <= handler {
         return None;
