@@ -500,7 +500,10 @@ pub(crate) fn recover_with_buffers(
                 | "throw.ifsupernotcorrectcall"
                 | "throw.undefinedifhole"
                 | "throw.undefinedifholewithname" => {}
-                "ldnull"
+                // A direct SFunctionEnv read exposes only the owning class.
+                // It cannot observe other private allocations in this frame.
+                crate::sendable::SELF
+                | "ldnull"
                 | "ldai"
                 | "fldai"
                 | "ldbigint"

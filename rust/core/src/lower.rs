@@ -325,6 +325,14 @@ fn lower_inner(
         } else {
             BTreeMap::new()
         };
+    let mut static_classes = if context.arkts
+        && module_state.is_some_and(|s| s.entry == method.offset)
+    {
+        crate::sendable::initializer::recover(abc, method, context.isa, &layout, &mut normalized)
+            .context("unsupported_sendable_class: static initialization")?
+    } else {
+        BTreeMap::new()
+    };
     let instructions = normalized.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
     let receiver = receiver::reused_by_local(method, code, instructions, role);
@@ -467,10 +475,13 @@ fn lower_inner(
                         ins.offset
                     )
                 };
-                let mut shared = (ins.name == crate::sendable::DEFINE)
-                    .then(|| crate::sendable::decode(abc, method, ins))
-                    .transpose()
-                    .with_context(shared_error)?;
+                let mut shared = if let Some(class) = static_classes.remove(&ins.offset) {
+                    Some(class)
+                } else if ins.name == crate::sendable::DEFINE {
+                    Some(crate::sendable::decode(abc, method, ins).with_context(shared_error)?)
+                } else {
+                    None
+                };
                 let definition = if let Some(shared) = &mut shared {
                     shared.binding = shared_bindings.remove(&ins.offset);
                     shared.source_definition().with_context(shared_error)?
@@ -999,7 +1010,7 @@ fn lower_inner(
     };
     // The entire method must first pass lowering, even for bytecode unreachable from entry.
     ensure!(
-        shared_bindings.is_empty(),
+        shared_bindings.is_empty() && static_classes.is_empty(),
         "unsupported_sendable_class: unreachable class binding"
     );
     // Fold only adjacent accumulator assignments, preserving all non-pure operations.

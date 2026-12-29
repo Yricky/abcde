@@ -1,5 +1,6 @@
 //! Structural metadata for Ark shared classes, independent of source recovery.
 //! A valid field layout does not certify environment, initialization or inheritance.
+pub(crate) mod initializer;
 use crate::{
     abc::{Abc, Method},
     classes::{self, Member},
@@ -7,6 +8,7 @@ use crate::{
     metadata::Literal,
 };
 use anyhow::{Context, Result, ensure};
+pub use initializer::{StaticInitializer, StaticValue};
 use oxc::syntax::{identifier::is_identifier_name, keyword::is_reserved_keyword};
 use serde::Serialize;
 
@@ -124,12 +126,16 @@ pub(crate) fn module_bindings(
     Ok(bindings)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Field {
     pub name: String,
     /// Preserve the serialized type bits. Interpretation depends on the Ark ABI.
     pub type_mask: u32,
     pub is_static: bool,
+    /// Present only for a verified static definition. Explicit undefined
+    /// is distinct from missing initialization evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_value: Option<StaticValue>,
 }
 
 // es2panda/ir/base/classDefinition.h and the runtime SharedFieldType
@@ -143,7 +149,8 @@ pub(crate) fn validate_fields(fields: &[Field]) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     for field in fields {
         ensure!(
-            !field.is_static,
+            field.is_static == field.initial_value.is_some()
+                && !matches!(field.initial_value, Some(StaticValue::Number(n)) if !n.is_finite()),
             "shared static field requires verified initialization"
         );
         ensure!(
@@ -154,6 +161,8 @@ pub(crate) fn validate_fields(fields: &[Field]) -> Result<()> {
         ensure!(
             is_identifier_name(&field.name)
                 && field.name != "constructor"
+                && !(field.is_static
+                    && matches!(field.name.as_str(), "name" | "length" | "prototype"))
                 && names.insert((field.is_static, &field.name)),
             "duplicate or unsupported shared field key"
         );
@@ -168,6 +177,8 @@ pub struct SendableClass {
     pub constructor: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<ClassBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_initializer: Option<StaticInitializer>,
     pub name: String,
     pub length: u32,
     pub base_register: u32,
@@ -198,6 +209,7 @@ fn decode_fields(values: &[Literal]) -> Result<Vec<Field>> {
                 name: name.clone(),
                 type_mask: *mask as u32,
                 is_static: index >= count,
+                initial_value: None,
             })
         })
         .collect()
@@ -238,6 +250,7 @@ pub fn decode(abc: &Abc, owner: &Method, i: &Instruction) -> Result<SendableClas
         instruction_offset: i.offset,
         constructor,
         binding: None,
+        static_initializer: None,
         name,
         length: u32::try_from(i.operand(3)?)?,
         base_register,
@@ -286,6 +299,18 @@ impl SendableClass {
             "shared class name cannot be represented safely"
         );
         classes::validate_members(&self.members)?;
+        let static_keys = self
+            .fields
+            .iter()
+            .filter(|f| f.is_static)
+            .map(|f| &f.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            self.members
+                .iter()
+                .all(|m| !m.is_static || !static_keys.contains(&m.key)),
+            "conflicting shared static field and method"
+        );
         ensure!(
             self.members
                 .iter()
@@ -423,6 +448,7 @@ mod tests {
             name: name.into(),
             type_mask,
             is_static: false,
+            initial_value: None,
         };
         assert!(validate_fields(&[field("a", 1), field("b", 160)]).is_ok());
         for invalid in [

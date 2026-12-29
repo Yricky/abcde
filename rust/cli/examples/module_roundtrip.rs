@@ -24,7 +24,7 @@ const RECORD: &str = "&roundtrip&1";
 #[derive(PartialOrd, Ord, PartialEq, Eq)]
 struct Shared {
     name: String,
-    fields: Vec<(String, u32, bool)>,
+    fields: Vec<(String, u32, bool, Option<String>)>,
     members: Vec<(String, bool, u32, u8, u32, bool)>,
     class_reads: BTreeSet<(usize, i64)>,
     imports: BTreeMap<(usize, bool, String, String), usize>,
@@ -85,8 +85,16 @@ impl Shared {
             fields: c
                 .fields
                 .iter()
-                .map(|f| (f.name.clone(), f.type_mask, f.is_static))
-                .collect(),
+                .map(|f| {
+                    let value = f
+                        .initial_value
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
+                    ensure!(value.is_some() == f.is_static, "missing static field value");
+                    Ok((f.name.clone(), f.type_mask, f.is_static, value))
+                })
+                .collect::<Result<_>>()?,
             members,
             class_reads,
             imports,
@@ -199,6 +207,7 @@ impl Surface {
                 .context("missing module record")?
         };
         let mut shared = vec![];
+        let mut static_classes = None;
         let mut concurrent = vec![];
         for method in &abc.methods {
             let Some(code) = &method.code else { continue };
@@ -221,12 +230,27 @@ impl Surface {
                 });
             }
             for i in instructions.iter().filter(|op| op.name == sendable::DEFINE) {
-                shared.push(Shared::read(
-                    &abc,
-                    isa,
-                    &m,
-                    &sendable::decode(&abc, method, i)?,
-                )?);
+                let mut class = sendable::decode(&abc, method, i)?;
+                if class.fields.iter().any(|f| f.is_static) {
+                    // Recheck the private static method and its receiver on
+                    // the freshly compiled bytecode before comparing values.
+                    let classes = match &mut static_classes {
+                        Some(classes) => classes,
+                        cache => cache.insert(
+                            recover_module(&abc, RECORD, isa)?
+                                .lowered
+                                .classes
+                                .into_iter()
+                                .filter_map(|origin| origin.sendable)
+                                .map(|c| ((c.owner_method, c.instruction_offset), c))
+                                .collect::<BTreeMap<_, _>>(),
+                        ),
+                    };
+                    class = classes
+                        .remove(&(method.offset, i.offset))
+                        .context("missing shared static definition")?;
+                }
+                shared.push(Shared::read(&abc, isa, &m, &class)?);
             }
         }
         Self::new(&m, shared, concurrent)

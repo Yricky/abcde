@@ -156,6 +156,9 @@ def check(directory):
                 ("bigint", "bigint", "18446744073709551615n", "esm"),
                 ("concurrent", "concurrent", '"use concurrent";', "arkts"),
                 ("sendable-fields", "sendable_fields", "payload: __abc_SharedType;", "arkts"),
+                ("sendable-defaults", "sendable_defaults", "static async total(arg0 = void 0, ...arg1)", "arkts"),
+                ("sendable-self", "sendable_self", "return new Holder()", "arkts"),
+                ("sendable-static", "sendable_static", "static first: number = -12;", "arkts"),
                 ("shared-module", "entry", 'from "&ledger&1"', "arkts"),
                 ("shared-module", "shared", '"use shared";', "arkts"),
             ]:

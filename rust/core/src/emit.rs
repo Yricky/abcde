@@ -1044,13 +1044,23 @@ impl<'a> Emitter<'a> {
         } else {
             a.ts_type_union_type(SPAN, types)
         };
+        let initial_value = field.initial_value.as_ref().and_then(|value| {
+            use crate::sendable::StaticValue;
+            Some(match value {
+                StaticValue::Undefined => return None,
+                StaticValue::Null => a.expression_null_literal(SPAN),
+                StaticValue::Bool(b) => a.expression_boolean_literal(SPAN, *b),
+                StaticValue::Number(n) => self.number(*n),
+                StaticValue::String(s) => a.expression_string_literal(SPAN, a.str(s), None),
+            })
+        });
         a.class_element_property_definition(
             SPAN,
             PropertyDefinitionType::PropertyDefinition,
             a.vec(),
             a.property_key_static_identifier(SPAN, a.str(&field.name)),
             Some(a.alloc_ts_type_annotation(SPAN, ty)),
-            None,
+            initial_value,
             false,
             field.is_static,
             false,

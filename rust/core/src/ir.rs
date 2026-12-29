@@ -202,7 +202,8 @@ pub enum Expr {
         /// It must never silently fall back to an ordinary ECMAScript class.
         #[serde(skip_serializing_if = "Option::is_none")]
         sendable_name: Option<String>,
-        /// Ordered Ark field layout. Constructor writes remain in the body.
+        /// Ordered Ark field layout with verified static values.
+        /// Instance writes remain in the constructor body.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         sendable_fields: Vec<crate::sendable::Field>,
         heritage: Option<Box<Expr>>,

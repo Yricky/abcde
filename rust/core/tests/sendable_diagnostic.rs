@@ -478,3 +478,123 @@ fn shared_self_rejects_foreign_levels_duplicate_stores_and_shadowing() {
         );
     }
 }
+
+#[test]
+fn shared_static_definitions_are_ordered_and_keep_initializer_provenance() {
+    use sendable::StaticValue as V;
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/sendable-static/o0.abc").as_slice(),
+        include_bytes!("fixtures/sendable-static/o2.abc"),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&sendable_static&1", &isa).unwrap();
+        let index = abcde::analysis::Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        let class = m.lowered.classes[0].sendable.as_ref().unwrap();
+        let initializer = class.static_initializer.as_ref().unwrap();
+        assert_eq!(initializer.writes.len(), 6);
+        assert!(initializer.writes.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            class.instruction_offset < initializer.definition_offset
+                && initializer.definition_offset < initializer.call_offset
+        );
+        assert_eq!(
+            class
+                .fields
+                .iter()
+                .map(|f| f.initial_value.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                Some(V::Number(-12.0)),
+                Some(V::Number(3.125)),
+                Some(V::Bool(true)),
+                Some(V::Undefined),
+                Some(V::Null),
+                Some(V::String("okay".into()))
+            ]
+        );
+        assert!(m.emit(ModuleFormat::EcmaScript).is_err());
+        for src in [
+            m.emit(ModuleFormat::ArkTs).unwrap(),
+            m.simplified_source(ModuleFormat::ArkTs).unwrap(),
+        ] {
+            assert!(src.contains("static first: number = -12;"));
+            assert!(src.contains("static info: string | undefined;"));
+            assert!(src.contains("static done: boolean = false;"));
+            let src = src
+                .replace(": string | undefined;", ";")
+                .replace(": number =", " =")
+                .replace(": boolean =", " =")
+                .replace(": null =", " =")
+                .replace(": string =", " =");
+            run_fixture(
+                &src,
+                r#"
+import assert from "node:assert/strict";
+const {M,Flags}=await import("data:text/javascript,"+encodeURIComponent($MODULE));
+assert.deepEqual(Object.keys(M),["first","pi","alive","info","end","text"]);
+assert.deepEqual([M.read(),M.pi,M.alive,M.info,M.end,M.text],[-12,3.125,true,undefined,null,"okay"]);
+assert.equal(Flags.done,false);
+assert.equal(M.list().length,1);
+assert.equal(M.list()[0].constructor,M);
+assert.equal(new M().count,1);
+"#,
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_wrong_static_receivers_keys_and_escaping_results() {
+    let isa = Isa::load().unwrap();
+    for what in ["receiver", "reload", "key", "this", "return"] {
+        let mut abc =
+            Abc::parse(include_bytes!("fixtures/sendable-static/o2.abc").to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&sendable_static&1", &isa).unwrap();
+        let class = m.lowered.classes[0].sendable.as_ref().unwrap();
+        let target = if matches!(what, "receiver" | "reload") {
+            class.owner_method
+        } else {
+            class.static_initializer.as_ref().unwrap().method
+        };
+        let code = abc
+            .methods
+            .iter_mut()
+            .find(|m| m.offset == target)
+            .unwrap()
+            .code
+            .as_mut()
+            .unwrap();
+        let ins = code.decode(&isa).unwrap();
+        let mut bytes = code.bytes.read().unwrap();
+        let at = |op: &str| ins.iter().position(|i| i.name == op).unwrap();
+        match what {
+            "receiver" => bytes[ins[at("callthis0")].offset as usize + 2] = 1,
+            "reload" => bytes[ins[at("callthis0") + 1].offset as usize + 1] = 1,
+            "key" => {
+                let keys = ins
+                    .iter()
+                    .filter(|i| i.name == "definepropertybyname")
+                    .map(|i| i.offset as usize + 2)
+                    .collect::<Vec<_>>();
+                bytes.copy_within(keys[0]..keys[0] + 2, keys[1]);
+            }
+            "this" => bytes[ins[at("definepropertybyname")].offset as usize + 4] = 0,
+            _ => {
+                *bytes.last_mut().unwrap() = (0..=255u8)
+                    .find(|b| isa.decode(&[*b]).is_ok_and(|v| v[0].name == "return"))
+                    .unwrap()
+            }
+        }
+        code.bytes = bytes.into();
+        let err = module::recover_module(&abc, "&sendable_static&1", &isa)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("unsupported_"),
+            "{what} {err:#}"
+        );
+    }
+}
