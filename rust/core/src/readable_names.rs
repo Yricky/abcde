@@ -171,6 +171,35 @@ impl Names {
     }
 }
 
+pub(crate) fn method_names(
+    function: &crate::ir::Function,
+    imports: &[Import],
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if imports.is_empty() || crate::simplify::direct_eval_body(&function.body) {
+        return map;
+    }
+    let mut names = Names::default();
+    names.binding(&function.name, true, None);
+    names.function(&function.params, &function.body);
+    names.import_names(imports, &mut map);
+    map
+}
+
+impl Names {
+    fn import_names(&mut self, imports: &[Import], map: &mut BTreeMap<String, String>) {
+        self.occupied
+            .extend(imports.iter().map(|i| i.local.clone()));
+        for import in imports {
+            if let Some(candidate) = &import.imported
+                && !self.class_names.contains(candidate)
+            {
+                self.choose(map, &import.local, candidate);
+            }
+        }
+    }
+}
+
 pub(crate) fn module_names(
     body: &[Statement],
     imports: &[Import],
@@ -183,22 +212,13 @@ pub(crate) fn module_names(
     }
     let mut names = Names::default();
     names.body(body, false);
-    names
-        .occupied
-        .extend(imports.iter().map(|i| i.local.clone()));
     names.occupied.extend(
         metadata
             .local_exports
             .iter()
             .map(|e| crate::module::slot_name(e.slot)),
     );
-    for import in imports {
-        if let Some(candidate) = &import.imported
-            && !names.class_names.contains(candidate)
-        {
-            names.choose(&mut map, &import.local, candidate);
-        }
-    }
+    names.import_names(imports, &mut map);
     for export in &metadata.local_exports {
         names.choose(
             &mut map,

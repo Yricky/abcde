@@ -31,20 +31,85 @@ pub mod source;
 
 use anyhow::{Context, Result};
 
-/// A method body reconstructed as a strict function, with ES imports when resolved.
-/// Import-bearing output is a module fragment, not a restored complete module.
+/// Standalone fragments cannot represent an enclosing loader wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodFormat {
+    EcmaScript,
+    ArkTs,
+}
+
+impl MethodFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EcmaScript => "esm",
+            Self::ArkTs => "arkts",
+        }
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::EcmaScript => "js",
+            Self::ArkTs => "ts",
+        }
+    }
+    pub fn validation(self) -> &'static str {
+        match self {
+            Self::EcmaScript => module::ModuleFormat::EcmaScript.validation(),
+            Self::ArkTs => module::ModuleFormat::ArkTs.validation(),
+        }
+    }
+}
+
+/// A strict function projection with the resolved requests used by its body.
 pub struct Decompiled {
+    pub format: MethodFormat,
     pub source: String,
     pub lowered: lower::Lowered,
 }
 
 impl Decompiled {
     pub fn simplified_source(&self) -> Result<String> {
-        self.lowered.simplified_source()
+        emit::emit_function_style(
+            &simplify::function(&self.lowered.function),
+            &self.lowered.imports,
+            true,
+            self.format,
+        )
+    }
+
+    pub fn output_kind(&self) -> &'static str {
+        if self.format == MethodFormat::ArkTs {
+            "arkts_method_fragment"
+        } else if self.lowered.imports.is_empty() {
+            "strict_callable_method_body"
+        } else {
+            "es_module_method_fragment"
+        }
     }
 }
 
 impl lower::Lowered {
+    pub fn method_format(&self) -> MethodFormat {
+        if self
+            .imports
+            .iter()
+            .any(|i| i.phase == metadata::RequestPhase::Lazy)
+        {
+            MethodFormat::ArkTs
+        } else {
+            MethodFormat::EcmaScript
+        }
+    }
+
+    pub fn into_method(self, format: MethodFormat) -> Result<Decompiled> {
+        let source = emit::emit_function_style(&self.function, &self.imports, false, format)
+            .context("ast_validation_failed")?;
+        Ok(Decompiled {
+            format,
+            source,
+            lowered: self,
+        })
+    }
+
     /// Emit a standalone method fragment. A recovered module or contextual
     /// template instead requires its own surrounding bindings and dialect.
     pub fn emit_method(&self) -> Result<String> {
@@ -69,7 +134,7 @@ pub fn recover_method(
 }
 
 pub fn decompile(abc: &abc::Abc, method: &abc::Method, isa: &isa::Isa) -> Result<Decompiled> {
-    decompiled(recover_method(abc, method, isa)?)
+    recover_method(abc, method, isa)?.into_method(MethodFormat::EcmaScript)
 }
 
 pub fn decompile_decoded(
@@ -87,12 +152,7 @@ pub fn decompile_decoded_with_isa(
     instructions: &[isa::Instruction],
     isa: &isa::Isa,
 ) -> Result<Decompiled> {
-    decompiled(lower::lower_with_isa(abc, method, instructions, isa)?)
-}
-
-fn decompiled(lowered: lower::Lowered) -> Result<Decompiled> {
-    let source = lowered.emit_method().context("ast_validation_failed")?;
-    Ok(Decompiled { source, lowered })
+    lower::lower_with_isa(abc, method, instructions, isa)?.into_method(MethodFormat::EcmaScript)
 }
 
 pub mod hap;

@@ -26,35 +26,54 @@ pub fn emit(function: &ir::Function) -> Result<String> {
 }
 
 pub fn emit_with_imports(function: &ir::Function, imports: &[ir::Import]) -> Result<String> {
-    emit_function_style(function, imports, false)
+    emit_function_style(function, imports, false, crate::MethodFormat::EcmaScript)
 }
 
 pub fn emit_simplified_function(function: &ir::Function, imports: &[ir::Import]) -> Result<String> {
-    emit_function_style(&crate::simplify::function(function), imports, true)
+    emit_function_style(
+        &crate::simplify::function(function),
+        imports,
+        true,
+        crate::MethodFormat::EcmaScript,
+    )
 }
 
-fn emit_function_style(
+pub(crate) fn emit_function_style(
     function: &ir::Function,
     imports: &[ir::Import],
     readable: bool,
+    format: crate::MethodFormat,
 ) -> Result<String> {
     let allocator = Allocator::default();
     let emitter = Emitter {
         ast: AstBuilder::new(&allocator),
-        arkts: false,
+        arkts: format == crate::MethodFormat::ArkTs,
         readable,
-        names: Default::default(),
+        names: if readable {
+            crate::readable_names::method_names(function, imports)
+        } else {
+            Default::default()
+        },
     };
     let mut program = emitter.program(function)?;
     let mut body = emitter.ast.vec_with_capacity(imports.len() + 1);
-    for import in imports {
+    let mut lazy = std::collections::BTreeSet::new();
+    let mut ordered = imports.iter().collect::<Vec<_>>();
+    if emitter.arkts {
+        // Only requests used by the method are present. Retain the original
+        // relative order and keep eager and lazy references distinct.
+        ordered.sort_by_key(|import| import.module_request_index);
+    }
+    for import in ordered {
+        if import.phase == crate::metadata::RequestPhase::Lazy {
+            lazy.insert(body.len());
+        }
         body.push(emitter.import(import)?);
     }
     body.extend(program.body);
     program.body = body;
-    let source = Codegen::new().build(&program).code;
-    validate(&source).context("generated JavaScript failed Oxc validation")?;
-    Ok(source)
+    print_program(emitter.ast, program, &lazy)
+        .context("generated method projection failed Oxc validation")
 }
 
 /// Module requests are emitted first in their original evaluation order, including
@@ -315,9 +334,18 @@ fn emit_module_style(
         directives(),
         statements,
     );
+    print_program(a, program, &lazy_declarations)
+        .context("generated module projection failed Oxc validation")
+}
+
+fn print_program<'a>(
+    a: AstBuilder<'a>,
+    program: Program<'a>,
+    lazy_declarations: &std::collections::BTreeSet<usize>,
+) -> Result<String> {
+    let source_type = program.source_type;
     let source = Codegen::new().build(&program).code;
-    validate_with_type(&source, source_type)
-        .context("generated module projection failed Oxc validation")?;
+    validate_with_type(&source, source_type)?;
     if lazy_declarations.is_empty() {
         return Ok(source);
     }
@@ -325,8 +353,16 @@ fn emit_module_style(
     // Print each structured declaration separately, adapting only its import
     // keyword. The body and all export nodes remain direct Oxc AST output.
     // The validated ordinary-import projection is not Ark semantic validation.
-    let mut source = if metadata.shared {
-        let prologue = a.program(SPAN, source_type, "", a.vec(), None, directives(), a.vec());
+    let mut source = if !program.directives.is_empty() {
+        let prologue = a.program(
+            SPAN,
+            source_type,
+            "",
+            a.vec(),
+            None,
+            program.directives,
+            a.vec(),
+        );
         Codegen::new().build(&prologue).code
     } else {
         String::new()
@@ -534,7 +570,11 @@ impl<'a> Emitter<'a> {
         );
         Ok(a.program(
             SPAN,
-            SourceType::mjs(),
+            if self.arkts {
+                SourceType::ts()
+            } else {
+                SourceType::mjs()
+            },
             "",
             a.vec(),
             None,

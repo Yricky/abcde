@@ -21,12 +21,12 @@ const USAGE: &str = "abcde — Ark ABC → CFG → source IR → Oxc AST → Jav
 
   abcde inspect <file.abc|file.hap> [--entry ets/modules.abc] [--filter text] [--limit 20]
   abcde disasm <input> --method 0xOFFSET [--entry name] [--out instructions.json]
-  abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json] [--view full|simplified]
+  abcde decompile <input> --method 0xOFFSET [--entry name] [--out method.js] [--ir method.ir.json] [--format esm|arkts] [--view full|simplified]
   abcde method-ir <input> --method 0xOFFSET [--entry name] --out method.ir.json
   abcde module-ir <input> --record <exact-record-name> [--entry name] --out module.ir.json
   abcde module <input> --record <exact-record-name> [--entry name] [--out module.mjs] [--ir module.ir.json] [--format esm|arkts|commonjs] [--view full|simplified]
   abcde scan-modules <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts|commonjs]
-  abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all]
+  abcde scan <input> --out <new-report-directory> [--limit N] [--emit-all] [--format esm|arkts]
   abcde index-contexts <input> --out <new-report-directory>
   abcde context-ir <input> --context <explicit-context-id> [--entry name] --out <new-ir-file>
 
@@ -37,7 +37,8 @@ index-contexts discovers relationships independently of whole-function generatio
 scan processes every ABC entry and every method by default. It records failures explicitly.
 Method output consists of reconstructed fragments. Module output preserves the verified record loader.
 --emit-all writes each supported method/module. Scans normally retain 20 source/IR samples per ABC.
---format defaults to esm (.mjs). commonjs emits a verified loader body (.cjs).
+--format defaults to esm (.js methods, .mjs modules). arkts allows lazy imports in .ts fragments.
+commonjs emits a verified module loader body (.cjs).
 arkts requires the Ark compiler/runtime. scan-modules --format arkts keeps CommonJS records as .cjs alongside .ts files.
 ";
 
@@ -111,11 +112,11 @@ impl Args {
         let allowed: &[&str] = match command.as_str() {
             "inspect" => &["--entry", "--filter", "--limit"],
             "disasm" => &["--entry", "--method", "--out"],
-            "decompile" => &["--entry", "--method", "--out", "--ir", "--view"],
+            "decompile" => &["--entry", "--method", "--out", "--ir", "--view", "--format"],
             "method-ir" => &["--entry", "--method", "--out"],
             "module-ir" => &["--entry", "--record", "--out"],
             "module" => &["--entry", "--record", "--out", "--ir", "--format", "--view"],
-            "scan" => &["--out", "--limit"],
+            "scan" => &["--out", "--limit", "--format"],
             "scan-modules" => &["--out", "--limit", "--format"],
             "index-contexts" => &["--out"],
             "context-ir" => &["--entry", "--context", "--out"],
@@ -138,6 +139,11 @@ impl Args {
             );
         }
         if let Some(format) = options.get("--format") {
+            ensure!(
+                !matches!(command.as_str(), "decompile" | "scan")
+                    || matches!(format.as_str(), "esm" | "arkts"),
+                "invalid method --format: expected esm or arkts"
+            );
             ensure!(
                 matches!(format.as_str(), "esm" | "arkts" | "commonjs"),
                 "invalid --format: expected esm, arkts or commonjs"
@@ -177,6 +183,13 @@ impl Args {
             Ok(std::borrow::Cow::Borrowed(full))
         }
     }
+    fn method_format(&self) -> abcde::MethodFormat {
+        if self.get("--format") == Some("arkts") {
+            abcde::MethodFormat::ArkTs
+        } else {
+            abcde::MethodFormat::EcmaScript
+        }
+    }
     fn module_format(&self) -> ModuleFormat {
         match self.get("--format") {
             Some("arkts") => ModuleFormat::ArkTs,
@@ -186,7 +199,10 @@ impl Args {
     }
     fn scan_kind(&self) -> &'static str {
         if self.command != "scan-modules" {
-            return "method_fragments";
+            return match self.method_format() {
+                abcde::MethodFormat::ArkTs => "arkts_method_fragments",
+                abcde::MethodFormat::EcmaScript => "method_fragments",
+            };
         }
         match self.module_format() {
             ModuleFormat::ArkTs => "recovered_arkts_modules",
@@ -343,7 +359,7 @@ fn run() -> Result<()> {
             args.get("--out"),
         );
     }
-    let result = abcde::decompile(&abc, method, &isa)?;
+    let result = abcde::recover_method(&abc, method, &isa)?.into_method(args.method_format())?;
     for diagnostic in &result.lowered.diagnostics {
         eprintln!("note: {diagnostic}");
     }
@@ -370,7 +386,7 @@ fn sidecar(result: &abcde::Decompiled, method: &Method) -> serde_json::Value {
         "exception_origins":result.lowered.exception_origins,"property_definitions":result.lowered.property_definitions,"module_origins":result.lowered.module_origins,"classes":result.lowered.classes,"closures":result.lowered.closures,"lexical_slots":result.lowered.lexical_slots,"lexical_environments":result.lowered.lexical_environments,"literal_buffers":result.lowered.literal_buffers,
         "elided_lexical_offsets":result.lowered.elided_lexical_offsets,
         "origin_unit":"byte offset relative to method code; synthetic nodes have empty offsets",
-        "output_kind":if result.lowered.imports.is_empty(){"strict_callable_method_body"}else{"es_module_method_fragment"},"original_source_recovered":false})
+        "output_kind":result.output_kind(),"source_format":result.format.name(),"source_validation":result.format.validation(),"original_source_recovered":false})
 }
 
 fn output(text: &str, path: Option<&str>) -> Result<()> {
@@ -536,6 +552,7 @@ struct Counts {
     lowering_failed: usize,
     ast_validation_failed: usize,
     emitted_with_imports: usize,
+    emitted_with_lazy_imports: usize,
     emitted_with_lexical_environments: usize,
     emitted_with_literal_buffers: usize,
     emitted_with_closures: usize,
@@ -649,7 +666,9 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                         for i in &instructions {
                             *opcode_counts.entry(i.name.clone()).or_default() += 1;
                         }
-                        match abcde::decompile_decoded_with_isa(&abc, method, &instructions, isa) {
+                        match abcde::lower::lower_with_isa(&abc, method, &instructions, isa)
+                            .and_then(|lowered| lowered.into_method(args.method_format()))
+                        {
                             Err(error) => {
                                 let text = format!("{error:#}");
                                 let status = if text.starts_with("ast_validation_failed") {
@@ -715,12 +734,12 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                                     counts.structured += 1;
                                 }
                                 record["status"] = "emitted".into();
-                                record["output_kind"] = if result.lowered.imports.is_empty() {
-                                    "strict_callable_method_body"
-                                } else {
-                                    "es_module_method_fragment"
-                                }
-                                .into();
+                                counts.emitted_with_lazy_imports += usize::from(
+                                    result.lowered.method_format() == abcde::MethodFormat::ArkTs,
+                                );
+                                record["output_kind"] = result.output_kind().into();
+                                record["source_format"] = result.format.name().into();
+                                record["source_validation"] = result.format.validation().into();
                                 record["state_machine"] = result.lowered.state_machine.into();
                                 record["function_name"] =
                                     result.lowered.function.name.clone().into();
@@ -737,12 +756,13 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                                 record["literal_buffers"] = result.lowered.literal_buffers.into();
                                 if args.emit_all || samples.len() < 20 {
                                     let base = format!("method-{:x}", method.offset);
-                                    fs::write(dir.join(format!("{base}.js")), &result.source)?;
+                                    let file = format!("{base}.{}", result.format.extension());
+                                    fs::write(dir.join(&file), &result.source)?;
                                     write_json(
                                         &dir.join(format!("{base}.ir.json")),
                                         &sidecar(&result, method),
                                     )?;
-                                    record["source_file"] = format!("{base}.js").into();
+                                    record["source_file"] = file.into();
                                     if samples.len() < 20 {
                                         samples.push(record.clone());
                                     }
@@ -756,7 +776,7 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
             records.write_all(b"\n")?;
             if counts.methods_scanned.is_multiple_of(25_000) {
                 eprintln!(
-                    "{entry}: {}/{} methods, {} JS emitted",
+                    "{entry}: {}/{} methods, {} fragments emitted",
                     counts.methods_scanned, counts.methods_total, counts.emitted
                 );
             }
@@ -781,7 +801,11 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
         ]
     } else {
         vec![
-            "Every emitted function passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program.",
+            if args.method_format() == abcde::MethodFormat::ArkTs {
+                "Oxc validates each ordinary-import projection. Lazy imports require an Ark compiler and the original loader for execution."
+            } else {
+                "Every emitted function passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program."
+            },
             "Counts distinguish decode coverage from source lowering coverage. Unsupported methods have no generated stubs.",
             "Method fragments preserve resolved imports; module initialization requires the separate module command. Unresolved outer closures, unproven exception regions and original TypeScript types are not reconstructed.",
             "Root methods remain callable projections requiring the original invocation environment. Supported nested definefunc bodies retain normal/arrow kind or proven async kind with ordinary awaits and lexical captures; other kinds and ambiguous environments are rejected.",
@@ -792,6 +816,7 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
         "elapsed_seconds":started.elapsed().as_secs_f64(),"method_limit_per_abc":if args.command=="scan" {args.get("--limit")} else {None},
         "record_limit_per_abc":if args.command=="scan-modules" {args.get("--limit")} else {None},
         "output_kind":args.scan_kind(),
+        "method_format":if args.command == "scan" {Some(args.method_format().name())} else {None},
         "module_format":if args.command == "scan-modules" {Some(args.get("--format").unwrap_or("esm"))} else {None},"original_source_recovered":false,"complete":reports.iter().all(|e|e["complete"]==true),
         "notes":notes,"entries":reports});
     write_json(&out.join("summary.json"), &report)?;

@@ -405,3 +405,36 @@ fn avoid_duplicate_bare_imports_without_reordering_requests_or_erasing_side_effe
         ]
     );
 }
+
+#[test]
+fn method_import_names_respect_the_wrapper_and_nested_parameters() {
+    let f = Function {
+        flavor: FunctionFlavor::Sync,
+        name: "wrapper".into(),
+        params: vec!["arg0".into()],
+        has_rest: false,
+        body: vec![stmt(Stmt::Return(Some(closure(
+            &["nested"],
+            vec![stmt(Stmt::Return(Some(Expr::name("__abc_import_0"))))],
+        ))))],
+    };
+    for name in [
+        "arg0",
+        "wrapper",
+        "nested",
+        "eval",
+        "arguments",
+        "Object",
+        "wrong-name",
+    ] {
+        let source =
+            emit::emit_simplified_function(&f, &[import("__abc_import_0", name, false)]).unwrap();
+        assert!(source.contains(" as __abc_import_0"), "{source}");
+    }
+    let source =
+        emit::emit_simplified_function(&f, &[import("__abc_import_0", "Codec", false)]).unwrap();
+    assert!(
+        source.contains("import { Codec }") && source.contains("return Codec;"),
+        "{source}"
+    );
+}

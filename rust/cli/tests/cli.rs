@@ -719,3 +719,97 @@ fn source_view_is_opt_in_and_keeps_pre_simplification_ir_for_methods_and_modules
         "duplicate option",
     );
 }
+
+#[test]
+fn ark_method_fragments_preserve_lazy_bindings_without_relaxing_default_js() {
+    let temp = Workspace::new();
+    let bytes = include_bytes!("../../server-app/tests/fixtures/lazy-import.abc");
+    let abc = Abc::parse(bytes.to_vec()).unwrap();
+    let method = abc
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("#change"))
+        .unwrap();
+    let offset = format!("0x{:x}", method.offset);
+    let input = temp.path("lazy.abc");
+    fs::write(&input, bytes).unwrap();
+    let mut full = None;
+    for mode in ["full", "simplified"] {
+        let ir = temp.path(&format!("{mode}.json"));
+        let result = success(&[
+            "decompile",
+            path(&input),
+            "--method",
+            &offset,
+            "--format",
+            "arkts",
+            "--view",
+            mode,
+            "--ir",
+            path(&ir),
+        ]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(text.matches("import lazy ").count(), 2);
+        let metadata = read_json(&ir);
+        assert_eq!(metadata["output_kind"], "arkts_method_fragment");
+        assert_eq!(metadata["source_format"], "arkts");
+        assert_eq!(
+            metadata["source_validation"],
+            "oxc_projection_ark_imports_unchecked"
+        );
+        assert!(
+            metadata["imports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["phase"] == "Lazy")
+        );
+        if mode == "full" {
+            assert!(text.contains("update as __abc_import_"));
+            full = Some(metadata);
+        } else {
+            assert!(
+                text.contains("update();")
+                    && text.contains("return value;")
+                    && !text.contains("__abc_import_"),
+                "{text}"
+            );
+            assert_eq!(Some(metadata), full);
+        }
+    }
+    let out = temp.path("ark");
+    success(&[
+        "scan",
+        path(&input),
+        "--out",
+        path(&out),
+        "--format",
+        "arkts",
+        "--emit-all",
+    ]);
+    let info = read_json(&out.join("summary.json"));
+    assert_eq!(info["method_format"], "arkts");
+    assert_eq!(info["output_kind"], "arkts_method_fragments");
+    assert_eq!(info["entries"][0]["counts"]["emitted_with_lazy_imports"], 3);
+    assert_eq!(info["entries"][0]["counts"]["ast_validation_failed"], 0);
+    let source =
+        fs::read_to_string(out.join(format!("abc-0/method-{:x}.ts", method.offset))).unwrap();
+    assert!(source.contains("import lazy"));
+    for cmd in ["decompile", "scan"] {
+        failure(
+            &[cmd, path(&input), "--format", "commonjs"],
+            "invalid method --format",
+        );
+    }
+    failure(
+        &[
+            "decompile",
+            path(&input),
+            "--method",
+            &offset,
+            "--format",
+            "esm",
+        ],
+        "unsupported_lazy_module_requests",
+    );
+}
