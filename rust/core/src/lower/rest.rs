@@ -5,7 +5,6 @@
 use crate::{
     abc::Code,
     cfg::{is_exit, is_jump, jump_target},
-    classes::Role,
     effects::{Effect, effect},
     exception::{Dispatch, ExceptionLayout},
     flow::{dead_before_read, reads_register, writes_register},
@@ -24,7 +23,6 @@ pub(super) fn verify(
     code: &Code,
     ins: &[Instruction],
     layout: &ExceptionLayout,
-    role: Role,
     module_entry: bool,
 ) -> Result<Rest> {
     let mut copies = ins
@@ -38,7 +36,6 @@ pub(super) fn verify(
     let slot = limit - 1;
     ensure!(
         !module_entry
-            && !role.sendable()
             && copies.next().is_none()
             && code.num_args >= 4
             && copy.operand(0)? == i64::from(code.num_args) - 4,

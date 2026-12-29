@@ -602,6 +602,7 @@ fn named_class_inner_scope_never_resolves_to_an_import_of_the_same_name() {
         sendable_fields: vec![],
         heritage: None,
         constructor: ClassFunction {
+            literal_length: None,
             flavor: FunctionFlavor::Sync,
             has_rest: false,
             params: vec![],

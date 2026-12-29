@@ -25,7 +25,7 @@ const RECORD: &str = "&roundtrip&1";
 struct Shared {
     name: String,
     fields: Vec<(String, u32, bool)>,
-    members: Vec<(String, bool, u32, u8)>,
+    members: Vec<(String, bool, u32, u8, u32, bool)>,
     imports: BTreeMap<(usize, bool, String, String), usize>,
 }
 
@@ -42,13 +42,20 @@ impl Shared {
             std::iter::once(ctor).chain(functions).enumerate()
         {
             let method = abc.method(offset).context("missing class member")?;
-            members.push((key.to_owned(), is_static, length, method.function_kind()));
-            for op in method
-                .code
-                .as_ref()
-                .context("missing member code")?
-                .decode(isa)?
-            {
+            let code = method.code.as_ref().context("missing member code")?;
+            let instructions = code.decode(isa)?;
+            let rest = instructions
+                .iter()
+                .any(|op| matches!(op.name.as_str(), "copyrestargs" | "wide.copyrestargs"));
+            members.push((
+                key.to_owned(),
+                is_static,
+                length,
+                method.function_kind(),
+                code.num_args,
+                rest,
+            ));
+            for op in instructions {
                 if op.name.contains("sendableexternalmodulevar")
                     || op.name.contains("lazysendablemodulevar")
                 {

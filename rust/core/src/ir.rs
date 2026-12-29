@@ -215,6 +215,10 @@ pub enum Expr {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ClassFunction {
+    /// First optional parameter in a shared class. The body retains the
+    /// original default expressions and their evaluation order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal_length: Option<u32>,
     pub flavor: FunctionFlavor,
     pub params: Vec<String>,
     /// The last binding receives the native rest array.

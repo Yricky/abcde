@@ -302,6 +302,7 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
             sendable_fields: vec![],
             heritage: None,
             constructor: ClassFunction {
+                literal_length: None,
                 flavor: FunctionFlavor::Sync,
                 has_rest: false,
                 params: vec![],
@@ -311,6 +312,7 @@ fn unicode_names_are_allowed_and_class_method_shadowing_is_respected() {
                 key: "read".into(),
                 is_static: true,
                 function: ClassFunction {
+                    literal_length: None,
                     flavor: FunctionFlavor::Sync,
                     has_rest: false,
                     params: vec!["CameraRule".into()],
@@ -339,6 +341,7 @@ fn intrinsic_realm_object_and_named_class_scope_block_import_shadowing() {
                 sendable_fields: vec![],
                 heritage: None,
                 constructor: ClassFunction {
+                    literal_length: None,
                     flavor: FunctionFlavor::Sync,
                     has_rest: false,
                     params: vec![],

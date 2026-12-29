@@ -196,12 +196,12 @@ impl SendableClass {
     ) -> Result<()> {
         let (name, length) = member.map_or((&self.name, self.length), |m| (&m.key, m.length));
         ensure!(
-            child.function_kind() == 0
+            (child.function_kind() == 0 || member.is_some() && child.function_kind() == 4)
                 && crate::lower::runtime_function_name(&child.name) == *name
-                && child
-                    .code
-                    .as_ref()
-                    .is_some_and(|c| c.num_args.checked_sub(3) == Some(length)),
+                && child.code.as_ref().is_some_and(|c| c
+                    .num_args
+                    .checked_sub(3)
+                    .is_some_and(|arity| length <= arity)),
             "unrepresentable shared method name, kind or length"
         );
         for i in instructions {

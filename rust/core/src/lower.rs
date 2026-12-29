@@ -274,6 +274,7 @@ fn lower_inner(
         instructions,
         context.active[0],
         role.has_new_target(),
+        role.sendable(),
     )?;
     let mut async_origins = async_recovery
         .as_ref()
@@ -324,7 +325,6 @@ fn lower_inner(
         code,
         instructions,
         &layout,
-        role,
         module_state.is_some_and(|s| s.entry == method.offset),
     )?;
     let iterations = crate::iteration::Iterations::verify(abc, method, code, &normalized, &layout)?;
@@ -552,7 +552,22 @@ fn lower_inner(
                             format!("class_body at 0x{:x} -> 0x{child_id:x}", ins.offset)
                         })?;
                     names.push(runtime_function_name(&child.name));
+                    let literal_length = if let Some(class) = &shared {
+                        let length = index
+                            .checked_sub(1)
+                            .map_or(class.length, |idx| class.members[idx].length);
+                        let fixed =
+                            nested.function.params.len() - usize::from(nested.function.has_rest);
+                        ensure!(
+                            length as usize <= fixed,
+                            "unsupported_sendable_class: method length exceeds fixed parameter count"
+                        );
+                        (length as usize != fixed).then_some(length)
+                    } else {
+                        None
+                    };
                     functions.push(crate::ir::ClassFunction {
+                        literal_length,
                         flavor: nested.function.flavor,
                         has_rest: nested.function.has_rest,
                         params: nested.function.params,

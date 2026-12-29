@@ -805,6 +805,7 @@ impl ContextIndex {
             parent.module_entry,
             matches!(method.function_kind(), 4 | 7)
                 && matches!(parent.role.as_str(), "function" | "object_method"),
+            false,
         )? {
             Some(async_body) => (
                 std::borrow::Cow::Owned(async_body.instructions),

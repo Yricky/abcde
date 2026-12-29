@@ -1076,6 +1076,17 @@ impl<'a> Emitter<'a> {
                 && (!constructor || function.flavor == ir::FunctionFlavor::Sync),
             "async constructor is invalid"
         );
+        ensure!(
+            function.literal_length.is_none_or(|length| {
+                sendable
+                    && (length as usize)
+                        < function
+                            .params
+                            .len()
+                            .saturating_sub(usize::from(function.has_rest))
+            }),
+            "invalid shared method length"
+        );
         let directives = if sendable && constructor {
             a.vec1(a.directive(
                 SPAN,
@@ -1094,7 +1105,7 @@ impl<'a> Emitter<'a> {
             false,
             NONE,
             NONE,
-            self.parameters(&function.params, function.has_rest)?,
+            self.method_parameters(&function.params, function.has_rest, function.literal_length)?,
             NONE,
             Some(a.function_body(SPAN, directives, self.statements(&function.body)?)),
         );
@@ -1840,6 +1851,7 @@ mod tests {
             sendable_fields: vec![],
             heritage: None,
             constructor: ir::ClassFunction {
+                literal_length: None,
                 flavor: ir::FunctionFlavor::Async,
                 has_rest: false,
                 params: vec![],

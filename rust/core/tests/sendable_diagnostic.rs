@@ -288,3 +288,77 @@ fn lost_reference_names_retain_metadata_without_guessing_the_original_type() {
         assert!(format!("{err:#}").contains("unsupported shared field type mask 0x88"));
     }
 }
+
+#[test]
+fn shared_defaults_rest_and_async_preserve_arity_and_evaluation() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/sendable-defaults/o0.abc").as_slice(),
+        include_bytes!("fixtures/sendable-defaults/o2.abc"),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&sendable_defaults&1", &isa).unwrap();
+        let index = abcde::analysis::Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        assert_eq!(m.lowered.async_origins.len(), 1);
+        for source in [
+            m.emit(ModuleFormat::ArkTs).unwrap(),
+            m.simplified_source(ModuleFormat::ArkTs).unwrap(),
+        ] {
+            for text in [
+                "constructor(arg0 = void 0)",
+                "add(arg0, arg1 = void 0)",
+                "size(arg0, ...arg1)",
+                "static async total(arg0 = void 0, ...arg1)",
+            ] {
+                assert!(source.contains(text), "{source}");
+            }
+            // Run only this synthetic fixture, erasing its single TS annotation.
+            let script = r#"
+import assert from "node:assert/strict";
+const C = (await import("data:text/javascript," + encodeURIComponent($MODULE))).M;
+assert.deepEqual([C.length, C.prototype.add.length, C.prototype.size.length, C.first.length, C.total.length], [0,1,1,0,0]);
+const v = new C();
+assert.equal(v.add(4),11);
+assert.equal(new C(5).add(4,0),9);
+assert.equal(v.size(3,0,1),5);
+assert.equal(C.first(),10);
+assert.equal(C.first(7),7);
+assert.equal(await C.total(undefined,1,2),3);
+assert.equal(await C.total(Promise.resolve(8),1),9);
+await assert.rejects(C.total(Promise.reject(new Error("sample"))), /sample/);
+"#;
+            let script = script.replace(
+                "$MODULE",
+                &serde_json::to_string(&source.replace("count: number;", "count;")).unwrap(),
+            );
+            let output = std::process::Command::new(
+                std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
+            )
+            .args(["--input-type=module", "-e", &script])
+            .output()
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_length_cannot_exceed_fixed_parameter_slots() {
+    let isa = Isa::load().unwrap();
+    let mut abc = Abc::parse(include_bytes!("fixtures/sendable-defaults/o2.abc").to_vec()).unwrap();
+    let member = abc
+        .methods
+        .iter_mut()
+        .find(|m| m.name.ends_with("#add"))
+        .unwrap();
+    member.code.as_mut().unwrap().num_args = 3;
+    let err = module::recover_module(&abc, "&sendable_defaults&1", &isa)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("unrepresentable shared method"));
+}

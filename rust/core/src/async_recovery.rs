@@ -43,6 +43,7 @@ pub(crate) fn normalize(
     instructions: &[Instruction],
     root: u32,
     allow_new_target: bool,
+    shared_member: bool,
 ) -> Result<Option<Recovery>> {
     Ok(
         if matches!(method.function_kind(), 4 | 6)
@@ -50,19 +51,21 @@ pub(crate) fn normalize(
                 && instructions.iter().any(|i| i.name == "asyncfunctionenter")
         {
             Some(
-                recover_inner(method, instructions, allow_new_target).map_err(|error| {
-                    let category = if crate::budget::is_async_analysis_limit(&error) {
-                        "async_analysis_limit"
-                    } else {
-                        "unsupported_async_protocol"
-                    };
-                    error.context(format!(
-                        "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
-                        root,
-                        method.offset,
-                        instructions.first().map_or(0, |i| i.offset)
-                    ))
-                })?,
+                recover_inner(method, instructions, allow_new_target, shared_member).map_err(
+                    |error| {
+                        let category = if crate::budget::is_async_analysis_limit(&error) {
+                            "async_analysis_limit"
+                        } else {
+                            "unsupported_async_protocol"
+                        };
+                        error.context(format!(
+                            "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
+                            root,
+                            method.offset,
+                            instructions.first().map_or(0, |i| i.offset)
+                        ))
+                    },
+                )?,
             )
         } else {
             None
@@ -75,13 +78,14 @@ pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery
         method.function_kind() != 7,
         "unsupported_concurrent_context: verify notifications before async recovery"
     );
-    recover_inner(method, instructions, false)
+    recover_inner(method, instructions, false, false)
 }
 
 fn recover_inner(
     method: &Method,
     instructions: &[Instruction],
     allow_new_target: bool,
+    shared_member: bool,
 ) -> Result<Recovery> {
     let code = method.code.as_ref().context("async method has no code")?;
     ensure!(
@@ -552,7 +556,8 @@ fn recover_inner(
                 && !name.contains("resume")
                 && !name.contains("generator")
                 && !name.contains("concurrent")
-                && !name.contains("sendable"),
+                && (!name.contains("sendable")
+                    || shared_member && crate::sendable::shared_import(name).is_some()),
             "pc 0x{:x}: unsupported protocol {}",
             i.offset,
             name
