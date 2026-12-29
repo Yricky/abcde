@@ -105,6 +105,7 @@ pub struct Lowered {
     pub property_definitions: usize,
     pub module_origins: Vec<crate::module::SlotOrigin>,
     pub async_origins: Vec<crate::async_recovery::AsyncOrigin>,
+    pub concurrent_origins: Vec<crate::concurrent::ConcurrentOrigin>,
     pub exception_origins: Vec<crate::exception::ExceptionOrigin>,
 }
 
@@ -258,6 +259,16 @@ fn lower_inner(
     if method.function_kind() == 6 && method.offset == wrapper.offset {
         check_arrow(code, instructions)?;
     }
+    ensure!(
+        method.function_kind() != 7
+            || context.arkts && role == crate::classes::Role::Ordinary && module_state.is_some(),
+        "unsupported_concurrent_context: requires a verified ArkTS function creation"
+    );
+    let concurrent = crate::concurrent::normalize(abc, method, instructions)?;
+    let instructions = concurrent
+        .as_ref()
+        .map_or(instructions, |c| c.instructions.as_slice());
+    let mut concurrent_origins = Vec::new();
     let async_recovery = crate::async_recovery::normalize(
         method,
         instructions,
@@ -552,6 +563,7 @@ fn lower_inner(
                     classes.extend(nested.classes);
                     exception_origins.extend(nested.exception_origins);
                     async_origins.extend(nested.async_origins);
+                    concurrent_origins.extend(nested.concurrent_origins);
                     property_definitions += nested.property_definitions;
                     module_bindings.origins.extend(nested.module_origins);
                     for import in nested.imports {
@@ -659,7 +671,7 @@ fn lower_inner(
                         if is_method {
                             matches!(kind, 0 | 4)
                         } else {
-                            matches!(kind, 1 | 2 | 4 | 6)
+                            matches!(kind, 1 | 2 | 4 | 6 | 7)
                         },
                         "unsupported_closure_kind: {kind} for {}",
                         ins.name
@@ -688,7 +700,7 @@ fn lower_inner(
                                 && class_recovery.class_homes.contains(&ins.offset)
                             {
                                 crate::classes::Role::InstalledMethod(child_id)
-                            } else if !is_method && matches!(kind, 1 | 4) {
+                            } else if !is_method && matches!(kind, 1 | 4 | 7) {
                                 crate::classes::Role::Ordinary
                             } else {
                                 role.for_child(method.offset, matches!(kind, 2 | 6))
@@ -728,6 +740,7 @@ fn lower_inner(
                     classes.extend(nested.classes);
                     exception_origins.extend(nested.exception_origins);
                     async_origins.extend(nested.async_origins);
+                    concurrent_origins.extend(nested.concurrent_origins);
                     property_definitions += nested.property_definitions;
                     module_bindings.origins.extend(nested.module_origins);
                     for import in nested.imports {
@@ -972,14 +985,39 @@ fn lower_inner(
         }));
     }
     declarations.extend(body);
+    if let Some(verified) = &concurrent {
+        let outside = capture.environments().into_iter().collect::<BTreeSet<_>>();
+        ensure!(
+            module_bindings.origins.is_empty()
+                && concurrent_origins.is_empty()
+                && lexical
+                    .slots
+                    .iter()
+                    .all(|s| !outside.contains(&(s.owner_method, s.environment_offset))),
+            "unsupported_concurrent_capture: only local bindings and module imports are supported"
+        );
+        ensure!(
+            bindings
+                .imports
+                .iter()
+                .map(|i| i.module_request_index)
+                .collect::<BTreeSet<_>>()
+                == verified.origin.module_requests,
+            "unsupported_concurrent_requests: dependency set differs from verified imports"
+        );
+        dead_copies.extend(&verified.removed);
+        concurrent_origins.push(verified.origin.clone());
+        diagnostics.insert("Concurrent functions require Ark's native use concurrent directive, module dependencies and result callback.".into());
+    }
     SetOwner(method.offset).visit_body(&mut declarations);
     Ok(Lowered {
         invocations,
         function: Function {
-            flavor: if async_recovery.is_some() {
-                FunctionFlavor::Async
-            } else {
-                FunctionFlavor::Sync
+            flavor: match (method.function_kind() == 7, async_recovery.is_some()) {
+                (false, false) => FunctionFlavor::Sync,
+                (false, true) => FunctionFlavor::Async,
+                (true, false) => FunctionFlavor::Concurrent,
+                (true, true) => FunctionFlavor::AsyncConcurrent,
             },
             name: function_name(method),
             has_rest: rest.present,
@@ -1024,6 +1062,7 @@ fn lower_inner(
         module_origins: module_bindings.origins,
         exception_origins,
         async_origins,
+        concurrent_origins,
     })
 }
 
@@ -1739,7 +1778,7 @@ pub(crate) fn lower_context_template(
     module: &crate::module::State,
 ) -> Result<Lowered> {
     ensure!(
-        matches!(method.function_kind(), 1 | 2 | 4 | 6),
+        matches!(method.function_kind(), 1 | 2 | 4 | 6 | 7),
         "NEEDS_CONTEXT: unsupported template function kind"
     );
     if method.function_kind() == 2 {
@@ -1748,7 +1787,7 @@ pub(crate) fn lower_context_template(
     }
     let mut context = ClosureContext {
         isa,
-        arkts: false,
+        arkts: method.function_kind() == 7,
         active: vec![],
         expansions: BTreeMap::new(),
         instances: 0,
@@ -1760,7 +1799,7 @@ pub(crate) fn lower_context_template(
         instructions,
         capture,
         Some(module),
-        if matches!(method.function_kind(), 1 | 4) {
+        if matches!(method.function_kind(), 1 | 4 | 7) {
             crate::classes::Role::Ordinary
         } else {
             crate::classes::Role::Function

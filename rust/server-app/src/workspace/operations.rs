@@ -532,9 +532,11 @@ impl State {
                 // unsupported peer method must not hide the other definitions.
                 let mut methods = Vec::new();
                 let mut sendable_classes = Vec::new();
+                let mut has_concurrent = false;
                 let mut sendable_diagnostics = Vec::new();
                 let mut remaining = Some(100_000_usize);
                 for method in abc.methods.iter().filter(|m| m.class_name == record) {
+                    has_concurrent |= method.function_kind() == 7;
                     methods.push(brief(method));
                     ctx.check()?;
                     let Some(code) = &method.code else { continue };
@@ -585,7 +587,8 @@ impl State {
                 let recovered = if let Some(error) = metadata_error {
                     Err(error)
                 } else {
-                    let format = if !sendable_classes.is_empty()
+                    let format = if has_concurrent
+                        || !sendable_classes.is_empty()
                         || metadata.as_ref().is_some_and(|m| m.has_lazy_requests())
                     {
                         abcde::module::ModuleFormat::ArkTs

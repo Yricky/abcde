@@ -608,7 +608,7 @@ impl ContextIndex {
                     if parent.role == "object_method" {
                         matches!(method.function_kind(), 0 | 4)
                     } else {
-                        matches!(method.function_kind(), 1 | 2 | 4 | 6)
+                        matches!(method.function_kind(), 1 | 2 | 4 | 6 | 7)
                     },
                     "NEEDS_CONTEXT: unsupported function protocol"
                 );
@@ -624,11 +624,15 @@ impl ContextIndex {
                     "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
                 );
                 let raw = code.decode(isa)?;
+                let concurrent = crate::concurrent::normalize(abc, method, &raw)?;
+                let raw = concurrent
+                    .as_ref()
+                    .map_or(raw.as_slice(), |c| c.instructions.as_slice());
                 let (mut instructions, layout) = match crate::async_recovery::normalize(
                     method,
-                    &raw,
+                    raw,
                     parent.module_entry,
-                    method.function_kind() == 4
+                    matches!(method.function_kind(), 4 | 7)
                         && matches!(parent.role.as_str(), "function" | "object_method"),
                 )? {
                     Some(async_body) => (
@@ -636,7 +640,7 @@ impl ContextIndex {
                         async_body.layout,
                     ),
                     None => {
-                        let checked = crate::exception::ExceptionLayout::checked(code, &raw)?;
+                        let checked = crate::exception::ExceptionLayout::checked(code, raw)?;
                         (checked.instructions, checked.layout)
                     }
                 };
@@ -788,7 +792,7 @@ impl ContextIndex {
                 if edge.opcode == "definefunc"
                     && !abc
                         .method(target)
-                        .is_some_and(|m| matches!(m.function_kind(), 1 | 2 | 4 | 6))
+                        .is_some_and(|m| matches!(m.function_kind(), 1 | 2 | 4 | 6 | 7))
                 {
                     unsafe_environments.extend(
                         capture

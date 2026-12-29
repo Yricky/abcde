@@ -7,6 +7,7 @@ pub(crate) mod budget;
 pub mod cfg;
 pub mod classes;
 mod completion;
+pub mod concurrent;
 pub mod context;
 mod dynamic_import;
 pub mod effects;

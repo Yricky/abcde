@@ -74,6 +74,30 @@ fn async_module_source_is_returned_through_workspace() {
     workspace.shutdown();
 }
 #[test]
+fn concurrent_module_selects_arkts_for_both_views_without_lazy_imports() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!(
+        "../../../core/tests/fixtures/concurrent/o2.abc"
+    ))
+    .unwrap();
+    let workspace = Workspace::start().unwrap();
+    let opened = success(&workspace, json!({"operation":"open","path":file.path()}));
+    let module = success(
+        &workspace,
+        json!({"operation":"module","session":opened["id"],"record":"&concurrent&1"}),
+    );
+    assert_eq!(module["source_format"], "arkts");
+    assert_eq!(module["source_extension"], "ts");
+    for key in ["source", "simplified_source"] {
+        let src = module[key].as_str().unwrap();
+        assert_eq!(src.matches("use concurrent").count(), 4);
+        assert!(src.contains("async function"));
+        abcde::emit::validate(src).unwrap();
+    }
+    workspace.shutdown();
+}
+
+#[test]
 fn lazy_module_source_and_phase_metadata_are_returned_through_workspace() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(include_bytes!("../../tests/fixtures/lazy-import.abc"))

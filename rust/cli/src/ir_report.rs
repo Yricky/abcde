@@ -63,6 +63,8 @@ struct Report<'a> {
     module_origins: &'a [SlotOrigin],
     exception_origins: &'a [ExceptionOrigin],
     async_origins: &'a [AsyncOrigin],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    concurrent_origins: &'a [abcde::concurrent::ConcurrentOrigin],
     lexical_slots: &'a [Slot],
     analysis: &'a Index<'a>,
     dataflow: Option<&'a DataFlow>,
@@ -168,6 +170,7 @@ fn write(
             module_origins: &lowered.module_origins,
             exception_origins: &lowered.exception_origins,
             async_origins: &lowered.async_origins,
+            concurrent_origins: &lowered.concurrent_origins,
             lexical_slots: &lowered.lexical_slots,
             analysis: &index,
             dataflow,

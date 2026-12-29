@@ -797,6 +797,7 @@ fn module_sidecar(result: &abcde::module::DecompiledModule, abc: &Abc) -> serde_
         "metadata":result.metadata,"body":result.body,"cfg":result.lowered.graph,
         "exception_origins":result.lowered.exception_origins,
         "async_origins":result.lowered.async_origins,
+        "concurrent_origins":result.lowered.concurrent_origins,
         "module_origins":result.lowered.module_origins,"classes":result.lowered.classes,"closures":result.lowered.closures,
         "import_origins":result.lowered.import_origins,"imports":result.lowered.imports,
         "lexical_slots":result.lowered.lexical_slots,"property_definitions":result.lowered.property_definitions,

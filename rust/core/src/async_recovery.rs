@@ -44,28 +44,37 @@ pub(crate) fn normalize(
     root: u32,
     allow_new_target: bool,
 ) -> Result<Option<Recovery>> {
-    Ok(if matches!(method.function_kind(), 4 | 6) {
-        Some(
-            recover_inner(method, instructions, allow_new_target).map_err(|error| {
-                let category = if crate::budget::is_async_analysis_limit(&error) {
-                    "async_analysis_limit"
-                } else {
-                    "unsupported_async_protocol"
-                };
-                error.context(format!(
-                    "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
-                    root,
-                    method.offset,
-                    instructions.first().map_or(0, |i| i.offset)
-                ))
-            })?,
-        )
-    } else {
-        None
-    })
+    Ok(
+        if matches!(method.function_kind(), 4 | 6)
+            || method.function_kind() == 7
+                && instructions.iter().any(|i| i.name == "asyncfunctionenter")
+        {
+            Some(
+                recover_inner(method, instructions, allow_new_target).map_err(|error| {
+                    let category = if crate::budget::is_async_analysis_limit(&error) {
+                        "async_analysis_limit"
+                    } else {
+                        "unsupported_async_protocol"
+                    };
+                    error.context(format!(
+                        "{category}: root 0x{:x}, method 0x{:x}, entry pc 0x{:x}",
+                        root,
+                        method.offset,
+                        instructions.first().map_or(0, |i| i.offset)
+                    ))
+                })?,
+            )
+        } else {
+            None
+        },
+    )
 }
 
 pub fn recover(method: &Method, instructions: &[Instruction]) -> Result<Recovery> {
+    ensure!(
+        method.function_kind() != 7,
+        "unsupported_concurrent_context: verify notifications before async recovery"
+    );
     recover_inner(method, instructions, false)
 }
 
@@ -76,7 +85,7 @@ fn recover_inner(
 ) -> Result<Recovery> {
     let code = method.code.as_ref().context("async method has no code")?;
     ensure!(
-        matches!(method.function_kind(), 4 | 6),
+        matches!(method.function_kind(), 4 | 6 | 7),
         "requires a synchronous-entry async function or async arrow"
     );
     if instructions.len() > 100_000 {
@@ -189,7 +198,7 @@ fn recover_inner(
                     ensure!(
                         (i64::from(code.num_vregs) + 2..register_limit).contains(&arg)
                             || allow_new_target
-                                && method.function_kind() == 4
+                                && matches!(method.function_kind(), 4 | 7)
                                 && arg == i64::from(code.num_vregs) + 1,
                         "pc 0x{:x}: expected this or explicit argument before enter",
                         i.offset

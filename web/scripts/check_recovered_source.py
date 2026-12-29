@@ -147,23 +147,25 @@ def check(directory):
             expect(pane.locator(".shared-class")).to_contain_text("tag")
             # New statement kinds and loop-local captures must reach the editor
             # through the same module response as ordinary ES source.
-            for fixture, record, expected in [
-                ("iteration-capture", "iteration_capture", "for (const __abc_item_"),
-                ("counted-capture", "counted_capture", "while (true)"),
-                ("iterator-finally", "iterator_finally", "finally {"),
-                ("enumeration", "enumeration", " in arg0)"),
+            for fixture, record, expected, dialect in [
+                ("iteration-capture", "iteration_capture", "for (const __abc_item_", "esm"),
+                ("counted-capture", "counted_capture", "while (true)", "esm"),
+                ("iterator-finally", "iterator_finally", "finally {", "esm"),
+                ("enumeration", "enumeration", " in arg0)", "esm"),
+                ("concurrent", "concurrent", '"use concurrent";', "arkts"),
             ]:
                 path = FIXTURE.parents[1] / fixture / "o0.abc"
                 name = f"&{record}&1"
-                views = cli_views(cli, path, name, "esm")
+                views = cli_views(cli, path, name, dialect)
                 assert expected in views["simplified"] and views["full"] != views["simplified"]
                 before = operations.count("module")
                 button("首页").click()
                 button("打开文件").click()
                 page.get_by_role("textbox", name="文件路径").fill(str(path))
                 button("打开路径").click()
-                pane.locator(".tree-row-leaf").filter(has_text=record).first.click()
-                expect(tab(name + ".mjs")).to_have_attribute("aria-selected", "true")
+                pane.locator(".tree-row-leaf").filter(has_text=re.compile(re.escape(record))).first.click()
+                suffix = ".ts" if dialect == "arkts" else ".mjs"
+                expect(tab(name + suffix)).to_have_attribute("aria-selected", "true")
                 expect(mode).to_have_value("full")
                 assert copy() == views["full"]
                 mode.select_option("simplified")

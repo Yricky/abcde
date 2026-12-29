@@ -7,6 +7,17 @@ pub mod visit;
 pub enum FunctionFlavor {
     Sync,
     Async,
+    Concurrent,
+    AsyncConcurrent,
+}
+
+impl FunctionFlavor {
+    pub fn is_async(self) -> bool {
+        matches!(self, Self::Async | Self::AsyncConcurrent)
+    }
+    pub fn is_concurrent(self) -> bool {
+        matches!(self, Self::Concurrent | Self::AsyncConcurrent)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

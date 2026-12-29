@@ -430,6 +430,10 @@ impl<'a> Emitter<'a> {
 
     fn program(&self, function: &ir::Function) -> Result<Program<'a>> {
         let a = self.ast;
+        ensure!(
+            !function.flavor.is_concurrent(),
+            "unsupported_concurrent_context: complete ArkTS module required"
+        );
         self.check_name(&function.name)?;
         let params = self.parameters(&function.params, function.has_rest)?;
         // Non-simple parameter lists cannot have their own strict
@@ -764,6 +768,10 @@ impl<'a> Emitter<'a> {
         length: Option<u32>,
     ) -> Result<Expression<'a>> {
         let a = self.ast;
+        ensure!(
+            !flavor.is_concurrent(),
+            "unsupported_concurrent_context: method"
+        );
         Ok(a.expression_function(
             SPAN,
             FunctionType::FunctionExpression,
@@ -945,7 +953,8 @@ impl<'a> Emitter<'a> {
     ) -> Result<ClassElement<'a>> {
         let a = self.ast;
         ensure!(
-            !constructor || function.flavor == ir::FunctionFlavor::Sync,
+            !function.flavor.is_concurrent()
+                && (!constructor || function.flavor == ir::FunctionFlavor::Sync),
             "async constructor is invalid"
         );
         let directives = if sendable && constructor {
@@ -1377,12 +1386,25 @@ impl<'a> Emitter<'a> {
             } => {
                 let params = self.parameters(params, *has_rest)?;
                 // Both forms inherit strict mode from the enclosing function.
-                let body = a.function_body(SPAN, a.vec(), self.statements(body)?);
+                let directives = if flavor.is_concurrent() {
+                    ensure!(
+                        self.arkts && !arrow,
+                        "unsupported_concurrent_context: ArkTS ordinary function required"
+                    );
+                    a.vec1(a.directive(
+                        SPAN,
+                        a.string_literal(SPAN, "use concurrent", None),
+                        "use concurrent",
+                    ))
+                } else {
+                    a.vec()
+                };
+                let body = a.function_body(SPAN, directives, self.statements(body)?);
                 if *arrow {
                     a.expression_arrow_function(
                         SPAN,
                         false,
-                        *flavor == ir::FunctionFlavor::Async,
+                        flavor.is_async(),
                         NONE,
                         params,
                         NONE,
@@ -1394,7 +1416,7 @@ impl<'a> Emitter<'a> {
                         FunctionType::FunctionExpression,
                         None,
                         false,
-                        *flavor == ir::FunctionFlavor::Async,
+                        flavor.is_async(),
                         false,
                         NONE,
                         NONE,
