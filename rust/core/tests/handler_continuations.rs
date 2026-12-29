@@ -144,3 +144,78 @@ async function observe(m,name,flags,value){
         }
     }
 }
+
+#[test]
+fn success_and_catch_can_leave_the_same_iteration_by_distinct_edges() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/split-catch-exits/o0.abc").as_slice(),
+        include_bytes!("fixtures/split-catch-exits/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&split_catch_exits&1", &isa).unwrap();
+        let index = Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        index.values().unwrap().call_origins().unwrap();
+        assert_eq!(
+            m.lowered
+                .exception_origins
+                .iter()
+                .filter(|o| o.proof.contains("split-catch-exit"))
+                .count(),
+            5
+        );
+        for src in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script=r#"
+const assert=require('node:assert/strict'),vm=require('node:vm');
+async function run(src) {
+    const m=new vm.SourceTextModule(src);await m.link(()=>assert.fail());await m.evaluate();
+    const {filter,each,retry,ordered}=m.namespace, log=[], cause={}, other={};
+    function read(x){log.push(['read',x]);if(x%2)throw cause;return x+1}
+    function report(e){assert.equal(e,cause);log.push('catch')}
+    function use(v){log.push(['write',v])}
+    filter([1,2,3,4],read,report,use);
+    assert.throws(()=>filter([2],read,()=>assert.fail(),()=>{throw other}),e=>e===other);
+    for (const which of ['ok','catch','use']) {
+        let closed=0;
+        function *items(){try{yield 1;yield 2;yield 3;yield 4}finally{closed++}}
+        const work=each(items(),async x=>read(x),e=>{
+            report(e);if(which==='catch')throw other;
+        },v=>{use(v);if(which==='use')throw other});
+        if(which==='ok')await work;else await assert.rejects(work,e=>e===other);
+        assert.equal(closed,1);
+    }
+    for (const stop of [0,1,2,3])for(const early of [false,true]) {
+        log.push(await retry(async i=>{log.push(['try',i]);if(i<stop)throw cause;return i},
+            e=>{report(e);return early},()=>-1));
+    }
+    let n=0;
+    const value=await ordered(23,async v=>{
+        assert.equal(v,23);++n;
+        if(n===1)throw cause;
+        if(n===2)return {skip:true};
+        if(n===3)return {get value(){throw cause}};
+        return {value:n};
+    },async v=>{if(v===4)throw cause;return v+1},report,v=>v);
+    assert.equal(value,6);
+    return log;
+}
+(async()=>assert.deepEqual(await run($SRC),await run($ORIGINAL)))().catch(e=>{console.error(e);process.exitCode=1});
+"#
+                .replace("$ORIGINAL",&serde_json::to_string(include_str!("fixtures/split-catch-exits/source.js")).unwrap())
+                .replace("$SRC",&serde_json::to_string(&src).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{src}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

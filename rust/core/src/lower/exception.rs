@@ -87,6 +87,20 @@ pub(super) fn structure(
     layout: &crate::exception::ExceptionLayout,
     owner: u32,
 ) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
+    // Prefer one common continuation. If a catch explicitly skips
+    // the successful suffix of an iteration it can have its own exit.
+    contract(original, pcs, throw_sites, layout, owner, false)
+        .or_else(|err| contract(original, pcs, throw_sites, layout, owner, true).map_err(|_| err))
+}
+
+fn contract(
+    original: &[LoweredBlock],
+    pcs: &[u32],
+    throw_sites: &[crate::cfg::ThrowSite],
+    layout: &crate::exception::ExceptionLayout,
+    owner: u32,
+    split: bool,
+) -> Result<(Vec<Statement>, Vec<crate::exception::ExceptionOrigin>)> {
     use crate::exception::{Dispatch, ExceptionOrigin};
     use std::collections::BTreeMap;
     let compact;
@@ -149,12 +163,13 @@ pub(super) fn structure(
         blocks: &[LoweredBlock],
         entry: usize,
         stop: usize,
+        alternate: Option<usize>,
         removed: &BTreeSet<usize>,
     ) -> Result<BTreeSet<usize>> {
         let mut todo = vec![entry];
         let mut seen = BTreeSet::new();
         while let Some(i) = todo.pop() {
-            if i == stop {
+            if i == stop || Some(i) == alternate {
                 continue;
             }
             ensure!(
@@ -172,6 +187,7 @@ pub(super) fn structure(
         nodes: &BTreeSet<usize>,
         entry: usize,
         stop: usize,
+        alternate: Option<(usize, &str)>,
     ) -> Result<Vec<Statement>> {
         if entry == stop && nodes.is_empty() {
             return Ok(vec![]);
@@ -184,6 +200,8 @@ pub(super) fn structure(
         let mut compact = Vec::new();
         let target = |old: usize| -> Result<usize> {
             if old == stop {
+                Ok(nodes.len() + usize::from(alternate.is_some()))
+            } else if alternate.is_some_and(|(exit, _)| old == exit) {
                 Ok(nodes.len())
             } else {
                 map.get(&old)
@@ -200,6 +218,18 @@ pub(super) fn structure(
                 end => end,
             };
             compact.push(block);
+        }
+        // An explicit private edge block keeps the branch choice
+        // separate from ACC, even when the chosen path throws null.
+        if let Some((exit, name)) = alternate {
+            compact.push(LoweredBlock {
+                offset: blocks[exit].offset,
+                statements: vec![Statement::synthetic(Stmt::Assign {
+                    target: Expr::name(name),
+                    value: Expr::Bool(true),
+                })],
+                end: End::Done,
+            });
         }
         region::structure(&compact).with_context(|| {
             if compact
@@ -296,11 +326,11 @@ pub(super) fn structure(
         // A path that reaches the protected entry again has started a new
         // iteration. Its later nodes cannot justify this iteration's join.
         let boundary = if cyclic { entry } else { n };
-        let handler_reach = reachable(&blocks, handler, boundary, &removed)?;
+        let handler_reach = reachable(&blocks, handler, boundary, None, &removed)?;
         let mut common = handler_reach;
         let mut normal_common: Option<BTreeSet<usize>> = None;
         for &exit in &exits {
-            let exit_reach = reachable(&blocks, exit, boundary, &removed)?;
+            let exit_reach = reachable(&blocks, exit, boundary, None, &removed)?;
             common = common.intersection(&exit_reach).copied().collect();
             normal_common = Some(normal_common.map_or_else(
                 || exit_reach.clone(),
@@ -327,6 +357,7 @@ pub(super) fn structure(
             }
             None
         };
+        let mut alternate = None;
         let stop = if exits.is_empty() {
             // The try returns or throws on every path. Its handler can
             // nevertheless rejoin a sibling arm or a loop test. Follow
@@ -376,6 +407,9 @@ pub(super) fn structure(
                     todo.extend(successors(&blocks[i]));
                 }
             }
+            if split && cyclic && joins.len() == 2 && !joins.contains(&handler) {
+                alternate = joins.pop_first();
+            }
             ensure!(
                 joins.len() <= 1,
                 "unsupported_exception_region: multiple handler continuations"
@@ -390,8 +424,67 @@ pub(super) fn structure(
         } else {
             bail!("unsupported_exception_region: ambiguous continuation");
         };
-        let body_nodes = reachable(&blocks, entry, stop, &removed)?;
-        let catch_nodes = reachable(&blocks, handler, stop, &removed)?;
+        // O2 jumps across the handler on success. Protected branches
+        // and the catch may instead go to a single enclosing loop
+        // update/test or iterator exit. Require all other normal exits
+        // to agree, and never pull the successful suffix under this try.
+        let split_exit = || -> Option<(usize, usize)> {
+            if !split || exits.is_empty() {
+                return None;
+            }
+            let skip = *index.get(&r.end)?;
+            if !exits.contains(&skip) {
+                return None;
+            }
+            let End::Goto(success) = blocks[skip].end else {
+                return None;
+            };
+            if !(entry < skip && skip < handler && handler < success && success < n)
+                || !blocks[skip].statements.is_empty()
+                || !pending[skip].is_empty()
+            {
+                return None;
+            }
+            let mut todo = vec![handler];
+            let mut seen = BTreeSet::new();
+            let mut outgoing = exits.clone();
+            outgoing.remove(&skip);
+            while let Some(i) = todo.pop() {
+                if !(handler..success).contains(&i) {
+                    outgoing.insert(i);
+                    continue;
+                }
+                if removed.contains(&i) || matches!(blocks[i].end, End::Done) {
+                    return None;
+                }
+                if seen.insert(i) {
+                    todo.extend(successors(&blocks[i]));
+                }
+            }
+            outgoing.remove(&success);
+            let target = *outgoing.first()?;
+            if outgoing.len() != 1
+                || target >= n
+                || (entry..success).contains(&target)
+                || (!cyclic
+                    && !matches!(blocks[target].end, End::Done)
+                    && !layout
+                        .regions
+                        .iter()
+                        .any(|outer| outer.start <= r.start && r.handler < outer.end))
+            {
+                return None;
+            }
+            Some((success, target))
+        }();
+        let stop = if let Some((success, target)) = split_exit {
+            alternate = Some(target);
+            success
+        } else {
+            stop
+        };
+        let body_nodes = reachable(&blocks, entry, stop, alternate, &removed)?;
+        let catch_nodes = reachable(&blocks, handler, stop, alternate, &removed)?;
         ensure!(
             body_nodes.is_disjoint(&catch_nodes),
             "unsupported_exception_region: try and catch overlap before continuation"
@@ -427,8 +520,29 @@ pub(super) fn structure(
                 throws.push(site.origin_pc);
             }
         }
-        let body = emit_region(&blocks, &body_nodes, entry, stop)?;
-        let mut catch_body = emit_region(&blocks, &catch_nodes, handler, stop)?;
+        let mut statements = Vec::new();
+        let name = format!("__abc_exit_{:x}", r.start);
+        let end = if let Some(other) = alternate {
+            ensure!(
+                !removed.contains(&other)
+                    && !removed.contains(&stop)
+                    && !owned.contains(&other)
+                    && !owned.contains(&stop),
+                "unsupported_exception_region: invalid continuation"
+            );
+            statements.push(Statement::synthetic(Stmt::Let {
+                name: name.clone(),
+                value: Some(Expr::Bool(false)),
+            }));
+            End::Branch(Expr::name(&name), other, stop)
+        } else if stop == n {
+            End::Done
+        } else {
+            End::Goto(stop)
+        };
+        let alternate = alternate.map(|other| (other, name.as_str()));
+        let body = emit_region(&blocks, &body_nodes, entry, stop, alternate)?;
+        let mut catch_body = emit_region(&blocks, &catch_nodes, handler, stop, alternate)?;
         let binding = format!("__abc_exception_{:x}", r.handler);
         catch_body.insert(
             0,
@@ -444,23 +558,20 @@ pub(super) fn structure(
             .iter()
             .flat_map(|&i| pending[i].clone())
             .collect();
-        blocks[entry] = LoweredBlock {
-            statements: vec![Statement::at(
-                r.start,
-                Stmt::Try {
-                    body,
-                    catch: Some(crate::ir::CatchClause {
-                        binding,
-                        body: catch_body,
-                    }),
-                    finally: vec![],
-                },
-            )],
-            end: if stop == n {
-                End::Done
-            } else {
-                End::Goto(stop)
+        statements.push(Statement::at(
+            r.start,
+            Stmt::Try {
+                body,
+                catch: Some(crate::ir::CatchClause {
+                    binding,
+                    body: catch_body,
+                }),
+                finally: vec![],
             },
+        ));
+        blocks[entry] = LoweredBlock {
+            statements,
+            end,
             offset: r.start,
         };
         for &i in &owned {
@@ -470,7 +581,9 @@ pub(super) fn structure(
             }
         }
         pending[entry] = remaining;
-        let shape = if cyclic {
+        let shape = if alternate.is_some() {
+            "closed-regions-with-split-catch-exit"
+        } else if cyclic {
             "closed-regions-with-verified-loops"
         } else {
             "closed-forward-regions"
@@ -478,14 +591,14 @@ pub(super) fn structure(
         origins.push(ExceptionOrigin { owner_method: owner, start:r.start, end:r.end, handler:r.handler,
             throw_offsets: throws, proof: format!("serialized-first-match; instruction-prestate; single-entry; {shape}; proved-continuation") });
     }
-    let nodes = reachable(&blocks, 0, n, &removed)?;
+    let nodes = reachable(&blocks, 0, n, None, &removed)?;
     ensure!(
         nodes
             .iter()
             .all(|&i| pending[i].iter().all(|s| s.target == Dispatch::Propagate)),
         "unsupported_exception_region: unstructured exceptional edge"
     );
-    let body = emit_region(&blocks, &nodes, 0, n)?;
+    let body = emit_region(&blocks, &nodes, 0, n, None)?;
     Ok((body, origins))
 }
 
