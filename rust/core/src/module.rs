@@ -448,19 +448,72 @@ impl DecompiledModule {
     }
 }
 
-pub(crate) fn check_record(abc: &Abc, record: &str) -> Result<()> {
+pub(crate) fn check_flags(abc: &Abc, record: &str, arkts: bool) -> Result<()> {
     ensure!(
         abc.record_field(record, "isCommonjs")? == Some(0)
             && abc.record_field(record, "jsonFileContent")?.is_none(),
         "unsupported_module_kind: ordinary ESM record required"
     );
+    let shared = abc.record_field(record, "isSharedModule")?.unwrap_or(0);
     ensure!(
-        abc.record_field(record, "isSharedModule")?.unwrap_or(0) == 0,
+        shared == 0 || (arkts && shared == 1),
         "unsupported_shared_module"
     );
     ensure!(
         abc.record_field(record, "hasTopLevelAwait")?.unwrap_or(0) == 0,
         "unsupported_module_top_level_await"
+    );
+    Ok(())
+}
+
+/// A named import preserves the target's own initialization and runtime
+/// identity. Never infer a binding from an unresolved re-export or a
+/// namespace object whose loader-specific shape has not been proved.
+fn check_shared_request(abc: &Abc, metadata: &ModuleRecord, target: &str, id: usize) -> Result<()> {
+    let target_metadata = abc
+        .module_record(target)?
+        .context("missing shared module metadata")?;
+    let entry = abc.module_entry(target)?;
+    abc.check_default_call_type(entry)?;
+    let at = |index: u16| usize::from(index) == id;
+    ensure!(
+        entry.function_kind() == 1
+            && entry.code.as_ref().is_some_and(|c| c.num_args == 3)
+            && !metadata
+                .indirect_exports
+                .iter()
+                .any(|e| at(e.module_request_index))
+            && !metadata
+                .star_exports
+                .iter()
+                .any(|e| at(e.module_request_index)),
+        "unsupported_shared_module: invalid entry or re-export"
+    );
+    let mut found = false;
+    for binding in metadata
+        .imports
+        .iter()
+        .filter(|i| at(i.module_request_index))
+    {
+        ensure!(
+            !binding.namespace
+                && target_metadata
+                    .local_exports
+                    .iter()
+                    .filter(|e| e.export_name == binding.import_name)
+                    .count()
+                    == 1
+                && !target_metadata
+                    .indirect_exports
+                    .iter()
+                    .any(|e| e.export_name == binding.import_name),
+            "unsupported_shared_module: missing or ambiguous local export"
+        );
+        found = true;
+    }
+    ensure!(
+        found,
+        "unsupported_shared_module: expected a named dependency"
     );
     Ok(())
 }
@@ -498,8 +551,8 @@ pub fn recover_module(abc: &Abc, record_name: &str, isa: &Isa) -> Result<Recover
 }
 
 fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result<RecoveredModule> {
-    check_record(abc, record_name)?;
-    let metadata = abc
+    check_flags(abc, record_name, arkts)?;
+    let mut metadata = abc
         .module_record(record_name)?
         .context("missing_module_record")?;
     ensure!(
@@ -526,20 +579,36 @@ fn recover_inner(abc: &Abc, record_name: &str, isa: &Isa, arkts: bool) -> Result
             "unsupported_lazy_star_export"
         );
     }
+    if metadata.shared {
+        let bound = metadata
+            .imports
+            .iter()
+            .map(|i| usize::from(i.module_request_index))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            bound.len() == metadata.module_requests.len(),
+            "unsupported_shared_module: side-effect-only request"
+        );
+    }
     let mut dependency_diagnostics = Vec::new();
-    for request in &metadata.module_requests {
+    for (id, request) in metadata.module_requests.iter().enumerate() {
         if !abc.is_esm_request(request)? {
             dependency_diagnostics.push(format!(
                 "warning: unverified_module_dependency: request {request:?} could not be verified as same-ABC ESM; original request retained, dependency linking and runtime semantics must be supplied by the caller"
             ));
             continue;
         }
-        let target = if request.starts_with("@normalized:N&&&") {
-            &request[15..]
-        } else {
-            request.as_str()
-        };
-        check_record(abc, target)?;
+        let target = abc
+            .local_request_name(request)
+            .context("missing local dependency")?;
+        check_flags(abc, target, arkts)?;
+        if abc.record_field(target, "isSharedModule")? == Some(1) {
+            check_shared_request(abc, &metadata, target, id)?;
+            metadata.shared_requests.push(u32::try_from(id)?);
+        }
+    }
+    if !metadata.shared_requests.is_empty() {
+        dependency_diagnostics.push("Named imports from shared records require the original Ark module graph and shared loader.".into());
     }
     let entry = abc.module_entry(record_name)?;
     ensure!(

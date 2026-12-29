@@ -589,8 +589,11 @@ impl State {
                 } else {
                     let format = if has_concurrent
                         || !sendable_classes.is_empty()
-                        || metadata.as_ref().is_some_and(|m| m.has_lazy_requests())
-                    {
+                        || metadata.as_ref().is_some_and(|m| {
+                            m.has_lazy_requests()
+                                || m.shared
+                                || abc.has_shared_request(m).unwrap_or(false)
+                        }) {
                         abcde::module::ModuleFormat::ArkTs
                     } else {
                         abcde::module::ModuleFormat::EcmaScript

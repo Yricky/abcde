@@ -26,6 +26,8 @@ fn metadata(exports: &[(u32, &str)], lazy: bool) -> ModuleRecord {
     ModuleRecord {
         offset: 0,
         literal_count: 0,
+        shared: false,
+        shared_requests: vec![],
         module_requests: vec!["./dep".into()],
         request_phases: Some(vec![if lazy {
             RequestPhase::Lazy

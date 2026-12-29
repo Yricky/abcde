@@ -110,8 +110,23 @@ fn emit_module_style(
             Default::default()
         },
     };
+    ensure!(
+        emitter.arkts || (!metadata.shared && metadata.shared_requests.is_empty()),
+        "unsupported_shared_module: ArkTS output required"
+    );
     let a = emitter.ast;
     let mut statements = a.vec();
+    let directives = || {
+        if metadata.shared {
+            a.vec1(a.directive(
+                SPAN,
+                a.string_literal(SPAN, "use shared", None),
+                "use shared",
+            ))
+        } else {
+            a.vec()
+        }
+    };
     let mut lazy_declarations = std::collections::BTreeSet::new();
     ensure!(
         metadata
@@ -146,6 +161,11 @@ fn emit_module_style(
                 imports_by_request.contains_key(&(index as u32)),
                 "unsupported_lazy_request_without_binding: request {index}"
             );
+        } else if metadata.shared {
+            ensure!(
+                imports_by_request.contains_key(&(index as u32)),
+                "unsupported_shared_module: missing named request binding"
+            );
         } else if !readable || !imports_by_request.contains_key(&(index as u32)) {
             // A binding declaration already requests the eager dependency.
             // Preserve bare side-effect requests and original request order.
@@ -161,7 +181,7 @@ fn emit_module_style(
                 .into(),
             );
         }
-        if has_lazy || readable {
+        if has_lazy || readable || metadata.shared {
             // Phase is part of request identity. Preserve serialized ordering
             // even when one URL occurs as both eager and lazy requests.
             for import in imports_by_request
@@ -176,7 +196,7 @@ fn emit_module_style(
             }
         }
     }
-    if !has_lazy && !readable {
+    if !has_lazy && !readable && !metadata.shared {
         // Preserve existing eager-only source byte for byte.
         for import in imports {
             statements.push(emitter.import(import)?);
@@ -248,7 +268,7 @@ fn emit_module_style(
         "",
         a.vec(),
         None,
-        a.vec(),
+        directives(),
         statements,
     );
     let source = Codegen::new().build(&program).code;
@@ -260,7 +280,20 @@ fn emit_module_style(
     // Print each structured declaration separately, adapting only its import
     // keyword. The body and all export nodes remain direct Oxc AST output.
     // The validated ordinary-import projection is not Ark semantic validation.
-    let mut source = String::new();
+    let mut source = if metadata.shared {
+        let prologue = a.program(
+            SPAN,
+            SourceType::mjs(),
+            "",
+            a.vec(),
+            None,
+            directives(),
+            a.vec(),
+        );
+        Codegen::new().build(&prologue).code
+    } else {
+        String::new()
+    };
     for (index, statement) in program.body.into_iter().enumerate() {
         let single = a.program(
             SPAN,

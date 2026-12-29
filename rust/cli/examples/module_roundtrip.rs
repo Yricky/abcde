@@ -92,6 +92,7 @@ struct Concurrent {
 
 #[derive(PartialEq, Eq)]
 struct Surface {
+    shared_module: bool,
     requests: Vec<(String, bool)>,
     imports: Vec<(u16, String, bool)>,
     local: Vec<Vec<String>>,
@@ -150,6 +151,7 @@ impl Surface {
         shared.sort();
         concurrent.sort();
         Ok(Self {
+            shared_module: m.shared,
             requests: m
                 .module_requests
                 .iter()
@@ -231,6 +233,8 @@ struct Summary {
     concurrent_functions: usize,
     changed_concurrent_structure: usize,
     shared_classes: usize,
+    shared_modules: usize,
+    changed_module_kind: usize,
     changed_shared_structure: usize,
     changed_shared_read_counts_only: usize,
 }
@@ -246,6 +250,7 @@ impl Summary {
     ) -> Result<()> {
         self.attempted += 1;
         self.shared_classes += job.original.shared.len();
+        self.shared_modules += usize::from(job.original.shared_module);
         self.concurrent_functions += job.original.concurrent.len();
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("input.ts");
@@ -281,6 +286,10 @@ impl Summary {
         };
         self.reparsed += 1;
         let before = &job.original;
+        if before.shared_module != after.shared_module {
+            self.changed_module_kind += 1;
+            note("module_kind");
+        }
         if before.requests != after.requests {
             self.changed_requests += 1;
             note("requests");
@@ -332,6 +341,7 @@ impl Summary {
     }
     fn valid(&self) -> bool {
         self.attempted == self.reparsed
+            && self.changed_module_kind == 0
             && self.changed_requests == 0
             && self.changed_imports == 0
             && self.changed_exports == 0
@@ -348,6 +358,8 @@ impl Summary {
         self.changed_exports += other.changed_exports;
         self.concurrent_functions += other.concurrent_functions;
         self.changed_concurrent_structure += other.changed_concurrent_structure;
+        self.shared_modules += other.shared_modules;
+        self.changed_module_kind += other.changed_module_kind;
         self.shared_classes += other.shared_classes;
         self.changed_shared_structure += other.changed_shared_structure;
         self.changed_shared_read_counts_only += other.changed_shared_read_counts_only;

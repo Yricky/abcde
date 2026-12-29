@@ -488,7 +488,7 @@ impl ContextIndex {
             };
             let entry = abc.module_entry(&class.name).ok();
             let verified_root = metadata.is_some()
-                && crate::module::check_record(abc, &class.name).is_ok()
+                && crate::module::check_flags(abc, &class.name, true).is_ok()
                 && entry.is_some_and(|m| {
                     m.function_kind() == 1
                         && m.code.as_ref().is_some_and(|c| c.num_args == 3)

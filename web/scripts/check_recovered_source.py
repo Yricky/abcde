@@ -153,6 +153,8 @@ def check(directory):
                 ("iterator-finally", "iterator_finally", "finally {", "esm"),
                 ("enumeration", "enumeration", " in arg0)", "esm"),
                 ("concurrent", "concurrent", '"use concurrent";', "arkts"),
+                ("shared-module", "entry", 'from "&ledger&1"', "arkts"),
+                ("shared-module", "shared", '"use shared";', "arkts"),
             ]:
                 path = FIXTURE.parents[1] / fixture / "o0.abc"
                 name = f"&{record}&1"
@@ -165,7 +167,8 @@ def check(directory):
                 button("打开路径").click()
                 pane.locator(".tree-row-leaf").filter(has_text=re.compile(re.escape(record))).first.click()
                 suffix = ".ts" if dialect == "arkts" else ".mjs"
-                expect(tab(name + suffix)).to_have_attribute("aria-selected", "true")
+                # Two sessions can expose the same record name.
+                expect(page.get_by_role("tab", name=name + suffix, exact=True, selected=True)).to_have_count(1)
                 expect(mode).to_have_value("full")
                 assert copy() == views["full"]
                 mode.select_option("simplified")

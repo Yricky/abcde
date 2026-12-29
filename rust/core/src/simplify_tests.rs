@@ -355,6 +355,8 @@ fn metadata() -> crate::metadata::ModuleRecord {
     crate::metadata::ModuleRecord {
         offset: 0,
         literal_count: 0,
+        shared: false,
+        shared_requests: vec![],
         module_requests: vec![],
         request_phases: Some(vec![]),
         phase_table_offset: None,

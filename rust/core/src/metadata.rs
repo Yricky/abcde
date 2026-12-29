@@ -67,6 +67,13 @@ pub struct ModuleRecord {
     /// Raw module literal count, retained independently from entry counts.
     pub literal_count: u32,
     pub module_requests: Vec<String>,
+    /// True only for a shared root. A consumer of a shared module
+    /// retains ordinary initialization and must not get a directive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// Same-ABC named requests proved during complete source recovery.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_requests: Vec<u32>,
     /// None for a raw module_record_at read: phases live on the owning record.
     pub request_phases: Option<Vec<RequestPhase>>,
     pub phase_table_offset: Option<u32>,
@@ -302,22 +309,32 @@ impl Abc {
             module.phase_table_offset = Some(phase_offset);
             phases
         };
+        module.shared = self.record_field(class_name, "isSharedModule")? == Some(1);
         module.request_phases = Some(phases);
         Ok(Some(module))
+    }
+    /// The leading ampersand is part of the merged record name.
+    pub(crate) fn local_request_name<'a>(&self, request: &'a str) -> Option<&'a str> {
+        let record = request.strip_prefix("@normalized:N&&").unwrap_or(request);
+        (record.starts_with('&') && self.class(record).is_some()).then_some(record)
+    }
+
+    pub fn has_shared_request(&self, metadata: &ModuleRecord) -> Result<bool> {
+        for request in &metadata.module_requests {
+            if let Some(target) = self.local_request_name(request)
+                && self.record_field(target, "isSharedModule")? == Some(1)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Proves an ES module target only for references explicitly staying in this ABC.
     /// Native, CommonJS, JSON, cross-HAP and unresolved requests return false.
     pub fn is_esm_request(&self, request: &str) -> Result<bool> {
-        let record_name = if request.starts_with("@normalized:N&&&") {
-            &request[15..]
-        } else if request.starts_with('&') {
-            request
-        } else {
+        let Some(record_name) = self.local_request_name(request) else {
             return Ok(false);
         };
-        if self.class(record_name).is_none() {
-            return Ok(false);
-        }
         if self.record_field(record_name, "isCommonjs")? != Some(0)
             || self.record_field(record_name, "jsonFileContent")?.is_some()
         {
@@ -424,6 +441,8 @@ impl Abc {
             offset,
             literal_count,
             module_requests,
+            shared: false,
+            shared_requests: vec![],
             request_phases: None,
             phase_table_offset: None,
             imports,
