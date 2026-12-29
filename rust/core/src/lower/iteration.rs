@@ -78,22 +78,22 @@ impl Iterations {
             // A fresh let for each iteration. Closures created in this body
             // share storage, including a deferred-initialization flag.
             let mut body = scoped.remove(&info.offsets[0]).unwrap_or_default();
-            body.extend([
-                Statement::at(
-                    info.value_pc,
+            body.push(Statement::at(
+                info.value_pc,
+                Stmt::Assign {
+                    target: Expr::name(ACC),
+                    value: Expr::name(&binding),
+                },
+            ));
+            if let Some((item, pc)) = info.item_store {
+                body.push(Statement::at(
+                    pc,
                     Stmt::Assign {
-                        target: Expr::name(ACC),
+                        target: Expr::name(format!("__abc_v{item}")),
                         value: Expr::name(&binding),
                     },
-                ),
-                Statement::at(
-                    info.store_pc,
-                    Stmt::Assign {
-                        target: Expr::name(format!("__abc_v{}", info.item)),
-                        value: Expr::name(&binding),
-                    },
-                ),
-            ]);
+                ));
+            }
             let test = find(info.test);
             // Pure, local initializer copies execute once, including on the
             // empty path. No surrounding handler can observe the acquisition.

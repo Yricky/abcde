@@ -24,7 +24,8 @@ pub(super) struct Shape {
     pub detached_backedge: bool,
     pub setup: std::ops::Range<usize>,
     pub latches: Vec<usize>,
-    pub head_indices: [usize; 16],
+    pub head_indices: [usize; 15],
+    pub item_store: Option<usize>,
     pub close_indices: [usize; 18],
 }
 
@@ -40,7 +41,7 @@ impl Shape {
     }
 
     pub fn discover(ins: &[Instruction], layout: &ExceptionLayout, at: usize) -> Result<Self> {
-        const HEAD: [&str; 16] = [
+        const HEAD: [&str; 15] = [
             "getiterator",
             "sta",
             "ldobjbyname",
@@ -56,7 +57,6 @@ impl Shape {
             "jnez",
             "lda",
             "ldobjbyname",
-            "sta",
         ];
         const CLOSE: [&str; 18] = [
             "jmp",
@@ -144,6 +144,27 @@ impl Shape {
             head_indices[n] = idx - at;
             idx += 1;
         }
+        // An unused loop binding can lose its STA at O2. The value
+        // getter is still mandatory and precedes the protected body. Use
+        // the exact handler boundary so no user operation can be skipped.
+        let item_store = if !debug
+            && ins.get(idx).is_some_and(|i| {
+                i.name != "sta" && layout.regions.iter().any(|r| r.start == i.offset)
+            }) {
+            None
+        } else {
+            if !debug {
+                while ins.get(idx).is_some_and(|i| i.name == "nop") {
+                    idx += 1;
+                }
+            }
+            ensure!(
+                ins.get(idx).is_some_and(|i| i.name == "sta"),
+                "unverified iterator header"
+            );
+            idx += 1;
+            Some(idx - 1)
+        };
         let body = idx;
         let header = &ins[at..body];
         let h = head_indices.map(|i| &header[i]);
@@ -242,6 +263,7 @@ impl Shape {
             setup,
             latches,
             head_indices,
+            item_store,
             close_indices,
         })
     }

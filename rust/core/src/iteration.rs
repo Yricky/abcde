@@ -60,10 +60,11 @@ pub(crate) struct Loop {
     pub(crate) last_throw: usize,
     first_throw: usize,
     pub(crate) close_handler: u32,
-    pub(crate) item: i64,
+    /// Optional item register and original store PC. A missing store
+    /// leaves the step-result register private.
+    pub(crate) item_store: Option<(i64, u32)>,
     pub(crate) condition_pc: u32,
     pub(crate) value_pc: u32,
-    pub(crate) store_pc: u32,
     pub(crate) offsets: Vec<u32>,
     pub(crate) completions: Vec<Completion>,
     pub(crate) protected: ExceptionLayout,
@@ -538,6 +539,7 @@ fn verify_loop(
         setup,
         latches,
         head_indices,
+        item_store,
         close_indices,
     } = shape;
     let header = &ins[at..body];
@@ -583,7 +585,7 @@ fn verify_loop(
     } = frame;
     let next = h[3].operand(0)?;
     let step = h[8].operand(0)?;
-    let item = h[15].operand(0)?;
+    let item = item_store.map(|pos| ins[pos].operand(0)).transpose()?;
     let error = f[1].operand(0)?;
     let close = f[7].operand(0)?;
     let aliases = (iterator, done) != (saved_iterator, saved_done);
@@ -605,9 +607,9 @@ fn verify_loop(
     let local = |r: i64| (0..i64::from(code.num_vregs)).contains(&r);
     ensure!(
         scratch.into_iter().all(local)
-            && local(item)
-            && ![iterator, done].contains(&item)
-            && (one_shot || item != next)
+            && item.is_none_or(|r| local(r)
+                && ![iterator, done].contains(&r)
+                && (one_shot || r != next))
             && local(error)
             && local(close)
             && BTreeSet::from(scratch).len() == 4 - usize::from(one_shot)
@@ -875,7 +877,7 @@ fn verify_loop(
     if !one_shot {
         private.insert(next);
     }
-    if item != step {
+    if item != Some(step) {
         private.insert(step);
     }
     let user_start = body;
@@ -890,7 +892,9 @@ fn verify_loop(
                     // After step.value the result object is dead. O2 can
                     // reuse that slot for an exception snapshot when the
                     // item lives in a separate loop-carried register.
-                    .all(|r| ![iterator, done, item].contains(r) && (one_shot || *r != next)),
+                    .all(|r| ![iterator, done].contains(r)
+                        && item != Some(*r)
+                        && (one_shot || *r != next)),
             "invalid iterator handler snapshot registers"
         );
         let mut saved = BTreeSet::new();
@@ -943,7 +947,7 @@ fn verify_loop(
                 {
                     ensure!(
                         local(spill.slot)
-                            && spill.slot != item
+                            && Some(spill.slot) != item
                             && spill.slot != step
                             && private.insert(spill.slot),
                         "invalid iterator state spill slot"
@@ -1138,7 +1142,7 @@ fn verify_loop(
         exit,
         break_exit,
         end,
-        item,
+        item_store: item.zip(item_store.map(|p| ins[p].offset)),
         test,
         setup,
         latches,
@@ -1149,7 +1153,6 @@ fn verify_loop(
         close_handler: close_handler.offset,
         condition_pc: h[12].offset,
         value_pc: h[14].offset,
-        store_pc: h[15].offset,
         offsets: header
             .iter()
             .filter(|i| !visible_copies.contains(&i.offset))
