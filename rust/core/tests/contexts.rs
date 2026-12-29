@@ -1274,3 +1274,35 @@ fn hoisted_exports_require_public_function_stores_without_early_observers_or_res
     assert!(child.module_initialized_before_call.is_empty());
     assert!(index.lower_template(&abc, &isa, &child.id).is_err());
 }
+
+#[test]
+fn tdz_guard_refines_only_the_same_block_accumulator_copy() {
+    // The jump can bypass STA. A successful check of ACC must not prove v0
+    // initialized when another path still carries Hole in that register.
+    for side_entry in [false, true] {
+        let mut code = vec![112, 97, 0, 125, 0];
+        if side_entry {
+            code.extend([79, 4]);
+        }
+        code.extend([97, 0, 254, 9, 3, 0, 96, 0, 41, 0, 51, 0, 2, 0, 0, 100]);
+        let abc = fixture(
+            &[
+                root(&[51, 0, 1, 0, 0, 0, 124, 0, 101]),
+                method("factory", 1, 0, &code),
+                method("child", 0, 0, &[101]),
+            ],
+            &["value"],
+            &exports(&["value"]),
+        );
+        let index = ContextIndex::build(&abc, &Isa::load().unwrap()).unwrap();
+        assert_eq!(
+            index
+                .contexts
+                .iter()
+                .any(|c| c.method == abc.methods[2].offset),
+            !side_entry,
+            "{:?}",
+            index.diagnostics
+        );
+    }
+}

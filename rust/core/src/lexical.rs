@@ -572,7 +572,7 @@ pub(crate) fn recover_with_capture_layout(
     method: &Method,
     instructions: &[Instruction],
     capture: &Capture,
-    methods: &crate::bindings::ObjectMethods,
+    object_sites: &std::collections::BTreeSet<u32>,
     control: Control<'_>,
 ) -> Result<Recovery> {
     let Control {
@@ -582,7 +582,7 @@ pub(crate) fn recover_with_capture_layout(
         renewals,
     } = control;
     let mut result = Recovery::default();
-    if methods.is_empty() && !instructions.iter().any(|i| relevant(&i.name)) {
+    if object_sites.is_empty() && !instructions.iter().any(|i| relevant(&i.name)) {
         return Ok(result);
     }
     let code = method.code.as_ref().context("no code")?;
@@ -663,7 +663,7 @@ pub(crate) fn recover_with_capture_layout(
             ensure!(
                 !instructions[block.instructions.clone()]
                     .iter()
-                    .any(|i| relevant(&i.name) || methods.contains_key(&i.offset)),
+                    .any(|i| relevant(&i.name) || object_sites.contains(&i.offset)),
                 "unreachable_lexical_region: no entry state"
             );
             continue;
@@ -682,7 +682,7 @@ pub(crate) fn recover_with_capture_layout(
             if matches!(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer"
-            ) || methods.contains_key(&i.offset)
+            ) || object_sites.contains(&i.offset)
             {
                 control.check_capture(method.offset, &state)?;
                 let stores = crate::bindings::HoistedStores::scan(
@@ -1244,6 +1244,7 @@ pub(crate) fn discover(
     control: Control<'_>,
     capture: &Capture,
     module: &crate::module::State,
+    object_sites: &BTreeSet<u32>,
     visits: &mut usize,
 ) -> Result<Discovery> {
     let Control {
@@ -1275,7 +1276,8 @@ pub(crate) fn discover(
     });
     let mut queue = VecDeque::from([0]);
     let mut queued = BTreeSet::from([0]);
-    let transfer = |state: &mut DiscoveryState, i: &Instruction| -> Result<()> {
+    let transfer = |state: &mut DiscoveryState, pos: usize, start: usize| -> Result<()> {
+        let i = &instructions[pos];
         ensure!(
             crate::effects::discovery_effect(i) != crate::effects::Effect::Unproven,
             "NEEDS_CONTEXT: unproven discovery opcode {} at 0x{:x}",
@@ -1329,6 +1331,14 @@ pub(crate) fn discover(
                     "NEEDS_CONTEXT: always-throwing/internal TDZ guard"
                 );
                 state.lexical.acc = VALUE;
+                // O2 saves an import before checking ACC for Hole. Only the
+                // normal successor knows an immediately preceding STA copied
+                // that exact value. A side entry at the guard breaks the proof.
+                if pos > start && instructions[pos - 1].name == "sta" {
+                    state
+                        .lexical
+                        .set_register(u32::try_from(instructions[pos - 1].operand(0)?)?, VALUE);
+                }
             }
             return Ok(());
         }
@@ -1348,7 +1358,9 @@ pub(crate) fn discover(
     while let Some(index) = queue.pop_front() {
         queued.remove(&index);
         let mut state = entries[index].as_ref().unwrap().clone();
-        for i in &instructions[graph.blocks[index].instructions.clone()] {
+        let block = &graph.blocks[index];
+        for pos in block.instructions.clone() {
+            let i = &instructions[pos];
             *visits += 1;
             ensure!(*visits <= 50_000_000, "context_instruction_budget");
             if let Some(crate::exception::Dispatch::Handler(pc)) = targets.get(&i.offset) {
@@ -1365,7 +1377,7 @@ pub(crate) fn discover(
                     queue.push_back(next);
                 }
             }
-            transfer(&mut state, i)?;
+            transfer(&mut state, pos, block.instructions.start)?;
             let state_cost = state.lexical.registers.len()
                 + state.lexical.frames.len()
                 + state
@@ -1421,7 +1433,9 @@ pub(crate) fn discover(
             if name == "stmodulevar" && state.lexical.acc != VALUE {
                 unsafe_module_slots.insert(u32::try_from(i.operand(0)?)?);
             }
-            if matches!(name, "definefunc" | "defineclasswithbuffer") {
+            if matches!(name, "definefunc" | "defineclasswithbuffer")
+                || object_sites.contains(&i.offset)
+            {
                 if name == "defineclasswithbuffer"
                     && state.lexical.register(u32::try_from(
                         i.operands.last().context("class base")?.value,
@@ -1456,7 +1470,7 @@ pub(crate) fn discover(
             {
                 unsafe_environments.insert((method.offset, i.offset));
             }
-            transfer(&mut state, i)?;
+            transfer(&mut state, pos, block.instructions.start)?;
         }
     }
     result.captures.retain(|_, (capture, module)| {

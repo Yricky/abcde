@@ -67,6 +67,7 @@ struct CreationReference {
     target: Option<u32>,
     reference: Option<u32>,
     role: &'static str,
+    length: Option<u32>,
     member: Option<(usize, Option<Literal>, crate::metadata::LiteralMethodKind)>,
     proven: bool,
 }
@@ -188,6 +189,7 @@ impl ContextIndex {
             target,
             reference,
             role,
+            length,
             member,
             proven,
         } = edge;
@@ -221,11 +223,7 @@ impl ContextIndex {
             target_method: target,
             reference_index: reference,
             role: role.into(),
-            length: if i.name == "definefunc" {
-                i.operands.last().and_then(|o| u32::try_from(o.value).ok())
-            } else {
-                None
-            },
+            length,
             member_index,
             member_key: member.as_ref().and_then(|m| m.1.clone()),
             literal_kind: member.map(|m| m.2),
@@ -254,6 +252,7 @@ impl ContextIndex {
                                 target: Some(class.constructor),
                                 reference: i.operand(1).ok().and_then(|n| u32::try_from(n).ok()),
                                 role: "constructor",
+                                length: None,
                                 member: None,
                                 proven: true,
                             },
@@ -266,6 +265,7 @@ impl ContextIndex {
                                 CreationReference {
                                     target: Some(member.method),
                                     reference: None,
+                                    length: None,
                                     role: if member.is_static {
                                         "static_method"
                                     } else {
@@ -305,6 +305,11 @@ impl ContextIndex {
                     CreationReference {
                         target,
                         reference,
+                        length: if i.name == "definefunc" {
+                            i.operands.last().and_then(|o| u32::try_from(o.value).ok())
+                        } else {
+                            None
+                        },
                         role: if class {
                             "constructor_reference"
                         } else if i.name == "definefunc" {
@@ -384,10 +389,25 @@ impl ContextIndex {
                 edge.role = "constructor".into();
                 edge.ownership_proven = edge.valid_local_target;
             }
+            let object = i.name == "createobjectwithbuffer"
+                && crate::bindings::object_method_layout(&values);
             for (n, value) in values.iter().enumerate() {
                 if let Literal::Method { offset, kind } = value {
                     let member = n / 3;
-                    let role = if ordinary_class && layout_valid {
+                    let object_length = match values.get(n + 1) {
+                        Some(Literal::MethodAffiliate(length))
+                            if object
+                                && abc
+                                    .method(*offset)
+                                    .is_some_and(|m| matches!(m.function_kind(), 0 | 4)) =>
+                        {
+                            Some(u32::from(*length))
+                        }
+                        _ => None,
+                    };
+                    let role = if object_length.is_some() {
+                        "object_method"
+                    } else if ordinary_class && layout_valid {
                         if member < layout_count.unwrap() {
                             "instance_method"
                         } else {
@@ -404,12 +424,13 @@ impl ContextIndex {
                             target: Some(*offset),
                             reference: None,
                             role,
+                            length: object_length,
                             member: Some((
                                 n,
                                 n.checked_sub(1).and_then(|p| values.get(p)).cloned(),
                                 *kind,
                             )),
-                            proven: ordinary_class && layout_valid,
+                            proven: (ordinary_class && layout_valid) || object_length.is_some(),
                         },
                     );
                 }
@@ -577,18 +598,28 @@ impl ContextIndex {
                     "invalid discovery calling convention"
                 );
                 ensure!(
-                    matches!(parent.role.as_str(), "module_entry" | "function"),
+                    matches!(
+                        parent.role.as_str(),
+                        "module_entry" | "function" | "object_method"
+                    ),
                     "NEEDS_CONTEXT: class assembly/protocol required for discovery"
                 );
                 ensure!(
-                    matches!(method.function_kind(), 1 | 2 | 4 | 6),
+                    if parent.role == "object_method" {
+                        matches!(method.function_kind(), 0 | 4)
+                    } else {
+                        matches!(method.function_kind(), 1 | 2 | 4 | 6)
+                    },
                     "NEEDS_CONTEXT: unsupported function protocol"
                 );
                 ensure!(
                     edges.get(&parent.method).into_iter().flatten().all(|&n| {
                         let edge = &self.creations[n];
                         edge.opcode == "definefunc"
-                            || (edge.opcode == "defineclasswithbuffer" && edge.ownership_proven)
+                            || (matches!(
+                                edge.opcode.as_str(),
+                                "defineclasswithbuffer" | "createobjectwithbuffer"
+                            ) && edge.ownership_proven)
                     }),
                     "NEEDS_CONTEXT: unmodeled creation or class-buffer capture protocol"
                 );
@@ -638,7 +669,16 @@ impl ContextIndex {
                     completions.normalize(instructions.to_mut());
                 }
                 let graph = crate::cfg::Graph::build_for_discovery(&instructions, &layout)?;
-                let renewals = crate::lexical::Renewals::verify(code, &instructions, &layout);
+                let object_sites = edges
+                    .get(&parent.method)
+                    .into_iter()
+                    .flatten()
+                    .map(|&n| &self.creations[n])
+                    .filter(|edge| edge.role == "object_method")
+                    .map(|edge| edge.instruction_offset)
+                    .collect();
+                let renewals =
+                    crate::lexical::Renewals::verify(code, &instructions, &layout, &object_sites);
                 crate::lexical::discover(
                     method,
                     &instructions,
@@ -650,6 +690,7 @@ impl ContextIndex {
                     },
                     &parent.capture,
                     &module,
+                    &object_sites,
                     &mut visits,
                 )
             })();
@@ -893,6 +934,10 @@ impl ContextIndex {
                     Sha256::digest(serde_json::to_vec(&context)?)
                 )),
             "context_certificate_mismatch"
+        );
+        ensure!(
+            context.role != "object_method",
+            "NEEDS_CONTEXT: object literal assembly required for method home"
         );
         ensure!(
             context.role == "function",

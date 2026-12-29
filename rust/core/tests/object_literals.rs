@@ -161,3 +161,41 @@ fn reject_own_store_to_accessor_even_before_first_getter_install() {
         "{err:#}"
     );
 }
+
+#[test]
+fn index_links_each_method_to_its_creation_pc_without_detaching_it() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        &include_bytes!("fixtures/object-methods/o0.abc")[..],
+        &include_bytes!("fixtures/object-methods/o2.abc")[..],
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let index = abcde::context::ContextIndex::build(&abc, &isa).unwrap();
+        let m = module::recover_module(&abc, "&object_methods&1", &isa).unwrap();
+        let methods: Vec<_> = index
+            .contexts
+            .iter()
+            .filter(|c| c.role == "object_method")
+            .collect();
+        assert_eq!(methods.len(), 6, "{:?}", index.diagnostics);
+        for context in methods {
+            let edge = index
+                .creations
+                .iter()
+                .find(|e| Some(&e.id) == context.creation_id.as_ref())
+                .unwrap();
+            let origin = m
+                .lowered
+                .closures
+                .iter()
+                .find(|c| c.method == context.method)
+                .unwrap();
+            assert_eq!(edge.owner_method, origin.parent_method);
+            assert_eq!(edge.instruction_offset, origin.definition_offset);
+            assert_eq!(context.creation_length, Some(origin.length));
+            assert_eq!(context.capture.environments(), origin.environments);
+            assert!(edge.ownership_proven);
+            assert!(index.lower_template(&abc, &isa, &context.id).is_err());
+        }
+    }
+}

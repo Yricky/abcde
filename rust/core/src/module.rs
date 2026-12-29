@@ -98,7 +98,7 @@ pub(crate) fn recover(
     instructions: &[Instruction],
     graph: &Graph,
     incoming: &State,
-    methods: &crate::bindings::ObjectMethods,
+    object_sites: &std::collections::BTreeSet<u32>,
     layout: &crate::exception::ExceptionLayout,
 ) -> Result<Recovery> {
     let timing = crate::bindings::GuardTiming::for_method(method, layout, instructions);
@@ -177,7 +177,7 @@ pub(crate) fn recover(
             ensure!(
                 !instructions[block.instructions.clone()]
                     .iter()
-                    .any(|i| methods.contains_key(&i.offset)
+                    .any(|i| object_sites.contains(&i.offset)
                         || matches!(
                             i.name.strip_prefix("wide.").unwrap_or(&i.name),
                             "stmodulevar"
@@ -197,7 +197,7 @@ pub(crate) fn recover(
             if matches!(
                 name,
                 "definefunc" | "definemethod" | "defineclasswithbuffer" | crate::sendable::DEFINE
-            ) || methods.contains_key(&i.offset)
+            ) || object_sites.contains(&i.offset)
             {
                 snapshot_cost = snapshot_cost.saturating_add(incoming.slots.len().max(1));
                 ensure!(

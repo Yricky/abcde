@@ -25,7 +25,12 @@ pub(crate) struct Renewal {
 }
 
 impl Renewals {
-    pub fn verify(code: &Code, ins: &[Instruction], layout: &ExceptionLayout) -> Self {
+    pub fn verify(
+        code: &Code,
+        ins: &[Instruction],
+        layout: &ExceptionLayout,
+        object_sites: &BTreeSet<u32>,
+    ) -> Self {
         let mut result = Self::default();
         if ins.len().saturating_mul(layout.regions.len()) > 1_000_000
             || !ins.iter().any(|i| i.name == "poplexenv")
@@ -33,7 +38,7 @@ impl Renewals {
             return result;
         }
         for r in &layout.regions {
-            if let Some(frame) = Renewal::verify(code, ins, layout, r) {
+            if let Some(frame) = Renewal::verify(code, ins, layout, r, object_sites) {
                 result.record(frame);
             }
         }
@@ -79,6 +84,7 @@ impl Renewal {
         ins: &[Instruction],
         layout: &ExceptionLayout,
         r: &Region,
+        object_sites: &BTreeSet<u32>,
     ) -> Option<Self> {
         let at = |pc| ins.binary_search_by_key(&pc, |i| i.offset).ok();
         let op = |p| ins.get(p).map(|i: &Instruction| i.name.as_str());
@@ -222,12 +228,9 @@ impl Renewal {
             }
             if matches!(
                 name,
-                "definefunc"
-                    | "definemethod"
-                    | "defineclasswithbuffer"
-                    | "createobjectwithbuffer"
-                    | crate::sendable::DEFINE
-            ) {
+                "definefunc" | "definemethod" | "defineclasswithbuffer" | crate::sendable::DEFINE
+            ) || object_sites.contains(&i.offset)
+            {
                 if !(head..save).contains(&pos) {
                     return None;
                 }
@@ -332,7 +335,7 @@ mod tests {
             ("counted-capture/o2.abc", "#indices"),
         ] {
             let (code, ins, layout) = spliced_counted_loop(fixture, suffix, 3);
-            let r = Renewals::verify(&code, &ins, &layout);
+            let r = Renewals::verify(&code, &ins, &layout, &Default::default());
             assert_eq!(r.iter().count(), 3, "{fixture} {suffix}");
             assert_eq!(r.frames.len(), 3);
             assert_eq!(r.sites.len(), 3);
@@ -349,7 +352,7 @@ mod tests {
         let verified: Vec<Renewal> = layout
             .regions
             .iter()
-            .filter_map(|r| Renewal::verify(&code, &ins, &layout, r))
+            .filter_map(|r| Renewal::verify(&code, &ins, &layout, r, &Default::default()))
             .collect();
         assert_eq!(verified.len(), 3);
         let fa = &verified[0];

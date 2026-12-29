@@ -342,8 +342,15 @@ fn lower_inner(
     }
     let instructions = normalized.as_ref();
     crate::dynamic_import::verify(instructions, &graph)?;
-    let (mut bindings, mut object_methods) =
-        crate::bindings::recover_with_layout(abc, method, instructions, &layout, role.sendable())?;
+    // Class and lexical protocol errors take precedence over downstream
+    // binding errors (e.g. malformed super operands decoded as a literal ID).
+    // A failed binding pass can never reach emission.
+    let recovered_bindings =
+        crate::bindings::recover_with_layout(abc, method, instructions, &layout, role.sendable());
+    let object_sites = recovered_bindings
+        .as_ref()
+        .map(|(_, methods)| methods.keys().copied().collect())
+        .unwrap_or_default();
     let mut class_recovery = crate::classes::recover(
         abc,
         method,
@@ -352,19 +359,19 @@ fn lower_inner(
         &graph,
         role,
         capture,
-        &object_methods,
+        &object_sites,
     )?;
     iterations.hide_completion_sentinels(&mut class_recovery.instructions);
     let mut dead_copies = dead_hidden_copies(code, instructions)?;
     dead_copies.extend(rest.elided);
     let scopes = iterations.scopes(instructions, &layout);
-    let renewals = crate::lexical::Renewals::verify(code, instructions, &layout);
+    let renewals = crate::lexical::Renewals::verify(code, instructions, &layout, &object_sites);
     let mut lexical = crate::lexical::recover_with_capture_layout(
         abc,
         method,
         &class_recovery.instructions,
         capture,
-        &object_methods,
+        &object_sites,
         crate::lexical::Control {
             graph: &graph,
             layout: &layout,
@@ -377,6 +384,7 @@ fn lower_inner(
         class_recovery.captured_receiver,
         class_recovery.home_receiver,
     )?;
+    let (mut bindings, mut object_methods) = recovered_bindings?;
     let spreads = spread::recover(abc, method, instructions, &layout, role, &bindings)?;
     let properties = crate::properties::recover_with_buffers(
         abc,
@@ -389,14 +397,7 @@ fn lower_inner(
     let mut property_definitions = properties.definitions;
     let mut module_bindings = module_state
         .map(|state| {
-            crate::module::recover(
-                method,
-                instructions,
-                &graph,
-                state,
-                &object_methods,
-                &layout,
-            )
+            crate::module::recover(method, instructions, &graph, state, &object_sites, &layout)
         })
         .transpose()?
         .unwrap_or_default();

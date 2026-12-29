@@ -498,6 +498,13 @@ fn object(mut values: &[Literal]) -> Result<Buffer> {
     }
     Ok(Buffer::Object(entries))
 }
+/// Use the same key/affiliate grammar for structural discovery. A malformed
+/// buffer retains its raw references but cannot establish a creation site.
+pub(crate) fn object_method_layout(values: &[Literal]) -> bool {
+    values.iter().any(|v| matches!(v, Literal::Method { .. }))
+        && matches!(object(values), Ok(Buffer::Object(_)))
+}
+
 fn accessor_keys(entries: &[(String, ObjectEntry)]) -> BTreeSet<String> {
     entries
         .iter()
