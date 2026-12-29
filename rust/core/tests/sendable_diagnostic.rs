@@ -289,6 +289,23 @@ fn lost_reference_names_retain_metadata_without_guessing_the_original_type() {
     }
 }
 
+fn run_fixture(source: &str, checks: &str) {
+    let script = checks.replace(
+        "$MODULE",
+        &serde_json::to_string(&source.replace("count: number;", "count;")).unwrap(),
+    );
+    let output =
+        std::process::Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+            .args(["--input-type=module", "-e", &script])
+            .output()
+            .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn shared_defaults_rest_and_async_preserve_arity_and_evaluation() {
     let isa = Isa::load().unwrap();
@@ -328,21 +345,7 @@ assert.equal(await C.total(undefined,1,2),3);
 assert.equal(await C.total(Promise.resolve(8),1),9);
 await assert.rejects(C.total(Promise.reject(new Error("sample"))), /sample/);
 "#;
-            let script = script.replace(
-                "$MODULE",
-                &serde_json::to_string(&source.replace("count: number;", "count;")).unwrap(),
-            );
-            let output = std::process::Command::new(
-                std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
-            )
-            .args(["--input-type=module", "-e", &script])
-            .output()
-            .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            run_fixture(&source, script);
         }
     }
 }
@@ -361,4 +364,117 @@ fn shared_length_cannot_exceed_fixed_parameter_slots() {
         .err()
         .unwrap();
     assert!(format!("{err:#}").contains("unrepresentable shared method"));
+}
+
+#[test]
+fn shared_self_is_the_owning_constructor_even_for_detached_methods() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/sendable-self/o0.abc").as_slice(),
+        include_bytes!("fixtures/sendable-self/o2.abc"),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&sendable_self&1", &isa).unwrap();
+        assert_eq!(m.lowered.classes.len(), 2);
+        let index = abcde::analysis::Index::module(&m).unwrap();
+        index.dataflow().unwrap();
+        for (n, origin) in m.lowered.classes.iter().enumerate() {
+            let shared = origin.sendable.as_ref().unwrap();
+            let binding = shared.binding.as_ref().unwrap();
+            assert_eq!(binding.slot as usize, n);
+            assert_eq!(binding.slots, 2);
+            assert!(
+                binding.environment_offset < origin.definition_offset
+                    && origin.definition_offset < binding.store_offset
+            );
+            let reads = index
+                .references
+                .iter()
+                .filter(|r| r.name == shared.name)
+                .collect::<Vec<_>>();
+            assert!(!reads.is_empty());
+            for r in reads {
+                let b = &index.bindings[r.binding.unwrap().0];
+                assert_eq!(b.kind, abcde::analysis::BindingKind::ClassName);
+                assert!(b.captured);
+            }
+        }
+        for src in [
+            m.emit(ModuleFormat::ArkTs).unwrap(),
+            m.simplified_source(ModuleFormat::ArkTs).unwrap(),
+        ] {
+            run_fixture(
+                &src,
+                r#"
+import assert from "node:assert/strict";
+const {Memo,Other}=await import("data:text/javascript,"+encodeURIComponent($MODULE));
+const detached=Memo.instance, self=Other.self;
+const obj=detached.call(Other);
+assert.ok(obj instanceof Memo);
+assert.ok(obj.same(Memo));
+assert.ok(!obj.same(Other));
+assert.equal(await self.call(Memo),Other);
+"#,
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_self_rejects_foreign_levels_duplicate_stores_and_shadowing() {
+    let isa = Isa::load().unwrap();
+    for what in ["duplicate", "level", "shadow", "size", "missing"] {
+        let mut abc = Abc::parse(include_bytes!("fixtures/sendable-self/o2.abc").to_vec()).unwrap();
+        if what == "shadow" {
+            abc.methods
+                .iter_mut()
+                .find(|m| m.name.ends_with("#Holder"))
+                .unwrap()
+                .name = "arg0".into();
+        } else {
+            let method = abc
+                .methods
+                .iter_mut()
+                .find(|m| {
+                    if what == "level" {
+                        m.name.ends_with("#same")
+                    } else {
+                        m.name == "func_main_0"
+                    }
+                })
+                .unwrap();
+            let code = method.code.as_mut().unwrap();
+            let instructions = code.decode(&isa).unwrap();
+            let mut bytes = code.bytes.read().unwrap();
+            let op = |name: &str| instructions.iter().find(|i| i.name == name).unwrap();
+            let store = instructions
+                .iter()
+                .filter(|i| i.name == "callruntime.stsendablevar")
+                .collect::<Vec<_>>();
+            match what {
+                "duplicate" => {
+                    let [a, b] = store.as_slice() else { panic!() };
+                    let data = bytes[a.offset as usize..(a.offset + a.size) as usize].to_vec();
+                    bytes[b.offset as usize..(b.offset + b.size) as usize].copy_from_slice(&data);
+                }
+                "level" => bytes[op("callruntime.ldsendableclass").offset as usize + 2] = 1,
+                "size" => bytes[op("callruntime.newsendableenv").offset as usize + 2] = 3,
+                _ => {
+                    let a = store[0];
+                    let nop = (0..=255u8)
+                        .find(|b| isa.decode(&[*b]).is_ok_and(|v| v[0].name == "nop"))
+                        .unwrap();
+                    bytes[a.offset as usize..(a.offset + a.size) as usize].fill(nop);
+                }
+            }
+            code.bytes = bytes.into();
+        }
+        let err = module::recover_module(&abc, "&sendable_self&1", &isa)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("unsupported_sendable_class"),
+            "{what} {err:#}"
+        );
+    }
 }

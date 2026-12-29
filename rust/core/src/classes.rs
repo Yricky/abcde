@@ -133,8 +133,8 @@ pub(crate) enum Role {
     InstalledArrow(u32),
     /// An arrow inherits its enclosing class method's home object.
     HomeArrow(u32),
-    SendableConstructor,
-    SendableMethod,
+    /// A direct constructor or method with its verified class identity.
+    SendableMember(u32),
 }
 
 impl Role {
@@ -167,7 +167,7 @@ impl Role {
     }
 
     pub(crate) fn sendable(self) -> bool {
-        matches!(self, Self::SendableConstructor | Self::SendableMethod)
+        matches!(self, Self::SendableMember(_))
     }
 }
 

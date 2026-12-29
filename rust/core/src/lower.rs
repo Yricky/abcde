@@ -318,6 +318,13 @@ fn lower_inner(
     };
     let layout = checked.layout;
     let mut normalized = checked.instructions;
+    let mut shared_bindings =
+        if context.arkts && module_state.is_some_and(|s| s.entry == method.offset) {
+            crate::sendable::module_bindings(code, &mut normalized)
+                .context("unsupported_sendable_class: module environment")?
+        } else {
+            BTreeMap::new()
+        };
     let instructions = normalized.as_ref();
     let graph = Graph::build_with_layout(instructions, &layout).context("invalid_control_flow")?;
     let receiver = receiver::reused_by_local(method, code, instructions, role);
@@ -460,11 +467,12 @@ fn lower_inner(
                         ins.offset
                     )
                 };
-                let shared = (ins.name == crate::sendable::DEFINE)
+                let mut shared = (ins.name == crate::sendable::DEFINE)
                     .then(|| crate::sendable::decode(abc, method, ins))
                     .transpose()
                     .with_context(shared_error)?;
-                let definition = if let Some(shared) = &shared {
+                let definition = if let Some(shared) = &mut shared {
+                    shared.binding = shared_bindings.remove(&ins.offset);
                     shared.source_definition().with_context(shared_error)?
                 } else {
                     crate::classes::parse(abc, method, ins)?
@@ -493,6 +501,7 @@ fn lower_inner(
                 };
                 let mut functions = Vec::new();
                 let mut names = Vec::new();
+                let mut uses_shared_self = false;
                 for (index, child_id) in std::iter::once(definition.constructor)
                     .chain(definition.members.iter().map(|m| m.method))
                     .enumerate()
@@ -518,6 +527,7 @@ fn lower_inner(
                         .decode(context.isa)
                         .context("class_decode_failed")?;
                     if let Some(shared) = &shared {
+                        uses_shared_self |= decoded.iter().any(|i| i.name == crate::sendable::SELF);
                         shared
                             .validate_body(
                                 abc,
@@ -534,10 +544,8 @@ fn lower_inner(
                             &decoded,
                             &captured,
                             module_bindings.children.get(&ins.offset),
-                            if shared.is_some() && index == 0 {
-                                crate::classes::Role::SendableConstructor
-                            } else if shared.is_some() {
-                                crate::classes::Role::SendableMethod
+                            if shared.is_some() {
+                                crate::classes::Role::SendableMember(definition.constructor)
                             } else if index == 0 {
                                 if derived {
                                     crate::classes::Role::DerivedConstructor
@@ -600,6 +608,10 @@ fn lower_inner(
                     lexical.environment_count += nested.lexical_environments;
                     diagnostics.extend(nested.diagnostics);
                 }
+                ensure!(
+                    uses_shared_self || shared.as_ref().is_none_or(|s| s.binding.is_none()),
+                    "unsupported_sendable_class: shared slot has no verified class-name read"
+                );
                 let constructor = functions.remove(0);
                 let constructor_name = names.remove(0);
                 let mut member_overrides = Vec::new();
@@ -986,6 +998,10 @@ fn lower_inner(
         }
     };
     // The entire method must first pass lowering, even for bytecode unreachable from entry.
+    ensure!(
+        shared_bindings.is_empty(),
+        "unsupported_sendable_class: unreachable class binding"
+    );
     // Fold only adjacent accumulator assignments, preserving all non-pure operations.
     if layout.regions.is_empty() {
         simplify(&mut body);
@@ -1307,6 +1323,17 @@ fn lower_instruction(
     }
     Ok(match name {
         "nop" => vec![],
+        crate::sendable::SELF => {
+            let crate::classes::Role::SendableMember(id) = role else {
+                bail!("unsupported_sendable_class: missing class identity");
+            };
+            ensure!(
+                i.operand(0)? == 0,
+                "unsupported_sendable_class: nested class identity"
+            );
+            let constructor = abc.method(id).context("missing shared constructor")?;
+            assign(Expr::name(runtime_function_name(&constructor.name)))
+        }
         "ldglobal" => {
             diagnostics.insert(
                 "The original realm's globalThis binding must still refer to its global object."

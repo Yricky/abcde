@@ -557,7 +557,9 @@ fn recover_inner(
                 && !name.contains("generator")
                 && !name.contains("concurrent")
                 && (!name.contains("sendable")
-                    || shared_member && crate::sendable::shared_import(name).is_some()),
+                    || shared_member
+                        && (name == crate::sendable::SELF
+                            || crate::sendable::shared_import(name).is_some())),
             "pc 0x{:x}: unsupported protocol {}",
             i.offset,
             name

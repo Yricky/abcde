@@ -26,6 +26,7 @@ struct Shared {
     name: String,
     fields: Vec<(String, u32, bool)>,
     members: Vec<(String, bool, u32, u8, u32, bool)>,
+    class_reads: BTreeSet<(usize, i64)>,
     imports: BTreeMap<(usize, bool, String, String), usize>,
 }
 
@@ -33,6 +34,7 @@ impl Shared {
     fn read(abc: &Abc, isa: &Isa, metadata: &ModuleRecord, c: &SendableClass) -> Result<Self> {
         let mut imports = BTreeMap::new();
         let mut members = Vec::new();
+        let mut class_reads = BTreeSet::new();
         let ctor = (c.constructor, "<constructor>", false, c.length);
         let functions = c
             .members
@@ -56,6 +58,9 @@ impl Shared {
                 rest,
             ));
             for op in instructions {
+                if op.name == "callruntime.ldsendableclass" {
+                    class_reads.insert((n, op.operand(0)?));
+                }
                 if op.name.contains("sendableexternalmodulevar")
                     || op.name.contains("lazysendablemodulevar")
                 {
@@ -83,6 +88,7 @@ impl Shared {
                 .map(|f| (f.name.clone(), f.type_mask, f.is_static))
                 .collect(),
             members,
+            class_reads,
             imports,
         })
     }
@@ -340,6 +346,7 @@ impl Summary {
                                 &v.name,
                                 &v.fields,
                                 &v.members,
+                                &v.class_reads,
                                 v.imports.keys().collect::<Vec<_>>(),
                             )
                         })

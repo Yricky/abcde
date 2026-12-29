@@ -37,6 +37,7 @@ pub fn effect(i: &Instruction) -> Effect {
     use Effect::*;
     match i.name.strip_prefix("wide.").unwrap_or(&i.name) {
         "nop"
+        | crate::sendable::SELF
         | "ldglobal"
         | "ldundefined"
         | "ldnull"

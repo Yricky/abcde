@@ -11,6 +11,118 @@ use oxc::syntax::{identifier::is_identifier_name, keyword::is_reserved_keyword};
 use serde::Serialize;
 
 pub const DEFINE: &str = "callruntime.definesendableclass";
+pub(crate) const SELF: &str = "callruntime.ldsendableclass";
+const NEW_ENV: &str = "callruntime.newsendableenv";
+const WIDE_NEW_ENV: &str = "callruntime.widenewsendableenv";
+const STORE: &str = "callruntime.stsendablevar";
+const WIDE_STORE: &str = "callruntime.widestsendablevar";
+
+/// A single class-name initialization in a verified module environment.
+/// The ordinary lexical stack and the module's sendable slots are distinct.
+#[derive(Clone, Debug, Serialize)]
+pub struct ClassBinding {
+    pub environment_offset: u32,
+    pub slots: u32,
+    pub slot: u32,
+    pub store_offset: u32,
+}
+
+/// Only a straight-line module prologue can introduce these private slots.
+/// A dynamic environment read is never substituted with a class name. The
+/// only permitted reads use the member's own SFunctionEnv constructor.
+pub(crate) fn module_bindings(
+    code: &crate::abc::Code,
+    ins: &mut std::borrow::Cow<'_, [Instruction]>,
+) -> Result<std::collections::BTreeMap<u32, ClassBinding>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut bindings = BTreeMap::new();
+    if !ins
+        .iter()
+        .any(|i| matches!(i.name.as_str(), NEW_ENV | WIDE_NEW_ENV | STORE | WIDE_STORE))
+    {
+        return Ok(bindings);
+    }
+    let first = ins
+        .iter()
+        .position(|i| {
+            !matches!(
+                i.name.as_str(),
+                "nop"
+                    | "newlexenv"
+                    | "wide.newlexenv"
+                    | "newlexenvwithname"
+                    | "wide.newlexenvwithname"
+            )
+        })
+        .context("empty module")?;
+    let env = &ins[first];
+    ensure!(
+        matches!(env.name.as_str(), NEW_ENV | WIDE_NEW_ENV) && code.tries.is_empty(),
+        "shared environment requires an unprotected entry allocation"
+    );
+    let slots = u32::try_from(env.operand(0)?)?;
+    ensure!(
+        slots > 0 && slots as usize <= ins.len(),
+        "invalid shared environment size"
+    );
+    let mut written = BTreeSet::new();
+    let mut remove = vec![first];
+    for (p, i) in ins.iter().enumerate().skip(first + 1) {
+        match i.name.as_str() {
+            STORE | WIDE_STORE => {
+                let slot = u32::try_from(i.operand(1)?)?;
+                ensure!(
+                    i.operand(0)? == 0 && slot < slots && written.insert(slot),
+                    "invalid or repeated shared class store"
+                );
+                let mut prev = p - 1;
+                if ins[prev].name == "sta" {
+                    ensure!(
+                        prev > first && u32::try_from(ins[prev].operand(0)?)? < code.num_vregs,
+                        "invalid shared class save"
+                    );
+                    prev -= 1;
+                }
+                let definition = &ins[prev];
+                ensure!(
+                    definition.name == DEFINE,
+                    "shared slot must bind the newly defined class"
+                );
+                bindings.insert(
+                    definition.offset,
+                    ClassBinding {
+                        environment_offset: env.offset,
+                        slots,
+                        slot,
+                        store_offset: i.offset,
+                    },
+                );
+                remove.push(p);
+            }
+            NEW_ENV
+            | WIDE_NEW_ENV
+            | "callruntime.ldsendablevar"
+            | "callruntime.wideldsendablevar" => {
+                anyhow::bail!("unverified shared environment access")
+            }
+            op if crate::cfg::is_jump(op) || crate::cfg::is_exit(op) && p + 1 != ins.len() => {
+                anyhow::bail!("control transfer in shared environment initialization")
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        written.len() == slots as usize,
+        "incomplete shared class stores"
+    );
+    for p in remove {
+        let i = &mut ins.to_mut()[p];
+        i.name = "nop".into();
+        i.operands.clear();
+        i.acc = crate::isa::AccEffect::None;
+    }
+    Ok(bindings)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Field {
@@ -54,6 +166,8 @@ pub struct SendableClass {
     pub owner_method: u32,
     pub instruction_offset: u32,
     pub constructor: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ClassBinding>,
     pub name: String,
     pub length: u32,
     pub base_register: u32,
@@ -123,6 +237,7 @@ pub fn decode(abc: &Abc, owner: &Method, i: &Instruction) -> Result<SendableClas
         owner_method: owner.offset,
         instruction_offset: i.offset,
         constructor,
+        binding: None,
         name,
         length: u32::try_from(i.operand(3)?)?,
         base_register,
@@ -210,6 +325,29 @@ impl SendableClass {
                 op != "ldglobal" || self.name != "globalThis",
                 "conflicting shared class global"
             );
+            if op == SELF {
+                // RuntimeLdSendableClass(env, 0) reads the constructor, even
+                // in an instance method or a detached static method. Shared
+                // bodies below disallow allocating a nested lexical frame.
+                ensure!(
+                    self.binding.is_some() && i.operand(0)? == 0,
+                    "unverified shared class reference"
+                );
+                if let Some(index) = self
+                    .name
+                    .strip_prefix("arg")
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    ensure!(
+                        child
+                            .code
+                            .as_ref()
+                            .is_some_and(|code| index >= code.num_args - 3),
+                        "shared class reference shadowed by a parameter"
+                    );
+                }
+                continue;
+            }
             if matches!(op, "tryldglobalbyname" | "ldglobalvar") {
                 let id = classes::reference(abc, child, i, OperandKind::StringId)?;
                 let global = abc.string(id)?;
