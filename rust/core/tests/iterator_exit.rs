@@ -418,3 +418,72 @@ assert.deepEqual(log,['close','close','close']);
         );
     }
 }
+
+#[test]
+fn terminal_items_and_returns_inside_ordinary_loops_close_exactly_once() {
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/iterator-terminal/o0.abc").as_slice(),
+        include_bytes!("fixtures/iterator-terminal/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&iterator_terminal&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let js = r#"
+const vm=require('node:vm'), assert=require('node:assert/strict');
+(async()=>{
+    const m=new vm.SourceTextModule($SOURCE);
+    await m.link(()=>assert.fail());await m.evaluate();
+    const {first, required, find, visit}=m.namespace;
+    const marker={},cleanup={},log=[];
+    function* rows(id,items,fail=false) {
+        try {for(const item of items) {log.push(id);yield item}}
+        finally {log.push('close '+id);if(fail)throw cleanup}
+    }
+    assert.equal(first([]), undefined);
+    assert.equal(first(rows('a',[marker,1])), marker);
+    assert.throws(()=>first(rows('b',[marker],true)),e=>e===cleanup);
+    assert.throws(()=>required(rows('c',[marker],true),x=>x),e=>e===marker);
+    const hit=[null,marker,0];
+    assert.equal(find(rows('d',[[],[0,0],hit,[marker]]),x=>x===marker),hit);
+    assert.equal(visit(rows('e',[{items:rows('f',[0,1])},{items:rows('g',[2],true)}]),
+        x=>{log.push('use '+x);if(x===2)throw marker}),marker);
+    assert.deepEqual(log,['a','close a','b','close b','c','close c','d','d','d','close d',
+        'e','f','f','use 1','close f','e','g','use 2','close g','close e']);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#
+            .replace("$SOURCE", &serde_json::to_string(&source).unwrap());
+            let out = Command::new(std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()))
+                .args(["--experimental-vm-modules", "-e", &js])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reused_next_slot_cannot_continue_or_skip_the_close() {
+    let abc = Abc::parse(include_bytes!("fixtures/iterator-terminal/o2.abc").to_vec()).unwrap();
+    let isa = Isa::load().unwrap();
+    for (suffix, pc, target) in [("#first", 0x3d, 0x18), ("#find", 0xcd, 0x70)] {
+        let method = abc
+            .methods
+            .iter()
+            .find(|m| m.name.ends_with(suffix))
+            .unwrap();
+        let mut code = method.code.as_ref().unwrap().decode(&isa).unwrap();
+        let branch = code.iter_mut().find(|i| i.offset == pc).unwrap();
+        assert!(matches!(branch.name.as_str(), "jmp" | "jnez"));
+        branch.operands[0].value = target - i64::from(pc);
+        assert!(abcde::decompile_decoded(&abc, method, &code).is_err());
+    }
+}

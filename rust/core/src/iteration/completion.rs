@@ -435,7 +435,11 @@ impl Protocol<'_> {
         // End this particular arm at its terminal transfer, leaving any
         // other user paths and later completions in the original graph.
         let mut checked = false;
-        let end = (lookup..body_end.min(start + 256).min(ins.len()))
+        // Projected async and exception refreshes retain their original
+        // instruction slots. Bound both the span and the actual operations.
+        let end = (start..body_end.min(start.saturating_add(2048)).min(ins.len()))
+            .filter(|&p| ins[p].name != "nop")
+            .take(256)
             .find(|&p| {
                 let i = &ins[p];
                 checked |= i.name == "throw.ifnotobject";

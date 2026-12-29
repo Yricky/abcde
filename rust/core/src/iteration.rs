@@ -737,15 +737,27 @@ fn verify_loop(
     let saved_iterator = f[5].operand(0)?;
     let saved_done = f[2].operand(0)?;
     let aliases = (iterator, done) != (saved_iterator, saved_done);
+    // A one-shot loop has no second call to next. O2 may store both
+    // the result and the item over the now-dead method. Require a terminal
+    // last arm and reject every branch back to the test, even from catches.
+    let one_shot = next == step
+        && !debug
+        && latches.is_empty()
+        && !detached_backedge
+        && is_exit(&f[0].name)
+        && !ins[body..back]
+            .iter()
+            .any(|i| is_jump(&i.name) && jump_target(i).ok() == Some(ins[test].offset));
     let scratch = [iterator, next, done, step];
     let local = |r: i64| (0..i64::from(code.num_vregs)).contains(&r);
     ensure!(
         scratch.into_iter().all(local)
             && local(item)
-            && ![iterator, next, done].contains(&item)
+            && ![iterator, done].contains(&item)
+            && (one_shot || item != next)
             && local(error)
             && local(close)
-            && BTreeSet::from(scratch).len() == 4
+            && BTreeSet::from(scratch).len() == 4 - usize::from(one_shot)
             && error != saved_iterator
             && error != saved_done
             && error != close
@@ -853,7 +865,7 @@ fn verify_loop(
     // belongs to the inner loop and is not another outer continue.
     let shared_latch = children.last().is_some_and(|c| {
         c.end == handler
-            && c.exit == test
+            && continue_pcs.contains(&ins[c.exit].offset)
             && f[0].name == "jmp"
             && jump_target(f[0]).ok() == Some(ins[c.test].offset)
     });
@@ -965,7 +977,12 @@ fn verify_loop(
         "unsupported mixed iterator body completions"
     );
     ensure!(
-        !body_cycle || (completions.is_empty() && children.is_empty() && latches.is_empty()),
+        !body_cycle
+            || (completions
+                .iter()
+                .all(|c| matches!(c.exit, Exit::Return(_)))
+                && children.is_empty()
+                && latches.is_empty()),
         "unverified cyclic iterator completion"
     );
     for child in &children {
@@ -989,7 +1006,10 @@ fn verify_loop(
         );
     }
     let user_end = body_end;
-    let mut private = BTreeSet::from([iterator, next, done]);
+    let mut private = BTreeSet::from([iterator, done]);
+    if !one_shot {
+        private.insert(next);
+    }
     if item != step {
         private.insert(step);
     }
@@ -1005,7 +1025,7 @@ fn verify_loop(
                     // After step.value the result object is dead. O2 can
                     // reuse that slot for an exception snapshot when the
                     // item lives in a separate loop-carried register.
-                    .all(|r| ![iterator, next, done, item].contains(r)),
+                    .all(|r| ![iterator, done, item].contains(r) && (one_shot || *r != next)),
             "invalid iterator handler snapshot registers"
         );
         let mut saved = BTreeSet::new();
@@ -1039,13 +1059,16 @@ fn verify_loop(
     let mut tracked = BTreeSet::new();
     let mut spills = BTreeMap::new();
     if children.is_empty() {
-        tracked.insert(next);
+        if !one_shot {
+            tracked.insert(next);
+        }
         if reuse_done {
             tracked.insert(done);
         }
         // Exception handlers may borrow a private slot for ordinary values.
         // Only the independent, immutable outer snapshots may feed close.
         if aliases
+            && !one_shot
             && completions.is_empty()
             && !protected.regions.is_empty()
             && !patterns.iter().any(|p| (body..body_end).contains(&p.head))
@@ -1097,7 +1120,7 @@ fn verify_loop(
     for c in &completions {
         if let Exit::Return(Some(r)) = c.exit {
             ensure!(
-                r == next || !private.contains(&r),
+                tracked.contains(&r) && r == next || !private.contains(&r),
                 "iterator scratch returned"
             );
         }
@@ -1132,16 +1155,18 @@ fn verify_loop(
             }
             if children.iter().any(|c| (c.head..c.end).contains(&index))
                 || patterns.iter().any(|p| (p.head..p.end).contains(&index))
-                || (body_cycle && index == back)
             {
                 continue;
             }
+            // The final cycle edge lies just outside the protected interval.
+            // Its nonthrowing jump must still target ordinary body code.
             let expected = match protected.dispatch(i.offset) {
                 Dispatch::Propagate => Dispatch::Handler(f[1].offset),
                 local => local,
             };
             ensure!(
-                (!is_exit(&i.name) || i.name == "throw") && layout.dispatch(i.offset) == expected,
+                (!is_exit(&i.name) || i.name == "throw")
+                    && (body_cycle && index == back || layout.dispatch(i.offset) == expected),
                 "abrupt or protected loop body"
             );
             if is_jump(&i.name) {
@@ -1150,7 +1175,10 @@ fn verify_loop(
                     continue_pcs.contains(&target)
                         || (normal_back && target == f[0].offset)
                         || ((target > i.offset
-                            || (target >= ins[body].offset && completions.is_empty()))
+                            || (target >= ins[body].offset
+                                && completions
+                                    .iter()
+                                    .all(|c| matches!(c.exit, Exit::Return(_)))))
                             && target < ins[user_end].offset
                             && completions
                                 .iter()
