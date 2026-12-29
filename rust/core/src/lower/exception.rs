@@ -335,6 +335,19 @@ pub(super) fn structure(
             // one unambiguous entry, otherwise keep the rejection.
             let mut outside = BTreeSet::new();
             let mut todo = vec![0];
+            // If the catch itself throws, an enclosing handler can join
+            // the success path of the catch (for example, a shared finally
+            // epilogue). That path also bypasses the normal catch entry.
+            // Include only live, still pending exceptional transfers.
+            for &node in &common {
+                for site in &pending[node] {
+                    if let Dispatch::Handler(pc) = site.target
+                        && pc != r.handler
+                    {
+                        todo.push(index[&pc]);
+                    }
+                }
+            }
             while let Some(i) = todo.pop() {
                 if inside.contains(&i) || !outside.insert(i) {
                     continue;
