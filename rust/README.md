@@ -118,13 +118,15 @@ rust/target/release/abcde scan sample.hap --out /tmp/abc-report-all --emit-all
 export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 ```
 
-库接口为 `abcde::decompile(&abc, &method, &isa)`，返回 `source`、typed IR、CFG、状态机标记、诊断和被消除的指令偏移。新增 imports、导入槽位及原始名称、局部词法槽位及调试名称提示、词法环境/常量缓冲区计数。`decompile_decoded` 可复用已解码指令；批量调用优先使用 `decompile_decoded_with_isa` 复用 ISA。`closures` 记录父/子方法、创建指令、`creation_opcode`（definefunc 或 definemethod）、FunctionKind、name/length 和捕获环境身份；词法槽位携带 owner_method，区分不同函数的同偏移分配。CFG、`state_machine`、隐藏参数/词法指令的消除偏移仅描述根方法；closures、带 owner 的绑定来源和特性计数包含已展开的子函数。`emit_with_imports` 直接构造包含 import 的 Oxc Program。
+库接口为 `abcde::decompile(&abc, &method, &isa)`，返回 `source`、typed IR、CFG、状态机标记、诊断和被消除的指令偏移。新增 imports、导入槽位及原始名称、局部词法槽位及调试名称提示、词法环境/常量缓冲区计数。`decompile_decoded` 可复用已解码指令；批量调用优先使用 `decompile_decoded_with_isa` 复用 ISA。`closures` 记录父/子方法、创建指令、`creation_opcode`（definefunc、definemethod 或 createobjectwithbuffer）、FunctionKind、name/length 和捕获环境身份；词法槽位携带 owner_method，区分不同函数的同偏移分配。CFG、`state_machine`、隐藏参数/词法指令的消除偏移仅描述根方法；closures、带 owner 的绑定来源和特性计数包含已展开的子函数。`emit_with_imports` 直接构造包含 import 的 Oxc Program。
 
 ## 上下文发现与函数生成
 
 `abcde::context::ContextIndex::build(&abc, &isa)` 独立于完整源码生成。第一遍遍历方法、创建指令和模块元数据，保留函数创建点、构造器/成员引用及槽位别名；第二遍从可验证入口传播环境和模块状态。父函数不能生成源码，并不意味着它的子函数没有可用上下文。无法证明的状态和不支持的协议保留诊断，结构关系不会因此全部消失。
 
 索引中的上下文通过显式创建路径区分。同一方法由不同创建点引用时，不会默认挑选某个父函数，也不会仅凭原始名称猜测捕获关系。捕获描述环境所属方法、分配 PC、大小和初始化状态，不记录猜测的运行时值。相关函数中不安全的共享写入或未证明的效果会使受影响的捕获证明失效。模块索引保留 regular/namespace imports、请求、local export 槽位及别名；发现元数据并不证明依赖能够链接或模块能够执行。
+
+通过对象缓冲区布局验证的方法在创建关系中标为 `object_method`，同一个创建 PC 下的不同方法按字面量位置区分。只有能够证明捕获状态的路径才会生成上下文。方法需要和所属对象一起生成，`lower_template` 拒绝将其提取成独立函数。
 
 对经过验证的循环，`capture[].iteration_pc` 标识 `for…of` 的迭代器获取位置或计数循环的条件块。它和 `allocation_pc` 都是方法内的静态位置。不同轮次在同一位置产生的环境彼此独立。
 
@@ -141,7 +143,9 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 - 仅消除无副作用且目标局部寄存器在整个方法中从未被读取的隐藏参数复制。范围调用的隐式寄存器读取也纳入检查；活跃的 FunctionObject/NewTarget 仍然报错。
 - 保留 getter、调用等操作的求值顺序。显式 receiver 调用使用标准 `Reflect.apply`，相应结果带有“该 intrinsic 不得被应用替换”的诊断。
 - 保留类字段、FunctionKind 原始信息和 debug 指针；惰性解析 ModuleRecord、普通字面量数组、作用域名称缓冲区。模块模式使用 local/indirect/star exports 生成真实导出声明。
-- `createobjectwithbuffer` / `createarraywithbuffer` 支持字符串、整数、double、布尔值和 null。每次执行创建新对象/数组，保留属性顺序和计算属性 `__proto__` 的数据属性含义。方法、访问器、类型化缓冲区仍拒绝；对象 INTEGER 高位为 1 时，已核对的运行时分支存在 signed/unsigned 差异，暂时拒绝，数组按已核对的 uint32 语义处理。
+- `createobjectwithbuffer` / `createarraywithbuffer` 支持字符串、整数、double、布尔值和 null。每次执行创建新对象/数组，保留属性顺序和计算属性 `__proto__` 的数据属性含义。数组中的方法、访问器和类型化缓冲区仍拒绝。对象 INTEGER 高位为 1 时，已核对的运行时分支存在 signed/unsigned 差异，暂时拒绝，数组按已核对的 uint32 语义处理。
+- 对象缓冲区中的普通和异步方法按字符串键、方法引用、`MethodAffiliate` 三项读取。在创建对象的指令处捕获词法环境和模块状态，输出原生方法语法，使 `super` 绑定到实际对象。默认值计算保留在函数体内，必要时在首个可选参数上生成 `= void 0` 来保留函数长度。名称不匹配、重复的方法键、缺失长度及未知方法类型均拒绝。
+- `Accessor(0)` 在原键位置创建可枚举、可配置的空访问器。后续指令按实际执行顺序安装 getter 或 setter。生成的属性描述符依赖标准 Object 和 Reflect 内置函数。
 - `ldexternalmodulevar` 及 wide 形式按真实 **regular import 槽位**恢复 named/default import 活绑定，保留原始 OHM URL，不猜 npm 路径。只有后续在可观察操作前检查 Hole 的模式才接受，允许跨过无副作用的寄存器复制。缺少检查或把检查延后到调用、分支、属性写入之后的情况会拒绝，避免提前抛出 TDZ 错误。
 - `getmodulenamespace` 按 **module request 索引**恢复 namespace import。仅接受能在同一 ABC 中验证为 ESM 的目标；native、CommonJS、JSON、跨 HAP 或未解析的目标不会被错误转换成通用 ES namespace。
 - `newlexenv`、`newlexenvwithname`、`ldlexvar`、`stlexvar`、`poplexenv` 与 Hole 检查经过 CFG 数据流分析。记录分配点、深度、槽位、初始化状态及内部环境值；合流要求环境栈一致，不能证明值可用时拒绝。可表示的局部槽位输出 `let`，原始名称保留为 sidecar 提示，不凭名称猜捕获关系。`newlexenv` 写入累加器的内部对象不能泄漏到普通 JS 运算。
@@ -167,6 +171,8 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 `--format esm` 是默认格式，继续输出普通 `.mjs` 并拒绝模块自身的 lazy 请求。`--format arkts` 使用 `decompile_with_format(..., ModuleFormat::ArkTs)`，输出 `recovered_arkts_module` / `.ts`，按请求顺序生成 `import lazy`，保留未读取的 lazy 绑定且不为 lazy 请求生成 eager bare import。导入声明由 AST 按语句装配。Oxc 验证普通导入投影，sidecar 明确标记 `oxc_projection_ark_imports_unchecked`，完整 Ark 语法另外由 es2abc 验证。服务端为包含 lazy 请求或已解析 Sendable 类的模块选择 Ark 输出。页面显示对应扩展名和请求阶段。验证过的 Sendable 类成员可读取 eager 和 lazy 外部绑定。lazy namespace、lazy 间接导出、lazy star export、Sendable async 和类型恢复仍未支持。
 
 属性定义覆盖 `definepropertybyname`、`definefieldbyname`、`callruntime.definefieldbyvalue/index`，保留 own data property 的属性、ACC 和异常行为。`stownbyname/value/index` 及已有 wide 形式跟踪未逃逸的新对象和数组。当别名、捕获和隐式参数区间均能证明分配对象保持私有时，可跨越无关调用、构造、强制转换和前向分支合流。支持 `[{ routeName, builder }]` 等嵌套初始化。对象逃逸时撤销其全部别名的证明。未知 receiver、访问器、计算键和不明确的合流继续保守处理。新建类及 prototype 作为同一身份族跟踪，接受可证明兼容的数据属性写入，保留不可枚举属性。特殊键、已有 accessor 和未知 receiver 继续拒绝。
+
+派生构造器中，成功的 `throw.ifsupernotcorrectcall` 保留无关私有数组的状态。对 `[...items, next(), tail]` 一类数组，先验证展开前缀、异常出口和紧邻的长度读取。只有索引来自同一私有展开结果的长度或其递增值时，才允许通过 `stownbyvalue` 写入。任意计算键或逃逸的数组仍会被拒绝。
 
 `definegettersetterbyvalue` 恢复经过证明的 getter/setter 安装：键转换仅执行一次，保留函数命名、缺失 accessor 半边、descriptor 更新、失败及 ACC 写入顺序。支持未逃逸的对象、类和 prototype 及已恢复的 definemethod；未知 home object、逃逸函数和不安全的计算键继续拒绝。使用无原型描述符和标准 Object/Reflect intrinsic，符号命名依赖标准 `Symbol.prototype.description`；应用替换这些 intrinsic 的情形未被支持。
 
@@ -218,7 +224,7 @@ async 恢复覆盖 kind 4 普通函数、kind 6 箭头函数、实例/静态类�
 
 ## 扫描报告与真实包结果
 
-`summary.json`（schema 2）包含文件 SHA-256、ABC 版本、各阶段计数、流水线首先报告的失败原因分布、opcode 频次和样本路径。新增带 import、词法环境、常量缓冲区及闭包的成功方法计数，这些分类允许重叠。`recovered_nested_functions` 是成功输出中展开的 definefunc/definemethod 子函数实例数，可能重复，不计入方法覆盖率分子。`emitted_with_method_creations` 统计含 definemethod 的成功输出，`recovered_method_creations` 是其中的展开实例数；二者均不能作为完整模块数额外相加。`emitted_with_class_self_captures` 统计含类自身槽位证明的成功输出，`recovered_class_self_bindings` 统计其中的证明实例；它们可能包含原先已成功的模块，不能作为完整模块新增数。`emitted_with_classes` 标记含已恢复类的成功输出，`recovered_class_instances` 计数展开的类定义实例，同样不能额外计入方法或模块覆盖率。类的构造器及 literal 成员记录在 sidecar 的 `classes` 中，单独于 `closures`。`emitted_with_derived_classes` 和 `recovered_derived_class_instances` 分别统计含派生类的成功输出和其中展开的派生类实例，是原类计数的子集。`emitted_with_exception_regions` 统计包含已恢复 catch 的成功输出，`recovered_catch_regions` 统计其中的 catch 实例（包含嵌套展开），不能加入覆盖率分子。`abc-N/methods.jsonl` 逐条记录所有扫描方法的结果。损坏或不支持版本的 ABC 单独报告，仍继续处理 HAP 中其他条目。
+`summary.json`（schema 2）包含文件 SHA-256、ABC 版本、各阶段计数、流水线首先报告的失败原因分布、opcode 频次和样本路径。新增带 import、词法环境、常量缓冲区及闭包的成功方法计数，这些分类允许重叠。`recovered_nested_functions` 是成功输出中展开的 definefunc、definemethod 和对象字面量方法实例数，可能重复，不计入方法覆盖率分子。`emitted_with_method_creations` 统计含 definemethod 的成功输出，`recovered_method_creations` 是其中的展开实例数；二者均不能作为完整模块数额外相加。`emitted_with_class_self_captures` 统计含类自身槽位证明的成功输出，`recovered_class_self_bindings` 统计其中的证明实例；它们可能包含原先已成功的模块，不能作为完整模块新增数。`emitted_with_classes` 标记含已恢复类的成功输出，`recovered_class_instances` 计数展开的类定义实例，同样不能额外计入方法或模块覆盖率。类的构造器及 literal 成员记录在 sidecar 的 `classes` 中，单独于 `closures`。`emitted_with_derived_classes` 和 `recovered_derived_class_instances` 分别统计含派生类的成功输出和其中展开的派生类实例，是原类计数的子集。`emitted_with_exception_regions` 统计包含已恢复 catch 的成功输出，`recovered_catch_regions` 统计其中的 catch 实例（包含嵌套展开），不能加入覆盖率分子。`abc-N/methods.jsonl` 逐条记录所有扫描方法的结果。损坏或不支持版本的 ABC 单独报告，仍继续处理 HAP 中其他条目。
 
 `complete` 表示是否完成全部条目的全量扫描，**不表示全部方法反编译成功**。`scan` 正常写出含失败项的报告时退出码为 0；读取容器或写入报告失败时非 0。`decompile` 对不支持的方法直接非 0。`--limit N` 会限制每个 ABC 的方法数，并如实标记扫描不完整。模块扫描使用独立的 `abc-N/modules.jsonl` 和 record 计数；`emitted` 是完整生成并通过 Oxc 校验的模块数，`module_files_written` 是实际落盘的 `.mjs` 数，`--emit-all` 时两者必须相等。`emitted_with_initializer_control_flow` 统计根初始化器有多基本块的成功模块，`emitted_with_initializer_exception_regions` 仅统计根初始化器的 catch，不混入子函数。上下文索引或单方法片段不计入完整文件数；其 `--limit N` 限制每个 ABC 的 record 数，含不满足普通 ESM 条件的 record。
 
@@ -620,6 +626,24 @@ cargo run --release --locked --manifest-path rust/Cargo.toml -p abcde-cli \
 `module_roundtrip` 对成功恢复的每个模块分别生成完整和简化 ArkTS，使用本地编译器的 API 18、O2 设置，逐个编译并重新解析。它比较请求顺序和阶段、导入集合、导出别名分组、间接与星号导出、Sendable 成员及共享读取来源。只改变静态读取指令次数的记录单独计数。每个任务使用独立临时目录，输出仅包含记录摘要、模式、差异类别及汇总统计。此检查不执行产物。
 
 ### P0 模块恢复结果
+
+#### 2026-12-29 对象字面量和数组写入
+
+在同一份 ABC 13 样本的 24,039 个 record 中，成功模块从 **23,104 增至 23,240（96.68%）**，剩余 799 个。逐阶段按 record 身份比对，原有成功模块全部保留，完整和简化源码的哈希均未变化。详见回归报告。
+
+| 阶段 | 新增成功模块 | 累计成功模块 |
+|---|---:|---:|
+| Batch 2 对象方法 | 63 | 23,167 |
+| Batch 2 访问器 | 23 | 23,190 |
+| Batch 3 数组接收者和展开后的写入 | 50 | 23,240 |
+
+按基线首个失败原因分组，108 个对象字面量相关模块中有 87 个恢复成功，21 个遇到其他限制。59 个属性接收者未证明的模块中有 49 个恢复成功，另有 1 个此前被字面量问题挡住的模块现在也报告这一原因。当前首个失败为 `getiterator` 的模块有 122 个，其中 4 个来自原字面量组。
+
+所有 23,240 个成功模块均完成 IR 索引、数据流分析和调用来源查询。对新增 136 个模块的两种视图分别执行 es2abc API 18、O2 回编译和重解析。272 份源码全部通过，模块请求、导入和导出一致。运行时行为测试使用公开 O0、O2 样例，未执行真实产物的恢复源码。
+
+上下文索引中，373 条对象方法创建关系通过结构验证，其中 38 条获得可用的创建上下文。同一基本块内，若 `sta` 紧邻累加器的未初始化检查，正常路径可证明寄存器副本也已初始化。异常边和可跳入检查指令的路径不使用此证明。上下文从 55,757 增至 71,916，旧 ID 全部保留。1,517 条旧记录获得模块状态证明，另有 6 个模块入口因新发现的子路径存在未证明的共享写入风险而撤销该证明。
+
+#### 2026-12-28 模块恢复基线
 
 2026-12-28 在同一份 ABC 13 输入上，完整恢复的模块从 **21,179 增至 23,104**，占全部 24,039 个 record 的 **96.11%**。本轮净增 1,925 个模块，覆盖率提高 8.01 个百分点。38 次阶段扫描均按 record 身份确认此前成功的模块仍然成功。详见本轮汇总报告。
 
