@@ -235,7 +235,15 @@ impl DataFlow {
                             touched.push(to.0);
                         }
                         incoming[to.0] |= bits;
-                        work.push(to.0);
+                        // A loop dispatch can have thousands of successors.
+                        // Let short paths converge before broadcasting the
+                        // next delta. The same work and edge bounds apply.
+                        let edges = &self.control.edges[to.0];
+                        if edges.normal.len() + edges.exceptional.len() > 2 {
+                            work.defer(to.0);
+                        } else {
+                            work.push(to.0);
+                        }
                     }
                     Ok(())
                 };

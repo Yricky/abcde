@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 /// specifies its own budget. An exhausted budget never yields partial proofs.
 pub(crate) struct WorkList {
     pending: VecDeque<usize>,
+    deferred: VecDeque<usize>,
     queued: Vec<bool>,
     remaining: usize,
     label: &'static str,
@@ -26,6 +27,7 @@ impl WorkList {
     pub(crate) fn new(nodes: usize, budget: usize, label: &'static str) -> Self {
         Self {
             pending: VecDeque::new(),
+            deferred: VecDeque::new(),
             queued: vec![false; nodes],
             remaining: budget,
             label,
@@ -39,6 +41,14 @@ impl WorkList {
         }
     }
 
+    /// Queue a high fan-out transfer after all pending ordinary nodes.
+    pub(crate) fn defer(&mut self, node: usize) {
+        if !self.queued[node] {
+            self.queued[node] = true;
+            self.deferred.push_back(node);
+        }
+    }
+
     pub(crate) fn charge(&mut self, cost: usize) -> Result<()> {
         if self.remaining < cost {
             return Err(crate::budget::WorkBudgetExceeded { label: self.label }.into());
@@ -48,7 +58,11 @@ impl WorkList {
     }
 
     pub(crate) fn pop(&mut self) -> Result<Option<usize>> {
-        let Some(node) = self.pending.pop_front() else {
+        let Some(node) = self
+            .pending
+            .pop_front()
+            .or_else(|| self.deferred.pop_front())
+        else {
             return Ok(None);
         };
         self.charge(1)?;

@@ -470,6 +470,46 @@ fn origin_queries_keep_alternatives_dynamic_keys_cycles_and_unknowns_separate() 
 }
 
 #[test]
+fn wide_loop_dispatch_collects_different_length_backedges_before_fanout() {
+    // The same switch is revisited by every case. Each group of definitions
+    // reaches the loop header at different times. Broadcasting those partial
+    // groups exhausted the work budget before linking the single read.
+    let mut cases = vec![];
+    for n in 0..2048 {
+        let mut body = vec![set("x", Expr::Number(f64::from(n)))];
+        body.extend((0..n % 48).map(|_| stmt(Stmt::Expr(Expr::Bool(true)))));
+        body.push(stmt(Stmt::Continue));
+        cases.push((f64::from(n), body));
+    }
+    for n in 2048..5048 {
+        cases.push((f64::from(n), vec![stmt(Stmt::Continue)]));
+    }
+    let f = function(vec![
+        stmt(Stmt::While {
+            condition: Expr::name("again"),
+            body: vec![stmt(Stmt::Switch {
+                value: Expr::name("key"),
+                cases,
+            })],
+        }),
+        read("x"),
+    ]);
+    let index = Index::function(&f, &[]).unwrap();
+    let flow = index.dataflow().unwrap();
+    let use_id = index
+        .references
+        .iter()
+        .find(|r| r.name == "x" && r.access == Access::Read)
+        .unwrap()
+        .expression;
+    assert_eq!(flow.reaching[use_id.0].len(), 2049);
+    for (id, def) in flow.definitions.iter().enumerate() {
+        assert_eq!(flow.reaching[use_id.0][id].0, id);
+        assert_eq!(def.uses, [use_id]);
+    }
+}
+
+#[test]
 fn wide_join_keeps_sorted_uses_and_traces_report_truncation() {
     let f = function(vec![
         local("v"),
