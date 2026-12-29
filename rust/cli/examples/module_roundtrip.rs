@@ -12,7 +12,7 @@ use abcde_cli::input;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::Path,
     process::{Command, Stdio},
@@ -81,6 +81,15 @@ impl Shared {
     }
 }
 
+// Names and offsets are regenerated. Compare a multiset of function
+// kinds and their per-function module request sets. Duplicate references
+// collapse in the runtime annotation, duplicate functions must not.
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+struct Concurrent {
+    asynchronous: bool,
+    requests: BTreeSet<u32>,
+}
+
 #[derive(PartialEq, Eq)]
 struct Surface {
     requests: Vec<(String, bool)>,
@@ -89,10 +98,15 @@ struct Surface {
     indirect: Vec<(u16, String, String)>,
     stars: Vec<u16>,
     shared: Vec<Shared>,
+    concurrent: Vec<Concurrent>,
 }
 
 impl Surface {
-    fn new(m: &ModuleRecord, mut shared: Vec<Shared>) -> Result<Self> {
+    fn new(
+        m: &ModuleRecord,
+        mut shared: Vec<Shared>,
+        mut concurrent: Vec<Concurrent>,
+    ) -> Result<Self> {
         let mut imports = m
             .imports
             .iter()
@@ -134,6 +148,7 @@ impl Surface {
             .collect::<Vec<_>>();
         indirect.sort();
         shared.sort();
+        concurrent.sort();
         Ok(Self {
             requests: m
                 .module_requests
@@ -155,6 +170,7 @@ impl Surface {
                 .map(|e| e.module_request_index)
                 .collect(),
             shared,
+            concurrent,
         })
     }
     fn decoded(bytes: Vec<u8>, isa: &Isa) -> Result<Self> {
@@ -163,13 +179,28 @@ impl Surface {
             .module_record(RECORD)?
             .context("missing module record")?;
         let mut shared = vec![];
+        let mut concurrent = vec![];
         for method in &abc.methods {
             let Some(code) = &method.code else { continue };
-            for i in code
-                .decode(isa)?
-                .iter()
-                .filter(|op| op.name == sendable::DEFINE)
-            {
+            let instructions = code.decode(isa)?;
+            if method.function_kind() == 7 {
+                let returns = instructions
+                    .iter()
+                    .filter(|i| matches!(i.name.as_str(), "return" | "returnundefined"))
+                    .count();
+                let notifications = instructions
+                    .iter()
+                    .filter(|i| i.name == "callruntime.notifyconcurrentresult")
+                    .count();
+                ensure!(notifications == returns, "unpaired concurrent results");
+                concurrent.push(Concurrent {
+                    asynchronous: instructions.iter().any(|i| i.name == "asyncfunctionenter"),
+                    requests: abc
+                        .concurrent_requests(method)?
+                        .context("concurrent request set missing")?,
+                });
+            }
+            for i in instructions.iter().filter(|op| op.name == sendable::DEFINE) {
                 shared.push(Shared::read(
                     &abc,
                     isa,
@@ -178,7 +209,7 @@ impl Surface {
                 )?);
             }
         }
-        Self::new(&m, shared)
+        Self::new(&m, shared, concurrent)
     }
 }
 
@@ -197,6 +228,8 @@ struct Summary {
     changed_requests: usize,
     changed_imports: usize,
     changed_exports: usize,
+    concurrent_functions: usize,
+    changed_concurrent_structure: usize,
     shared_classes: usize,
     changed_shared_structure: usize,
     changed_shared_read_counts_only: usize,
@@ -213,6 +246,7 @@ impl Summary {
     ) -> Result<()> {
         self.attempted += 1;
         self.shared_classes += job.original.shared.len();
+        self.concurrent_functions += job.original.concurrent.len();
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("input.ts");
         let bin = dir.path().join("output.abc");
@@ -262,6 +296,10 @@ impl Summary {
             self.changed_exports += 1;
             note("exports");
         }
+        if before.concurrent != after.concurrent {
+            self.changed_concurrent_structure += 1;
+            note("concurrent_structure");
+        }
         if before.shared != after.shared {
             // Compare the same class/method/mask and per-method import sets
             // independently of the number of static load sites.
@@ -297,6 +335,7 @@ impl Summary {
             && self.changed_requests == 0
             && self.changed_imports == 0
             && self.changed_exports == 0
+            && self.changed_concurrent_structure == 0
             && self.changed_shared_structure == 0
     }
 
@@ -307,6 +346,8 @@ impl Summary {
         self.changed_requests += other.changed_requests;
         self.changed_imports += other.changed_imports;
         self.changed_exports += other.changed_exports;
+        self.concurrent_functions += other.concurrent_functions;
+        self.changed_concurrent_structure += other.changed_concurrent_structure;
         self.shared_classes += other.shared_classes;
         self.changed_shared_structure += other.changed_shared_structure;
         self.changed_shared_read_counts_only += other.changed_shared_read_counts_only;
@@ -370,9 +411,18 @@ fn main() -> Result<()> {
                     .filter_map(|c| c.sendable.as_ref())
                     .map(|c| Shared::read(&abc, &isa, &m.metadata, c))
                     .collect::<Result<_>>()?;
+                let concurrent = m
+                    .lowered
+                    .concurrent_origins
+                    .iter()
+                    .map(|o| Concurrent {
+                        asynchronous: o.asynchronous,
+                        requests: o.module_requests.clone(),
+                    })
+                    .collect();
                 let job = Job {
                     hash: input::digest(class.name.as_bytes()),
-                    original: Surface::new(&m.metadata, shared)?,
+                    original: Surface::new(&m.metadata, shared, concurrent)?,
                     full: m.emit(ModuleFormat::ArkTs)?,
                     simplified: m.simplified_source(ModuleFormat::ArkTs)?,
                 };
