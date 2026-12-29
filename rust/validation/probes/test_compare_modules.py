@@ -203,6 +203,37 @@ class ComparisonTest(unittest.TestCase):
                     for token in ("0x", "dead", "cafe", "beef", "1111", "2222", "3333", "4444", "secret"):
                         self.assertNotIn(token, key)
 
+    def test_optional_code_counts_cover_failed_entries_and_preserve_legacy_comparisons(self):
+        states = {"ok": "", "unsupported": "a", "no-entry": "b", "metadata": "c"}
+        a, qa = self.fixture("old", states)
+        b, qb = self.fixture("new", states)
+        summary = b / "summary.json"
+        listing = b / "abc-0/modules.jsonl"
+        rows = list(map(json.loads, listing.read_text(encoding="utf-8").splitlines()))
+        for i, row in enumerate(rows):
+            row.update(has_code=i < 3, has_entry_code=i < 2)
+        text = "".join(json.dumps(row) + "\n" for row in rows)
+        listing.write_text(text, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            scan(b)
+        report = json.loads(summary.read_text(encoding="utf-8"))
+        counts = report["entries"][0]["counts"]
+        counts.update(records_with_code=3, records_with_entry_code=2)
+        summary.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(compare(a, b, qa, qb)["retained"], 1)
+        for index, change in [(0, dict(has_entry_code=False)), (1, dict(has_code=False)),
+                              (2, dict(has_code=1)), (3, dict(has_code=True))]:
+            modified = rows.copy()
+            modified[index] = {**rows[index], **change}
+            listing.write_text("".join(json.dumps(row) + "\n" for row in modified), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                scan(b)
+        listing.write_text(text, encoding="utf-8")
+        counts.pop("records_with_code")
+        summary.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            scan(b)
+
     def test_incomplete_duplicate_and_mismatched_inputs_are_rejected(self):
         a, qa = self.fixture("first", {"a": ""})
         b, qb = self.fixture("second", {"a": ""})

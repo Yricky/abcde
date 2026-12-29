@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
@@ -794,6 +794,7 @@ fn scan(args: &Args, isa: &Isa, entries: &[String]) -> Result<()> {
                 "Every emitted module passed Oxc parsing and semantic early-error validation; this is not proof of equivalence to the original program."
             },
             "Counts cover all ABC records. Unsupported records retain diagnostics. Method coverage is reported separately.",
+            "records_with_code counts scanned records with any method code. records_with_entry_code requires a unique func_main_0 with code, including entries that failed recovery.",
             "emitted counts validated module sources and module_files_written counts actual files. Use --emit-all to materialize every success. Ark scans keep verified CommonJS bodies as .cjs alongside .ts files.",
             "Ark output preserves verified shared and lazy bindings. Namespace imports require same-ABC ESM. Unverified named dependencies keep their original requests and produce warnings. Top-level await and ambiguous initialization or captures are rejected.",
             "CommonJS sources validate in the five-parameter loader scope. CFG and initializer metrics describe the wrapper body. Dynamic require calls are excluded from the static dependency counts.",
@@ -847,6 +848,8 @@ fn module_sidecar(result: &abcde::module::DecompiledModule, abc: &Abc) -> serde_
 struct ModuleCounts {
     records_total: usize,
     records_scanned: usize,
+    records_with_code: usize,
+    records_with_entry_code: usize,
     emitted: usize,
     module_files_written: usize,
     emitted_commonjs: usize,
@@ -887,9 +890,25 @@ fn scan_module_records(args: &Args, isa: &Isa, abc: &Abc, dir: &Path) -> Result<
     let mut failures = BTreeMap::new();
     let mut samples = Vec::new();
     let mut records = BufWriter::new(File::create(dir.join("modules.jsonl"))?);
+    // A record can own methods even if its initializer is missing or ambiguous.
+    // Count code independently of recovery so failed entries remain in coverage.
+    let with_code: HashSet<_> = abc
+        .methods
+        .iter()
+        .filter(|m| m.code.is_some())
+        .map(|m| m.class_name.as_str())
+        .collect();
     for (index, class) in abc.classes.iter().take(args.limit(usize::MAX)?).enumerate() {
+        let has_code = with_code.contains(class.name.as_str());
+        let has_entry_code = abc
+            .module_entry(&class.name)
+            .is_ok_and(|entry| entry.code.is_some());
         counts.records_scanned += 1;
-        let mut record = json!({"record":class.name});
+        counts.records_with_code += usize::from(has_code);
+        counts.records_with_entry_code += usize::from(has_entry_code);
+        let mut record = json!({
+            "record":class.name, "has_code":has_code, "has_entry_code":has_entry_code
+        });
         let result = (|| {
             let mut format = args.module_format();
             if format == ModuleFormat::ArkTs && abc.is_commonjs(&class.name)? {

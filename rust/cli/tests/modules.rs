@@ -877,6 +877,12 @@ fn cli_module_source_ir_scan_limits_and_unknown_record() {
             serde_json::from_slice(&std::fs::read(report.join("summary.json")).unwrap()).unwrap();
         assert_eq!(summary["entries"][0]["counts"]["records_total"], 2);
         assert_eq!(summary["entries"][0]["counts"]["records_scanned"], limit);
+        for field in ["records_with_code", "records_with_entry_code"] {
+            assert_eq!(
+                summary["entries"][0]["counts"][field],
+                usize::from(limit > 0)
+            );
+        }
         assert_eq!(
             summary["entries"][0]["counts"]["emitted"],
             usize::from(limit > 0)
@@ -896,6 +902,11 @@ fn cli_module_source_ir_scan_limits_and_unknown_record() {
         assert_eq!(summary["complete"], limit == 2);
         let records = std::fs::read_to_string(report.join("abc-0/modules.jsonl")).unwrap();
         assert_eq!(records.lines().count(), limit);
+        for (index, line) in records.lines().enumerate() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["has_code"], index == 0);
+            assert_eq!(row["has_entry_code"], index == 0);
+        }
         if limit > 0 {
             assert!(report.join("abc-0/module-0.mjs").exists());
             let row: serde_json::Value =
@@ -944,6 +955,49 @@ fn cli_module_source_ir_scan_limits_and_unknown_record() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert_eq!(std::fs::read(&abc).unwrap(), bytes);
+}
+
+#[test]
+fn scan_uses_method_code_before_recovery_and_requires_a_unique_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let abc = temp.path().join("failed.abc");
+    for (case, methods, entry) in [
+        ("no-entry", vec![method("other", 1, 0, &[101])], false),
+        ("ambiguous", vec![root(&[101]), root(&[101])], false),
+        ("unsupported", vec![root(&[101])], true),
+    ] {
+        let meta = Metadata {
+            flags: vec![("hasTopLevelAwait", 1)],
+            ..Default::default()
+        };
+        std::fs::write(&abc, fixture_bytes(&methods, &[], &meta)).unwrap();
+        let report = temp.path().join(case);
+        let output = Command::new(env!("CARGO_BIN_EXE_abcde"))
+            .arg("scan-modules")
+            .arg(&abc)
+            .arg("--out")
+            .arg(&report)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(report.join("summary.json")).unwrap()).unwrap();
+        let counts = &summary["entries"][0]["counts"];
+        assert_eq!(counts["records_with_code"], 1);
+        assert_eq!(counts["records_with_entry_code"], usize::from(entry));
+        assert_eq!(counts["emitted"], 0);
+        assert_eq!(counts["recovery_failed"], 1);
+        let row: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(report.join("abc-0/modules.jsonl")).unwrap())
+                .unwrap();
+        assert_eq!(row["has_code"], true);
+        assert_eq!(row["has_entry_code"], entry);
+        assert_eq!(row["status"], "recovery_failed");
+    }
 }
 
 fn class_method<'a>(name: &'a str, registers: u32, args: u32, code: &[u8]) -> Method<'a> {

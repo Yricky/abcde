@@ -63,6 +63,10 @@ def scan(directory):
     for i, abc in enumerate(summary["entries"]):
         require(abc.get("complete") and abc.get("status") == "scanned", "unscanned ABC")
         require(re.fullmatch("[a-f0-9]{64}", abc["sha256"]), "invalid ABC SHA-256")
+        expected = abc["counts"]
+        # Older scans carry neither the summary counters nor the row flags.
+        with_code = "records_with_code" in expected or "records_with_entry_code" in expected
+        code_rows = entry_rows = 0
         counts = Counter()
         with (directory / f"abc-{i}" / "modules.jsonl").open(encoding="utf-8") as listing:
             for row in map(json.loads, listing):
@@ -71,9 +75,19 @@ def scan(directory):
                 status = row["status"]
                 require(status in ("emitted", "recovery_failed", "ast_validation_failed"),
                         "unknown module status")
+                if with_code or "has_code" in row or "has_entry_code" in row:
+                    code, entry = row.get("has_code"), row.get("has_entry_code")
+                    require(with_code and type(code) is bool and type(entry) is bool
+                            and (not entry or code) and (status != "emitted" or entry),
+                            "invalid module code flags")
+                    code_rows += code
+                    entry_rows += entry
                 counts[status] += 1
                 records[key] = None if status == "emitted" else failure_key(row["error"])
-        expected = abc["counts"]
+        if with_code:
+            require(all(type(expected.get(key)) is int and expected[key] == value for key, value in
+                        (("records_with_code", code_rows), ("records_with_entry_code", entry_rows))),
+                    "module code counts do not match the listing")
         require(sum(counts.values()) == expected["records_total"] == expected["records_scanned"]
                 and all(counts[key] == expected[key] for key in
                         ("emitted", "recovery_failed", "ast_validation_failed")),

@@ -253,7 +253,19 @@ async 恢复覆盖 kind 4 普通函数、kind 6 箭头函数、实例/静态类�
 
 `summary.json`（schema 2）包含文件 SHA-256、ABC 版本、各阶段计数、流水线首先报告的失败原因分布、opcode 频次和样本路径。新增带 import、词法环境、常量缓冲区及闭包的成功方法计数，这些分类允许重叠。`recovered_nested_functions` 是成功输出中展开的 definefunc、definemethod 和对象字面量方法实例数，可能重复，不计入方法覆盖率分子。`emitted_with_method_creations` 统计含 definemethod 的成功输出，`recovered_method_creations` 是其中的展开实例数；二者均不能作为完整模块数额外相加。`emitted_with_class_self_captures` 统计含类自身槽位证明的成功输出，`recovered_class_self_bindings` 统计其中的证明实例；它们可能包含原先已成功的模块，不能作为完整模块新增数。`emitted_with_classes` 标记含已恢复类的成功输出，`recovered_class_instances` 计数展开的类定义实例，同样不能额外计入方法或模块覆盖率。类的构造器及 literal 成员记录在 sidecar 的 `classes` 中，单独于 `closures`。`emitted_with_derived_classes` 和 `recovered_derived_class_instances` 分别统计含派生类的成功输出和其中展开的派生类实例，是原类计数的子集。`emitted_with_exception_regions` 统计包含已恢复 catch 的成功输出，`recovered_catch_regions` 统计其中的 catch 实例（包含嵌套展开），不能加入覆盖率分子。`abc-N/methods.jsonl` 逐条记录所有扫描方法的结果。损坏或不支持版本的 ABC 单独报告，仍继续处理 HAP 中其他条目。
 
-`complete` 表示是否完成全部条目的全量扫描，**不表示全部方法反编译成功**。`scan` 正常写出含失败项的报告时退出码为 0；读取容器或写入报告失败时非 0。`decompile` 对不支持的方法直接非 0。`--limit N` 会限制每个 ABC 的方法数，并如实标记扫描不完整。模块扫描使用独立的 `abc-N/modules.jsonl` 和 record 计数；`emitted` 是完整生成并通过 Oxc 校验的模块数，`module_files_written` 是实际落盘的 `.mjs` 数，`--emit-all` 时两者必须相等。`emitted_with_initializer_control_flow` 统计根初始化器有多基本块的成功模块，`emitted_with_initializer_exception_regions` 仅统计根初始化器的 catch，不混入子函数。上下文索引或单方法片段不计入完整文件数；其 `--limit N` 限制每个 ABC 的 record 数，含不满足普通 ESM 条件的 record。
+`complete` 表示是否扫描了全部条目。生成失败的记录保留诊断。`scan` 正常写出含失败项的报告时退出码为 0，读取容器或写入报告失败时返回非零。`decompile` 对不支持的方法直接返回非零。`--limit N` 分别限制每个 ABC 扫描的方法数或记录数，并如实标记扫描是否完整。
+
+`scan-modules` 在 `abc-N/modules.jsonl` 保存逐条结果。汇总的各项计数只覆盖实际扫描的记录，`records_total` 给出 ABC 中的全部记录数。
+
+| 汇总字段 | 逐条字段 | 含义 |
+| --- | --- | --- |
+| `records_scanned` | 每行 | 包括 JSON、没有方法代码和未成功恢复的记录 |
+| `records_with_code` | `has_code` | 至少一个所属方法带有 Code，即使缺少入口或入口重名也计入 |
+| `records_with_entry_code` | `has_entry_code` | 存在唯一且带 Code 的 `func_main_0`，包括入口存在但仍无法恢复的记录 |
+| `emitted` | `status == "emitted"` | 通过对应格式校验的完整模块，单方法片段和上下文不计入 |
+| `module_files_written` | `source_file` | 已保存的 `.mjs`、`.ts` 或 `.cjs` 文件数，使用 `--emit-all` 时等于 `emitted` |
+
+比较不同版本时保留全部记录的覆盖率。另用 `emitted / records_with_entry_code` 观察带代码入口的恢复率，分母为零时该比例无定义。入口存在只说明字节码结构，不保证入口有效或受支持。`emitted_with_initializer_control_flow` 和 `emitted_with_initializer_exception_regions` 分别统计根初始化器有多基本块和有 catch 的成功模块，不含子函数。
 
 2026-09-24，用户提供的商业 HAP 中 `ets/modules.abc`（209,854,312 字节、版本 13.0.1.0）：
 
