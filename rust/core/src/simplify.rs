@@ -38,7 +38,8 @@ fn temporary(name: &str) -> bool {
 
 fn expressions(s: &mut Stmt, visit: &mut impl FnMut(&mut Expr)) {
     match s {
-        Stmt::Let { value: Some(v), .. }
+        Stmt::Destructure { iterable: v, .. }
+        | Stmt::Let { value: Some(v), .. }
         | Stmt::Return(Some(v))
         | Stmt::Throw(v)
         | Stmt::Expr(v) => visit(v),
@@ -172,7 +173,8 @@ fn read(e: &Expr, names: &mut Names) {
 }
 fn read_stmt(s: &Stmt, names: &mut Names) {
     match s {
-        Stmt::Let { value: Some(v), .. }
+        Stmt::Destructure { iterable: v, .. }
+        | Stmt::Let { value: Some(v), .. }
         | Stmt::Return(Some(v))
         | Stmt::Throw(v)
         | Stmt::Expr(v) => read(v, names),
@@ -304,6 +306,7 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
         matches!(
             s.kind,
             Stmt::Try { .. }
+                | Stmt::Destructure { .. }
                 | Stmt::If { .. }
                 | Stmt::Switch { .. }
                 | Stmt::While { .. }
@@ -353,6 +356,11 @@ fn scope(body: &mut Vec<Statement>, params: &[String]) {
 }
 fn written(body: &[Statement], names: &mut Names) {
     for s in body {
+        if let Stmt::Destructure { targets, .. } = &s.kind {
+            for target in targets {
+                read(target, names);
+            }
+        }
         if let Stmt::Assign {
             target: Expr::Name(n),
             ..
@@ -490,7 +498,8 @@ fn rewrite_value_context(e: &mut Expr, aliases: &BTreeMap<String, Expr>, bools: 
 }
 pub(crate) fn direct_eval_body(body: &[Statement]) -> bool {
     body.iter().any(|s| match &s.kind {
-        Stmt::Let { value: Some(v), .. }
+        Stmt::Destructure { iterable: v, .. }
+        | Stmt::Let { value: Some(v), .. }
         | Stmt::Return(Some(v))
         | Stmt::Throw(v)
         | Stmt::Expr(v) => direct_eval(v),
@@ -705,7 +714,8 @@ fn forward(body: &mut [Statement], eligible: &Names, atoms: &Names) {
                     }
                 }
             }
-            Stmt::If { .. }
+            Stmt::Destructure { .. }
+            | Stmt::If { .. }
             | Stmt::ForOf { .. }
             | Stmt::ForIn { .. }
             | Stmt::While { .. }
@@ -903,6 +913,9 @@ fn fold(
         | Stmt::Throw(value)
         | Stmt::If {
             condition: value, ..
+        }
+        | Stmt::Destructure {
+            iterable: value, ..
         }
         | Stmt::ForOf {
             iterable: value, ..

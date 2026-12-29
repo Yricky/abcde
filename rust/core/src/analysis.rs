@@ -516,6 +516,12 @@ impl<'ir> Visitor<'ir> for Builder<'ir> {
             self.index.bindings[binding.0].declaration = Some(StatementId(self.statement));
         }
         match &s.kind {
+            Stmt::Destructure { targets, iterable } => {
+                for target in targets {
+                    self.expr_role(target, Access::Write, "target");
+                }
+                self.expr_role(iterable, Access::Read, "iterable");
+            }
             Stmt::Assign { target, value } => {
                 self.expr_role(target, Access::Write, "target");
                 self.expr_role(value, Access::Read, "value");

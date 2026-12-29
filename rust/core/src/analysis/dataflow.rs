@@ -1,5 +1,6 @@
 //! Intraprocedural, statement-level may analyses. Definitions are committed
-//! only along normal edges. Binding identities come from the lexical index.
+//! along normal edges. Destructuring may commit a prefix before throwing.
+//! Binding identities come from the lexical index.
 use super::{Access, BindingId, BindingKind, ExprId, Index, StatementId, control::ControlFlow};
 use crate::{
     flow::WorkList,
@@ -32,6 +33,8 @@ pub enum DefinitionKind {
     Uninitialized,
     Declaration,
     Assignment,
+    /// The iterable expression is not a copy of any individual element.
+    Destructure,
     Update,
 }
 
@@ -69,7 +72,7 @@ pub struct DataFlow {
 #[derive(Default)]
 struct Transfer {
     reads: Vec<(BindingId, ExprId)>,
-    write: Option<DefinitionId>,
+    writes: Vec<DefinitionId>,
 }
 
 impl Index<'_> {
@@ -137,7 +140,7 @@ impl DataFlow {
                 uses: vec![],
             });
             if let Some(s) = b.declaration {
-                transfers[s.0].write = Some(DefinitionId(definitions.len()));
+                transfers[s.0].writes.push(DefinitionId(definitions.len()));
                 definitions.push(Definition {
                     binding,
                     kind: DefinitionKind::Declaration,
@@ -159,12 +162,15 @@ impl DataFlow {
                 transfers[s.0].reads.push((binding, r.expression));
             }
             if r.access != Access::Read {
+                let pattern = matches!(index.statements[s.0].node.kind, Stmt::Destructure { .. });
                 ensure!(
-                    transfers[s.0].write.is_none(),
+                    transfers[s.0].writes.is_empty() || pattern,
                     "unsupported_ir_flow: multiple writes"
                 );
-                transfers[s.0].write = Some(DefinitionId(definitions.len()));
-                let (kind, value) = if r.access == Access::Write {
+                transfers[s.0].writes.push(DefinitionId(definitions.len()));
+                let (kind, value) = if pattern {
+                    (DefinitionKind::Destructure, None)
+                } else if r.access == Access::Write {
                     (DefinitionKind::Assignment, rhs[s.0])
                 } else {
                     (DefinitionKind::Update, None)
@@ -239,8 +245,16 @@ impl DataFlow {
                     } else if let Some(i) = self.definitions[d.0].statement
                         && self.control.reachable[i.0]
                     {
-                        for &to in &self.control.edges[i.0].normal {
+                        let edges = &self.control.edges[i.0];
+                        for &to in &edges.normal {
                             send(&mut work, &mut incoming, to, 1 << bit)?;
+                        }
+                        // A later step or IteratorClose can throw after
+                        // writing this element. Keep the prestate as well.
+                        if self.definitions[d.0].kind == DefinitionKind::Destructure {
+                            for &to in &edges.exceptional {
+                                send(&mut work, &mut incoming, to, 1 << bit)?;
+                            }
                         }
                     }
                 }
@@ -252,9 +266,13 @@ impl DataFlow {
                     for &to in &edges.exceptional {
                         send(&mut work, &mut incoming, to, delta)?;
                     }
+                    if transfers[i].writes.len() > 1 {
+                        work.charge(transfers[i].writes.len())?;
+                    }
                     if transfers[i]
-                        .write
-                        .is_none_or(|w| self.definitions[w.0].binding != binding)
+                        .writes
+                        .iter()
+                        .all(|w| self.definitions[w.0].binding != binding)
                     {
                         for &to in &edges.normal {
                             send(&mut work, &mut incoming, to, delta)?;
@@ -371,7 +389,7 @@ fn liveness(
             fact.exceptional_out.extend(next);
         }
         fact.live_in.clone_from(&fact.normal_out);
-        if let Some(d) = transfers[i].write {
+        for d in &transfers[i].writes {
             fact.live_in.remove(&definitions[d.0].binding);
         }
         fact.live_in.extend(&fact.exceptional_out);

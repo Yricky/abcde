@@ -46,6 +46,12 @@ impl Names {
                         self.expr(v);
                     }
                 }
+                Stmt::Destructure { targets, iterable } => {
+                    for target in targets {
+                        self.expr(target);
+                    }
+                    self.expr(iterable);
+                }
                 Stmt::Assign { target, value } => {
                     if let Expr::Name(n) = target
                         && anonymous(value)

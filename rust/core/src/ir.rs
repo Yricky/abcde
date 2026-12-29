@@ -196,6 +196,13 @@ pub enum Stmt {
         target: Expr,
         value: Expr,
     },
+    /// Fixed-length iterator consumption. All targets are distinct locals.
+    /// The iterable is evaluated once. An abrupt step may leave earlier
+    /// assignments committed, while the final close runs after all writes.
+    Destructure {
+        targets: Vec<Expr>,
+        iterable: Expr,
+    },
     Expr(Expr),
     Return(Option<Expr>),
     Throw(Expr),
@@ -261,6 +268,7 @@ impl Stmt {
         match self {
             Stmt::Let { .. } => "Let",
             Stmt::Assign { .. } => "Assign",
+            Stmt::Destructure { .. } => "Destructure",
             Stmt::Expr(_) => "Expr",
             Stmt::Return(_) => "Return",
             Stmt::Throw(_) => "Throw",

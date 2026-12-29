@@ -701,3 +701,50 @@ fn accessor_helpers_have_no_invocation_even_when_they_have_owner_offsets() {
     assert!(!index.calls.is_empty());
     assert!(index.calls.iter().all(|site| site.invocation.is_none()));
 }
+
+#[test]
+fn array_pattern_writes_commit_in_order_and_are_not_copies_of_the_iterable() {
+    use abcde::analysis::dataflow::DefinitionKind;
+    let result = || {
+        stmt(Stmt::Return(Some(Expr::Array(vec![
+            Expr::name("a"),
+            Expr::name("b"),
+        ]))))
+    };
+    let f = function(vec![
+        local("a"),
+        local("b"),
+        set("a", Expr::Number(1.0)),
+        set("b", Expr::Number(2.0)),
+        stmt(Stmt::Try {
+            body: vec![stmt(Stmt::Destructure {
+                targets: vec![Expr::name("a"), Expr::name("b")],
+                iterable: Expr::name("x"),
+            })],
+            catch: Some(CatchClause {
+                binding: "error".into(),
+                body: vec![result()],
+            }),
+            finally: vec![],
+        }),
+        result(),
+    ]);
+    let index = Index::function(&f, &[]).unwrap();
+    let flow = index.dataflow().unwrap();
+    for (name, previous) in [("a", 2), ("b", 3)] {
+        assert_eq!(
+            definitions_at(&index, &flow, 6, name),
+            [Some(previous), Some(5)]
+        );
+        assert_eq!(definitions_at(&index, &flow, 7, name), [Some(5)]);
+    }
+    let definitions: Vec<_> = flow
+        .definitions
+        .iter()
+        .filter(|d| d.kind == DefinitionKind::Destructure)
+        .collect();
+    assert_eq!(definitions.len(), 2);
+    assert!(definitions.iter().all(|d| d.value.is_none()));
+    let source = abcde::emit::emit(&f).unwrap();
+    assert!(source.contains("[a, b] = x"), "{source}");
+}

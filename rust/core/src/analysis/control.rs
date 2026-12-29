@@ -168,9 +168,10 @@ impl Builder {
                     .extend_from_slice(targets.continue_to.context("misplaced continue")?),
                 Stmt::Return(_) => edges.exceptional.extend_from_slice(targets.return_close),
                 Stmt::Throw(_) => {}
-                Stmt::Assign { .. } | Stmt::Let { .. } | Stmt::Expr(_) => {
-                    edges.normal.extend_from_slice(targets.next)
-                }
+                Stmt::Assign { .. }
+                | Stmt::Destructure { .. }
+                | Stmt::Let { .. }
+                | Stmt::Expr(_) => edges.normal.extend_from_slice(targets.next),
             }
             for destinations in [&mut edges.normal, &mut edges.exceptional] {
                 destinations.sort_unstable();
@@ -191,7 +192,11 @@ impl Builder {
 // can be an uninitialized binding. Extra exceptional edges are conservative.
 fn may_throw(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Throw(_) | Stmt::Assign { .. } | Stmt::ForOf { .. } | Stmt::ForIn { .. } => true,
+        Stmt::Throw(_)
+        | Stmt::Assign { .. }
+        | Stmt::Destructure { .. }
+        | Stmt::ForOf { .. }
+        | Stmt::ForIn { .. } => true,
         Stmt::If { condition: e, .. }
         | Stmt::While { condition: e, .. }
         | Stmt::Switch { value: e, .. }

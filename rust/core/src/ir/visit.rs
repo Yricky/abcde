@@ -41,6 +41,10 @@ macro_rules! visitor {
                     v.visit_expr(target);
                     v.visit_expr(value);
                 }
+                Stmt::Destructure {targets, iterable} => {
+                    for target in targets { v.visit_expr(target); }
+                    v.visit_expr(iterable);
+                }
                 Stmt::If { condition, then_body, else_body } => {
                     v.visit_expr(condition);
                     v.visit_body(then_body);

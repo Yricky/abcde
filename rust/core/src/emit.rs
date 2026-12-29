@@ -516,6 +516,28 @@ impl<'a> Emitter<'a> {
                     },
                 ),
             ),
+            Stmt::Destructure { targets, iterable } => {
+                let mut elements = a.vec_with_capacity(targets.len());
+                for target in targets {
+                    ensure!(
+                        matches!(target, Expr::Name(_)),
+                        "invalid destructuring target"
+                    );
+                    let target: AssignmentTarget = self.target(target)?.into();
+                    elements.push(Some(target.into()));
+                }
+                let pattern =
+                    a.assignment_target_pattern_array_assignment_target(SPAN, elements, NONE);
+                a.statement_expression(
+                    SPAN,
+                    a.expression_assignment(
+                        SPAN,
+                        AssignmentOperator::Assign,
+                        pattern.into(),
+                        self.expr(iterable)?,
+                    ),
+                )
+            }
             Stmt::Expr(value) => a.statement_expression(SPAN, self.expr(value)?),
             Stmt::Return(value) => {
                 // Anonymous function expressions in a return have an empty
