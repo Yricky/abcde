@@ -146,8 +146,10 @@ pub(crate) fn lower_module(
     state: &crate::module::State,
     arkts: bool,
 ) -> Result<Lowered> {
-    check_arrow(method.code.as_ref().context("module code")?, instructions)
-        .context("unsupported_module_implicit")?;
+    let code = method.code.as_ref().context("module code")?;
+    let normalized =
+        receiver::module_entry(code, instructions).context("unsupported_module_implicit")?;
+    let instructions = normalized.as_ref();
     let mut context = ClosureContext {
         isa,
         arkts,
@@ -1130,6 +1132,15 @@ pub(crate) fn runtime_function_name(raw: &str) -> String {
 }
 
 fn check_arrow(code: &Code, instructions: &[Instruction]) -> Result<()> {
+    check_hidden(code, instructions, Hidden::Arrow)
+}
+
+enum Hidden {
+    Arrow,
+    Module { receiver_reused: bool },
+}
+
+fn check_hidden(code: &Code, instructions: &[Instruction], scope: Hidden) -> Result<()> {
     let dead = dead_hidden_copies(code, instructions)?;
     // Arrow receivers/new.target/arguments are carried through lexical captures by
     // Ark's compiler. Do not substitute the defining JS function's hidden values.
@@ -1145,7 +1156,20 @@ fn check_arrow(code: &Code, instructions: &[Instruction]) -> Result<()> {
             if operand.kind == OperandKind::Register {
                 ensure!(
                     operand.value < i64::from(code.num_vregs)
-                        || operand.value >= i64::from(code.num_vregs + 3),
+                        || operand.value >= i64::from(code.num_vregs + 3)
+                        || operand.value == i64::from(code.num_vregs + 2)
+                            && match scope {
+                                // The O0 prologue snapshots the module receiver.
+                                Hidden::Module {
+                                    receiver_reused: false,
+                                } =>
+                                    i.name == "mov"
+                                        && (0..i64::from(code.num_vregs)).contains(&i.operand(0)?),
+                                Hidden::Module {
+                                    receiver_reused: true,
+                                } => matches!(i.name.as_str(), "lda" | "sta" | "mov"),
+                                Hidden::Arrow => false,
+                            },
                     "unsupported_arrow_implicit: hidden register"
                 );
             }
