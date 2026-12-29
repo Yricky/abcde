@@ -555,3 +555,58 @@ const assert=require('node:assert/strict'),vm=require('node:vm');
         }
     }
 }
+
+#[test]
+fn nested_backedges_and_private_latches_preserve_iteration_order() {
+    use abcde::{
+        analysis::Index,
+        module::{self, ModuleFormat},
+    };
+    let isa = Isa::load().unwrap();
+    for bytes in [
+        include_bytes!("fixtures/loop-latches/o0.abc").as_slice(),
+        include_bytes!("fixtures/loop-latches/o2.abc").as_slice(),
+    ] {
+        let abc = Abc::parse(bytes.to_vec()).unwrap();
+        let m = module::recover_module(&abc, "&loop_latches&1", &isa).unwrap();
+        Index::module(&m).unwrap().dataflow().unwrap();
+        for source in [
+            m.emit(ModuleFormat::EcmaScript).unwrap(),
+            m.simplified_source(ModuleFormat::EcmaScript).unwrap(),
+        ] {
+            let script=r#"
+const vm=require("node:vm"),assert=require("node:assert/strict");
+async function run(src) {
+    const m=new vm.SourceTextModule(src);await m.link(()=>assert.fail());await m.evaluate();
+    const {nested,until,carry}=m.namespace, log=[];
+    const rows=[()=>[2,1],()=>assert.fail(),()=>{throw 7},()=>[],()=>[3,4]];
+    log.push(nested(rows,i=>i===1,(i,x)=>{log.push([i,x]);return x}));
+    for(const stop of [0,1,3,4]){
+        let n=0;
+        log.push(until(()=>++n<=3,()=>{log.push(n);return n===stop},()=>{throw 'done'}));
+        log.push(n);
+    }
+    for (let stop=0;stop<=5;stop++) {
+        let n=0;
+        log.push(carry(()=>++n<=5,x=>x<2,x=>{log.push([n,x]);if(n===stop)throw 'stop';return x+1}));
+    }
+    return log;
+}
+(async()=>assert.deepEqual(await run($SOURCE),await run($ORIGINAL)))().catch(e=>{console.error(e);process.exitCode=1});
+"#
+                .replace("$ORIGINAL",&serde_json::to_string(include_str!("fixtures/loop-latches/source.js")).unwrap())
+                .replace("$SOURCE",&serde_json::to_string(&source).unwrap());
+            let output = std::process::Command::new(
+                std::env::var_os("ABCDE_NODE").unwrap_or_else(|| "node".into()),
+            )
+            .args(["--experimental-vm-modules", "-e", &script])
+            .output()
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{source}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

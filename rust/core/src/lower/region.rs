@@ -6,7 +6,9 @@
 use super::{End, Expr, LoweredBlock, Statement, Stmt};
 
 pub(super) fn structure(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
-    forward(blocks).or_else(|| loops(blocks))
+    forward(blocks)
+        .or_else(|| loops(blocks, false))
+        .or_else(|| loops(blocks, true))
 }
 
 fn forward(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
@@ -137,7 +139,7 @@ fn shared_tails(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
 /// each iteration a backedge is the virtual end of the body, and an exit is
 /// a native break. A return or throw already has the correct completion.
 /// This runs after region ownership and throw dispatch have been checked.
-fn loops(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
+fn loops(blocks: &[LoweredBlock], nested: bool) -> Option<Vec<Statement>> {
     fn targets(end: &End) -> impl Iterator<Item = usize> {
         let edges = match *end {
             End::Branch(_, a, b) => [Some(a), Some(b)],
@@ -152,11 +154,44 @@ fn loops(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
     let mut blocks = blocks.to_vec();
     for _ in 0..32 {
         let n = blocks.len();
-        let Some(head) = blocks
-            .iter()
-            .enumerate()
-            .find_map(|(i, b)| targets(&b.end).find(|&to| to <= i))
-        else {
+        if nested {
+            // O2 may place the update of one continue edge ahead of
+            // the main body. Fold only a private, single-predecessor
+            // latch into the unconditional jump that reaches it.
+            let mut incoming = vec![0usize; n + 1];
+            for b in &blocks {
+                for to in targets(&b.end) {
+                    *incoming.get_mut(to)? += 1;
+                }
+            }
+            for from in 0..n {
+                if let End::Goto(to) = blocks[from].end
+                    && to < from
+                    && incoming[to] == 1
+                    && let End::Goto(head) = blocks[to].end
+                    && head < to
+                {
+                    let moves = std::mem::take(&mut blocks[to].statements);
+                    blocks[from].statements.extend(moves);
+                    blocks[from].end = End::Goto(head);
+                }
+            }
+        }
+        // An early continue of the outer loop may appear before the
+        // first backedge of a nested loop. Contract the inner header
+        // first on retry, retaining the same single-entry proof.
+        let candidate = {
+            let mut headers = blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(i, b)| targets(&b.end).filter(move |&to| to <= i));
+            if nested {
+                headers.max()
+            } else {
+                headers.next()
+            }
+        };
+        let Some(head) = candidate else {
             return forward(&blocks);
         };
         let mut last = blocks
@@ -208,8 +243,15 @@ fn loops(blocks: &[LoweredBlock]) -> Option<Vec<Statement>> {
                     // immediately after the last backedge. Grow the loop
                     // through those blocks, then repeat all entry and edge
                     // checks. Never absorb an unrelated following arm.
+                    let next = &blocks.get(last + 1)?.end;
+                    // An early return on a failed latch test is a
+                    // terminal path, not a second normal continuation.
+                    let terminal = nested
+                        && matches!(next, End::Return(_) | End::Throw(_))
+                        && matches!(blocks[last].end, End::Branch(_, x, y)
+                            if (x, y) == (head, last+1) || (y,x) == (head,last+1));
                     if exits.first().copied() != Some(last + 1)
-                        || !matches!(blocks.get(last + 1)?.end, End::Goto(to) if to > last + 1)
+                        || !(terminal || matches!(next, End::Goto(to) if *to > last + 1))
                     {
                         return None;
                     }
@@ -302,6 +344,30 @@ mod tests {
         let branch = |a, b| End::Branch(Expr::name("flag"), a, b);
         assert!(check(vec![End::Goto(0)]).is_none());
         assert!(check(vec![End::Goto(1), End::Goto(0)]).is_none());
+        // A continue in the outer loop precedes the inner backedge.
+        assert!(
+            check(vec![
+                branch(1, 5),
+                branch(0, 2),
+                branch(3, 4),
+                End::Goto(2),
+                End::Goto(0),
+                End::Return(None)
+            ])
+            .is_some()
+        );
+        // The same shape with a second entry into the inner body.
+        assert!(
+            check(vec![
+                branch(1, 5),
+                branch(3, 2),
+                branch(3, 4),
+                End::Goto(2),
+                End::Goto(0),
+                End::Return(None)
+            ])
+            .is_none()
+        );
         // A result move cannot be pulled into a loop when another arm
         // reaches that same move from outside.
         assert!(
